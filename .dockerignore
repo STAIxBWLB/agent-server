@@ -1,0 +1,13 @@
+.git
+.github
+.worktrees
+.agenthub
+node_modules
+test
+fixtures
+data
+.env
+.env.*
+*.md
+!README.md
+!CHANGELOG.md
