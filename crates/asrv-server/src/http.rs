@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -23,12 +24,13 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
-    time::MissedTickBehavior,
+    time::{MissedTickBehavior, Sleep, sleep},
 };
 
 use crate::{ServerConfig, ServerError, access_jwt::AccessVerifier, auth::Principal, read_token};
 
 const MAX_CONNECTIONS: usize = 128;
+const CONNECTION_LIFETIME: Duration = Duration::from_secs(30);
 const MAX_REQUESTS: usize = 16;
 const JOB_LEASE: Duration = Duration::from_secs(30);
 
@@ -42,11 +44,9 @@ struct AppState {
 pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
     let bearer = Principal::load(&config.data_dir)?;
     if let Some(path) = config.token_file {
+        let principal = bearer.as_ref().ok_or(ServerError::PrincipalMissing)?;
         let token = read_token(&path)?;
-        if !bearer
-            .as_ref()
-            .is_some_and(|principal| principal.matches(&token))
-        {
+        if !principal.matches(&token) {
             return Err(ServerError::TokenMismatch);
         }
     }
@@ -62,6 +62,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
             .await
             .map_err(|_| ServerError::Listen)?,
         slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        lifetime: CONNECTION_LIFETIME,
     };
     let worker = (!config.no_worker).then(|| tokio::spawn(work_loop(Arc::clone(&storage))));
     let result = axum::serve(
@@ -73,9 +74,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
             started: Instant::now(),
         }),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
+    .with_graceful_shutdown(shutdown_signal())
     .await
     .map_err(|_| ServerError::Listen);
     if let Some(worker) = worker {
@@ -83,6 +82,20 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         let _ = worker.await;
     }
     result
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut terminate) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn router(state: AppState) -> Router {
@@ -205,6 +218,7 @@ async fn work_loop(storage: Arc<dyn StorageBackend>) {
 struct BoundedListener {
     tcp: TcpListener,
     slots: Arc<Semaphore>,
+    lifetime: Duration,
 }
 
 impl Listener for BoundedListener {
@@ -221,6 +235,7 @@ impl Listener for BoundedListener {
                 return (
                     BoundedStream {
                         tcp,
+                        deadline: Box::pin(sleep(self.lifetime)),
                         _permit: permit,
                     },
                     address,
@@ -237,7 +252,21 @@ impl Listener for BoundedListener {
 
 struct BoundedStream {
     tcp: TcpStream,
+    deadline: Pin<Box<Sleep>>,
     _permit: OwnedSemaphorePermit,
+}
+
+impl BoundedStream {
+    // An absolute deadline also covers peers that slowly trickle bytes.
+    fn check_deadline(&mut self, context: &mut Context<'_>) -> io::Result<()> {
+        if self.deadline.as_mut().poll(context).is_ready() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP connection expired",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl AsyncRead for BoundedStream {
@@ -246,7 +275,9 @@ impl AsyncRead for BoundedStream {
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().tcp).poll_read(context, buffer)
+        let stream = self.get_mut();
+        stream.check_deadline(context)?;
+        Pin::new(&mut stream.tcp).poll_read(context, buffer)
     }
 }
 
@@ -256,11 +287,15 @@ impl AsyncWrite for BoundedStream {
         context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().tcp).poll_write(context, buffer)
+        let stream = self.get_mut();
+        stream.check_deadline(context)?;
+        Pin::new(&mut stream.tcp).poll_write(context, buffer)
     }
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().tcp).poll_flush(context)
+        let stream = self.get_mut();
+        stream.check_deadline(context)?;
+        Pin::new(&mut stream.tcp).poll_flush(context)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -274,6 +309,47 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn incomplete_connections_expire_and_release_all_slots() {
+        use tokio::io::AsyncWriteExt;
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let listener = BoundedListener {
+            tcp,
+            slots: Arc::clone(&slots),
+            lifetime: Duration::from_secs(2),
+        };
+        let app = Router::new().route("/v1/health", get(|| async { StatusCode::OK }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let health = tokio::time::timeout(Duration::from_secs(6), async {
+            let mut incomplete = Vec::with_capacity(MAX_CONNECTIONS);
+            for _ in 0..MAX_CONNECTIONS {
+                let mut stream = TcpStream::connect(address).await.unwrap();
+                stream
+                    .write_all(b"GET /v1/health HTTP/1.1\r\n")
+                    .await
+                    .unwrap();
+                incomplete.push(stream);
+            }
+            while slots.available_permits() > 0 {
+                tokio::task::yield_now().await;
+            }
+
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let response = client
+                .get(format!("http://{address}/v1/health"))
+                .send()
+                .await;
+            drop(incomplete);
+            response
+        })
+        .await;
+        server.abort();
+        assert_eq!(health.unwrap().unwrap().status(), StatusCode::OK);
+    }
 
     #[tokio::test]
     async fn status_requires_valid_bearer_and_does_not_echo_credentials() {

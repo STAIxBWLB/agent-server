@@ -30,6 +30,10 @@ pub enum ServerError {
     )]
     PrincipalInvalid,
     #[error(
+        "The data directory has no bearer principal. Run `asrv token create --data-dir DIR --out FILE` before serving."
+    )]
+    PrincipalMissing,
+    #[error(
         "A bearer principal already exists in this data directory. Choose a fresh data directory to create a new principal."
     )]
     PrincipalExists,

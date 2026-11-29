@@ -28,6 +28,23 @@ fn non_loopback_without_auth_fails_with_token_creation_hint() {
 }
 
 #[test]
+fn supplied_token_file_without_principal_explains_initialization() {
+    let dir = tempdir().unwrap();
+    let output = run(
+        dir.path(),
+        &["serve", "--token-file", "owner.token", "--port", "0"],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("no bearer principal"), "{stderr}");
+    assert!(
+        stderr.contains("asrv token create --data-dir DIR --out FILE"),
+        "{stderr}"
+    );
+    assert!(!dir.path().join("server.db").exists());
+}
+
+#[test]
 fn token_create_keeps_the_raw_credential_in_the_requested_file() {
     let dir = tempdir().unwrap();
     let token_file = dir.path().join("owner.token");

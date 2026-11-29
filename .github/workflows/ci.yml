@@ -30,4 +30,10 @@ jobs:
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - run: scripts/check.sh
       - if: matrix.os == 'ubuntu-latest'
-        run: docker compose --env-file .env.example config -q
+        run: |
+          unset ASRV_PUBLISH_HOST
+          docker compose --env-file .env.example config -q
+          docker compose --env-file .env.example config --format json |
+            jq -e '.services.asrv.ports[0].host_ip == "127.0.0.1"'
+          docker compose --env-file /dev/null config --format json |
+            jq -e '.services.asrv.ports[0].host_ip == "127.0.0.1"'

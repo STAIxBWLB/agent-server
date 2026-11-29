@@ -73,6 +73,17 @@ impl AccessVerifier {
             .timeout(FETCH_TIMEOUT)
             .build()
             .map_err(|_| ServerError::AccessConfiguration)?;
+        Self::new(client, endpoint, &issuer, &audience)
+            .await
+            .map(Some)
+    }
+
+    async fn new(
+        client: Client,
+        endpoint: Url,
+        issuer: &str,
+        audience: &str,
+    ) -> Result<Self, ServerError> {
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[issuer]);
         validation.set_audience(&[audience]);
@@ -82,7 +93,7 @@ impl AccessVerifier {
 
         let keys = fetch(&client, &endpoint).await?;
         let now = Instant::now();
-        Ok(Some(Self {
+        Ok(Self {
             client,
             endpoint,
             validation,
@@ -91,7 +102,7 @@ impl AccessVerifier {
                 expires: now + CACHE_TTL,
                 next_refresh: now + REFRESH_INTERVAL,
             }),
-        }))
+        })
     }
 
     pub(crate) async fn verifies(&self, token: &str) -> bool {
@@ -226,6 +237,42 @@ fn valid_rsa_components(modulus: &str, exponent: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn verifies_signed_access_claims_against_loopback_jwks() {
+        use axum::{Json, Router, routing::get};
+        use serde_json::Value;
+
+        // The fixture contains only a public key and synthetic signatures.
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/access-jwt.json")).unwrap();
+        let jwks = fixture["jwks"].clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/certs", listener.local_addr().unwrap());
+        let app = Router::new().route("/certs", get(move || async { Json(jwks) }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let verifier = AccessVerifier::new(
+            Client::builder()
+                .no_proxy()
+                .timeout(FETCH_TIMEOUT)
+                .build()
+                .unwrap(),
+            Url::parse(&endpoint).unwrap(),
+            "https://fixture-team.cloudflareaccess.com",
+            "fixture-audience",
+        )
+        .await
+        .unwrap();
+        let tokens = &fixture["tokens"];
+        assert!(verifier.verifies(tokens["valid"].as_str().unwrap()).await);
+        for name in ["wrong_audience", "wrong_issuer", "expired", "unknown_key"] {
+            assert!(
+                !verifier.verifies(tokens[name].as_str().unwrap()).await,
+                "{name}"
+            );
+        }
+        server.abort();
+    }
 
     #[test]
     fn issuer_uses_only_a_team_slug() {
