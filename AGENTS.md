@@ -4,7 +4,7 @@
 
 - Plan of record: issue #1. Implement only an accepted phase spec (`S1`..`S5`) on a branch `<type>/<N>-<slug>` inside `.worktrees/` with a draft PR. Update the spec issue first when code must diverge.
 - Workspace layout: Rust workspace (`edition = "2024"`, `rust-version = "1.93"`) under `crates/`:
-  - `crates/asrv-output`: CLI Output Standard v1 (`STAIxBWLB/cli-output` vendored `tokens/v1.json` + `fixtures/v1/`).
+  - CLI Output Standard v1: the shared Rust crate of `STAIxBWLB/cli-output` (issue 41 there), pinned by git tag. No renderer lives in this repository.
   - `crates/asrv-index`: embeddable SQLite WAL (`rusqlite` bundled + FTS5), Float32 vector namespaces, RRF hybrid search, and secret/deny screening (`0` HTTP/server dependencies; shared with local family tools).
   - `crates/asrv-storage`: `StorageBackend` trait + `SqliteStorageBackend` (and optional `PostgresStorageBackend` in `S5`).
   - `crates/asrv-providers`: `EmbeddingProvider`, `LlmProvider`, `DeciderAdapter` with `onPrem` hard fences.
@@ -16,7 +16,7 @@
 ## Verification
 
 - Limit local build/test concurrency on developer workstations: `CARGO_BUILD_JOBS=2` and `-- --test-threads=2`, and never copy `target/` across `.worktrees/`.
-- Before reporting completion, run `CARGO_BUILD_JOBS=2 scripts/check.sh` (`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=2`, crate-edge boundary check, vendored `cli-output` v1 checksum/fixture gate, and `README.md` command check); report the command output.
+- Before reporting completion, run `CARGO_BUILD_JOBS=2 scripts/check.sh` (`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=2`, crate-edge boundary check and `README.md` command check); report the command output.
 - When editing `Dockerfile` or `compose.yaml`, also validate `docker compose --env-file .env.example config -q`.
 - Tests never touch external networks or real user homes: bind fake embedding/LLM servers on `127.0.0.1:0` and isolate `/data` and `$ASRV_HOME` in temporary directories.
 
@@ -25,7 +25,8 @@
 - Never mutate canonical client stores (`ahub` boards, `amem` segments, `vmem` Markdown vaults, `ares` registries). Every LLM post-processing output is either a content-hash-bound proposal (`expectedSha` / `entryId`) or a derived record carrying `origin: "model-derived"` and `producer: { provider, model, version, promptSha256 }`.
 - Enforce the `onPrem` hard fence: `pii` or `private` inputs never build a request to a provider with `onPrem: false`. Reject moving model aliases (`latest`, `*-latest`), disable implicit off-prem gateway bridges, and record the upstream response's model identifier.
 - Keep `crates/asrv-index` free of HTTP, server, or async-daemon crates so local services (`agent-suite`) can embed it directly. Keep ingest, search, queue, and lineage handlers against the `StorageBackend` trait (`crates/asrv-storage`), never raw `rusqlite` calls outside `asrv-index` and `asrv-storage::sqlite`, so the `PostgreSQL + pgvector` adapter stays drop-in.
-- Vendor `tokens/v1.json` and `fixtures/v1/` from an exact `STAIxBWLB/cli-output` release tag with SHA-256 verification (`scripts/check-cli-output-vendor.sh`), and pass all fixtures in `asrv-output` tests.
+- Do not write a CLI output renderer here. If the shared crate has no release when `S1` starts, vendor `tokens/v1.json` and `fixtures/v1/` from an exact `STAIxBWLB/cli-output` tag with SHA-256 verification as the temporary fallback (#1 decision 9).
+- Do not write host configs or receipts here. Host registration belongs to `asuite sync`; `asrv setup` only prints (#1 decision 9).
 - Keep this public repository free of internal hostnames, private IPs, tunnel/account IDs, person names, and credentials across code, fixtures, `compose.yaml`, commits, issues, and PRs.
 - Conventional English commits referencing the issue; do not add `Co-authored-by` trailers unless explicitly requested.
 
