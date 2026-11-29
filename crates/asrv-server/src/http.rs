@@ -1,0 +1,336 @@
+use std::{
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
+
+use asrv_storage::{JobErrorClass, SqliteStorageBackend, StorageBackend};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+    serve::Listener,
+};
+use serde_json::json;
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpStream},
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::MissedTickBehavior,
+};
+
+use crate::{ServerConfig, ServerError, access_jwt::AccessVerifier, auth::Principal, read_token};
+
+const MAX_CONNECTIONS: usize = 128;
+const MAX_REQUESTS: usize = 16;
+const JOB_LEASE: Duration = Duration::from_secs(30);
+
+struct AppState {
+    storage: Arc<dyn StorageBackend>,
+    bearer: Option<Principal>,
+    access: Option<AccessVerifier>,
+    started: Instant,
+}
+
+pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
+    let bearer = Principal::load(&config.data_dir)?;
+    if let Some(path) = config.token_file {
+        let token = read_token(&path)?;
+        if !bearer
+            .as_ref()
+            .is_some_and(|principal| principal.matches(&token))
+        {
+            return Err(ServerError::TokenMismatch);
+        }
+    }
+    let access = AccessVerifier::from_env().await?;
+    if !config.address.ip().is_loopback() && bearer.is_none() && access.is_none() {
+        return Err(ServerError::AuthenticationRequired);
+    }
+
+    let storage: Arc<dyn StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(&config.data_dir).map_err(|_| ServerError::Storage)?);
+    let listener = BoundedListener {
+        tcp: TcpListener::bind(config.address)
+            .await
+            .map_err(|_| ServerError::Listen)?,
+        slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+    };
+    let worker = (!config.no_worker).then(|| tokio::spawn(work_loop(Arc::clone(&storage))));
+    let result = axum::serve(
+        listener,
+        router(AppState {
+            storage,
+            bearer,
+            access,
+            started: Instant::now(),
+        }),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+    .map_err(|_| ServerError::Listen);
+    if let Some(worker) = worker {
+        worker.abort();
+        let _ = worker.await;
+    }
+    result
+}
+
+fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/status", get(status))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(Semaphore::new(MAX_REQUESTS)),
+            bound_requests,
+        ))
+        .with_state(Arc::new(state))
+}
+
+async fn bound_requests(
+    State(slots): State<Arc<Semaphore>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Ok(_permit) = slots.try_acquire() else {
+        return unavailable();
+    };
+    next.run(request).await
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Response {
+    let storage = Arc::clone(&state.storage);
+    let Ok(Ok(schema_version)) = tokio::task::spawn_blocking(move || storage.ping()).await else {
+        return unavailable();
+    };
+    Json(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "storage": "sqlite",
+        "schemaVersion": schema_version,
+    }))
+    .into_response()
+}
+
+async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !authenticated(&state, &headers).await {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(json!({ "error": "unauthorized" })),
+        )
+            .into_response();
+    }
+    let storage = Arc::clone(&state.storage);
+    let Ok(Ok(stats)) = tokio::task::spawn_blocking(move || storage.stats()).await else {
+        return unavailable();
+    };
+    Json(json!({
+        "uptimeSeconds": state.started.elapsed().as_secs(),
+        "schemaVersion": stats.schema_version,
+        "machineCount": stats.machine_count,
+        "storageSizeBytes": stats.storage_size_bytes,
+        "jobs": {
+            "queued": stats.jobs.queued,
+            "leased": stats.jobs.leased,
+            "failed": stats.jobs.failed,
+            "deadLetter": stats.jobs.dead_letter,
+        },
+    }))
+    .into_response()
+}
+
+async fn authenticated(state: &AppState, headers: &HeaderMap) -> bool {
+    let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
+    if let Some(value) = authorization.next() {
+        if authorization.next().is_some() {
+            return false;
+        }
+        let Some((scheme, token)) = value.to_str().ok().and_then(|value| value.split_once(' '))
+        else {
+            return false;
+        };
+        return scheme.eq_ignore_ascii_case("Bearer")
+            && state
+                .bearer
+                .as_ref()
+                .is_some_and(|principal| principal.matches(token));
+    }
+    if let Some(verifier) = &state.access {
+        let mut access = headers.get_all("cf-access-jwt-assertion").iter();
+        if let Some(token) = access.next().and_then(|value| value.to_str().ok())
+            && access.next().is_none()
+        {
+            return verifier.verifies(token).await;
+        }
+    }
+    false
+}
+
+fn unavailable() -> Response<Body> {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "error": "service_unavailable" })),
+    )
+        .into_response()
+}
+
+async fn work_loop(storage: Arc<dyn StorageBackend>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let storage = Arc::clone(&storage);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(now) = crate::unix_seconds()
+                && let Ok(Some(job)) = storage.lease_next_job(now, JOB_LEASE)
+            {
+                // S1 has no job producers or executable job kinds.
+                let _ = storage.fail_job(&job, now, JobErrorClass::UnsupportedKind);
+            }
+        })
+        .await;
+    }
+}
+
+struct BoundedListener {
+    tcp: TcpListener,
+    slots: Arc<Semaphore>,
+}
+
+impl Listener for BoundedListener {
+    type Io = BoundedStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let permit = Arc::clone(&self.slots)
+            .acquire_owned()
+            .await
+            .expect("listener owns an open semaphore");
+        loop {
+            if let Ok((tcp, address)) = self.tcp.accept().await {
+                return (
+                    BoundedStream {
+                        tcp,
+                        _permit: permit,
+                    },
+                    address,
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.tcp.local_addr()
+    }
+}
+
+struct BoundedStream {
+    tcp: TcpStream,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsyncRead for BoundedStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().tcp).poll_read(context, buffer)
+    }
+}
+
+impl AsyncWrite for BoundedStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().tcp).poll_write(context, buffer)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().tcp).poll_flush(context)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().tcp).poll_shutdown(context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::to_bytes;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn status_requires_valid_bearer_and_does_not_echo_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = crate::create_token(dir.path(), None)
+            .unwrap()
+            .token
+            .unwrap();
+        let app = router(AppState {
+            storage: Arc::new(SqliteStorageBackend::open(dir.path()).unwrap()),
+            bearer: Principal::load(dir.path()).unwrap(),
+            access: None,
+            started: Instant::now(),
+        });
+
+        for (auth, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (
+                Some("Bearer malformed".to_owned()),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                Some(format!("Bearer {}", "a".repeat(64))),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (Some(format!("Bearer {token}")), StatusCode::OK),
+        ] {
+            let mut req = axum::http::Request::builder().uri("/v1/status");
+            if let Some(auth) = &auth {
+                req = req.header(header::AUTHORIZATION, auth.as_str());
+            }
+            let response = app
+                .clone()
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(!body.contains(&token));
+            if let Some(auth) = auth {
+                assert!(!body.contains(&auth));
+            }
+        }
+
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload.as_object().unwrap().len(), 4);
+    }
+}

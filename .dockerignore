@@ -12,3 +12,4 @@ data
 *.md
 !README.md
 !CHANGELOG.md
+asrv.token

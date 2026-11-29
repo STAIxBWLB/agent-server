@@ -1,0 +1,90 @@
+//! Storage contract shared by the server and CLI.
+
+mod sqlite;
+
+pub use sqlite::SqliteStorageBackend;
+
+use std::{error::Error, path::Path, time::Duration};
+
+pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Stats {
+    pub schema_version: u32,
+    pub machine_count: u64,
+    pub storage_size_bytes: u64,
+    pub jobs: JobCounts,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct JobCounts {
+    pub queued: u64,
+    pub leased: u64,
+    pub failed: u64,
+    pub dead_letter: u64,
+}
+
+pub struct MachineMeta<'a> {
+    pub machine_id: &'a str,
+    pub last_seen_at: i64,
+}
+
+pub struct NewJob<'a> {
+    pub dedupe_key: &'a str,
+    pub kind: &'a str,
+    pub max_attempts: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct JobLease {
+    pub id: i64,
+    pub kind: String,
+    pub attempt: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeadLetter {
+    pub id: i64,
+    pub kind: String,
+    pub attempts: u32,
+    pub error: JobErrorClass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobErrorClass {
+    UnsupportedKind,
+    LeaseExpired,
+    Transient,
+}
+
+pub trait StorageBackend: Send + Sync {
+    fn open(data_dir: &Path) -> Result<Self>
+    where
+        Self: Sized;
+    fn close(self) -> Result<()>
+    where
+        Self: Sized;
+    fn ping(&self) -> Result<u32>;
+    fn stats(&self) -> Result<Stats>;
+    fn backup(&self, destination: &Path) -> Result<()>;
+
+    fn upsert_machine(&self, meta: MachineMeta<'_>) -> Result<()>;
+    fn get_cursor(&self, machine_id: &str, stream: &str, scope_id: &str) -> Result<Option<u64>>;
+    fn advance_cursor(
+        &self,
+        machine_id: &str,
+        stream: &str,
+        scope_id: &str,
+        cursor: u64,
+    ) -> Result<()>;
+
+    /// Return the durable job ID, including on repeated submissions of the same key.
+    fn enqueue_job(&self, job: NewJob<'_>, now: i64) -> Result<i64>;
+    /// Lease the next eligible job using Unix-second timestamps.
+    fn lease_next_job(&self, now: i64, lease_for: Duration) -> Result<Option<JobLease>>;
+    /// Return false if this lease has expired or been superseded.
+    fn complete_job(&self, lease: &JobLease, now: i64) -> Result<bool>;
+    /// Return false if this lease has expired or been superseded.
+    fn fail_job(&self, lease: &JobLease, now: i64, error: JobErrorClass) -> Result<bool>;
+    fn list_dead_letter_jobs(&self, limit: u32) -> Result<Vec<DeadLetter>>;
+}

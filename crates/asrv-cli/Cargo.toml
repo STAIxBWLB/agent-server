@@ -1,0 +1,23 @@
+[package]
+name = "asrv-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "asrv"
+path = "src/main.rs"
+
+[dependencies]
+asrv-server = { path = "../asrv-server" }
+asrv-storage = { path = "../asrv-storage" }
+clap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+staix-cli-output.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

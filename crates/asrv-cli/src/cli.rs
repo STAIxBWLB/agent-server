@@ -1,0 +1,132 @@
+use std::{net::IpAddr, path::PathBuf};
+
+use clap::{Parser, Subcommand, ValueEnum};
+
+#[derive(Parser)]
+#[command(name = "asrv", version, about = "Agent server")]
+pub struct Cli {
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[arg(long, global = true, value_enum, default_value = "auto")]
+    pub color: Color,
+    #[arg(long, global = true)]
+    pub ascii: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Color {
+    Auto,
+    Always,
+    Never,
+}
+
+impl Color {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Start the HTTP server.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: IpAddr,
+        #[arg(long, default_value_t = 8790)]
+        port: u16,
+        #[arg(long, env = "ASRV_HOME", default_value = "./data")]
+        data_dir: PathBuf,
+        #[arg(long, env = "ASRV_TOKEN_FILE")]
+        token_file: Option<PathBuf>,
+        #[arg(long)]
+        no_worker: bool,
+    },
+    /// Manage the single-owner bearer credential.
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+    /// Create an online SQLite snapshot.
+    Backup {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, env = "ASRV_HOME", default_value = "./data")]
+        data_dir: PathBuf,
+    },
+    /// Probe the public health endpoint.
+    Health {
+        #[arg(long, default_value = "http://127.0.0.1:8790")]
+        endpoint: String,
+    },
+    /// Probe the authenticated status endpoint.
+    Status {
+        #[arg(long, default_value = "http://127.0.0.1:8790")]
+        endpoint: String,
+        #[arg(long, env = "ASRV_TOKEN_FILE")]
+        token_file: Option<PathBuf>,
+    },
+    /// Print the binary version.
+    Version,
+}
+
+#[derive(Subcommand)]
+pub enum TokenCommand {
+    /// Generate a bearer credential.
+    Create {
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, env = "ASRV_HOME", default_value = "./data")]
+        data_dir: PathBuf,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn command_paths(command: &clap::Command, prefix: &str, paths: &mut Vec<String>) {
+        for child in command.get_subcommands() {
+            let path = format!("{prefix} {}", child.get_name());
+            // Clap automatically adds a help subcommand at every branch node.
+            if child.get_name() == "help" && prefix != "asrv" {
+                continue;
+            }
+            if child.get_subcommands().next().is_none() || child.get_name() == "help" {
+                paths.push(path);
+            } else {
+                command_paths(child, &path, paths);
+            }
+        }
+    }
+
+    #[test]
+    fn readme_cli_reference_matches_clap() {
+        let mut command = Cli::command();
+        command.build();
+        let mut actual = Vec::new();
+        command_paths(&command, "asrv", &mut actual);
+        actual.sort_unstable();
+
+        let readme = include_str!("../../../README.md");
+        let (_, reference) = readme
+            .split_once("## CLI reference\n")
+            .expect("README needs a CLI reference section");
+        let mut documented: Vec<_> = reference
+            .lines()
+            .take_while(|line| !line.starts_with("## "))
+            .filter_map(|line| line.strip_prefix("- `"))
+            .filter_map(|line| line.split_once('`'))
+            .map(|(command, _)| command)
+            .collect();
+        documented.sort_unstable();
+
+        assert_eq!(actual, documented);
+    }
+}

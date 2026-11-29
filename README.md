@@ -2,7 +2,7 @@
 
 Optional container-first central archive, hybrid vector recall, asynchronous enrichment, and cross-project insight server for the agent tool family (`ahub`, `amem`, `vmem`, `acon`, `ares`, `adec`, `arev`), built as a Rust workspace whose core indexing crate (`crates/asrv-index`) can support local shared indexing.
 
-Status: planned (`0.0.0`). The plan of record, architecture contracts, and delivery phases (`S1` to `S5`) live in issue #1.
+Status: S1 foundation (`0.1.0`). The plan of record, architecture contracts, and delivery phases (`S1` to `S5`) live in issue #1.
 
 ## Scope and boundaries
 
@@ -12,6 +12,22 @@ Status: planned (`0.0.0`). The plan of record, architecture contracts, and deliv
 - **Single-owner multi-machine baseline**: initial scope unifies one owner's workstations, remote dev containers, and repositories behind a hashed bearer principal and optional Access JWT verification. Multi-tenant RBAC is out of scope for v0.x.
 - **On-prem default + optional BYOK**: model and embedding providers use OpenAI-compatible HTTP endpoints (self-hosted `vLLM`, `SGLang`, `TEI`, `Ollama`, or an on-prem gateway by default; external APIs optional). Records flagged `pii` or `private` are hard-fenced to `onPrem: true` providers before request construction.
 - **Single-container Compose start**: ships as one minimal non-root OCI image (`asrv` Rust binary + bundled SQLite WAL + embedded vector index + persistent SQLite job queue) with a single `/data` volume and a generic `compose.yaml`, isolated behind a `StorageBackend` trait for a `PostgreSQL + pgvector` adapter (`S5`).
+
+## CLI reference
+
+- `asrv serve` starts the API and worker on `127.0.0.1:8790` by default. Use `--no-worker` for an API-only process.
+- `asrv token create` initializes the owner principal. Use `--out FILE` to write the raw token to a new file with mode `0600`.
+- `asrv backup` writes an online SQLite snapshot to a new path given by `--out FILE`.
+- `asrv health` probes the public health endpoint.
+- `asrv status` reports storage and queue counts using an owner token supplied by `--token-file FILE`.
+- `asrv version` prints the version. `asrv --version` is also available.
+- `asrv help` lists commands and flags.
+
+## Run with Compose
+
+Build the image with `docker compose --env-file .env.example build`. Create the host data directory, restrict it to the configured container UID/GID, then initialize the principal and token with `asrv token create --data-dir ./data --out ./asrv.token`. Arrange for the configured container UID to read the token file. Keep the token file outside the data volume.
+
+Run `docker compose --env-file .env.example up -d asrv` to publish on loopback. For a deployment behind a tunnel, run `docker compose --env-file .env.example --profile tunnel up -d asrv-tunnel` and connect the tunnel to the Compose network. Run only one service against the data directory.
 
 ## License
 
