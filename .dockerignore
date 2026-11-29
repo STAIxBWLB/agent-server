@@ -2,6 +2,7 @@
 .github
 .worktrees
 .agenthub
+target
 node_modules
 test
 fixtures
