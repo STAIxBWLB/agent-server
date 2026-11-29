@@ -14,7 +14,53 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  decision:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      reuse: ${{ steps.dedupe.outputs.reuse }}
+    steps:
+      - id: dedupe
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Any missing, different, or unreadable evidence leaves the matrix enabled.
+          verified_pr_tree() {
+            local api="repos/$GITHUB_REPOSITORY"
+            local pulls head main_tree pr_tree runs run jobs
+            pulls=$(gh api "$api/commits/$GITHUB_SHA/pulls?per_page=100") || return 1
+            head=$(jq -er --arg sha "$GITHUB_SHA" '
+              map(select(.merged_at != null and .merge_commit_sha == $sha and .base.ref == "main"))
+              | first | .head.sha | select(test("^[a-f0-9]{40}$"))
+            ' <<< "$pulls") || return 1
+            main_tree=$(gh api "$api/git/commits/$GITHUB_SHA" --jq .tree.sha) || return 1
+            pr_tree=$(gh api "$api/git/commits/$head" --jq .tree.sha) || return 1
+            [[ "$main_tree" =~ ^[a-f0-9]{40}$ && "$main_tree" == "$pr_tree" ]] || return 1
+            runs=$(gh api "$api/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head&status=success&per_page=1") || return 1
+            run=$(jq -er --arg head "$head" '
+              .workflow_runs[0] | select(.head_sha == $head and .conclusion == "success") | .id
+            ' <<< "$runs") || return 1
+            jobs=$(gh api "$api/actions/runs/$run/jobs?per_page=100") || return 1
+            jq -e '
+              [.jobs[] | select(.conclusion == "success") | .name] |
+              index("check (ubuntu-latest)") != null and index("check (macos-latest)") != null
+            ' <<< "$jobs" >/dev/null
+          }
+
+          if verified_pr_tree; then
+            echo "reuse=true" >> "$GITHUB_OUTPUT"
+            echo "Reusing both successful PR checks for the identical main tree."
+          fi
+
   check:
+    needs: decision
+    if: ${{ !cancelled() && needs.decision.outputs.reuse != 'true' }}
     name: check (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -25,6 +71,8 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          # Verify the immutable PR head tree that the main-push decision can reuse.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - run: rustup toolchain install 1.93.0 --profile minimal --component clippy --component rustfmt
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
