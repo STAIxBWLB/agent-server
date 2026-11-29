@@ -1,0 +1,7 @@
+mode = "advise"
+required_checks = ["check (ubuntu-latest)", "check (macos-latest)"]
+# Minimum review by risk tier (#1645): globs that make a change high, or that keep it low. A path no pattern names is medium, and a
+# path under [security] is always high. With this table commented out no tier is derived and every review stays as it is today.
+# [risk]
+# high = ["src/hub/sdlc-merge.ts", "src/local/**"]
+# low = ["docs/**", "*.md"]

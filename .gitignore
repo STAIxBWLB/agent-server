@@ -8,3 +8,7 @@ dist/
 !.env.example
 /asrv.token
 data/
+/.agenthub/*
+!/.agenthub/config.json
+!/.agenthub/routing.toml
+!/.agenthub/sdlc.toml
