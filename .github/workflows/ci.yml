@@ -19,9 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        exclude:
-          - os: ${{ github.event.pull_request.draft == true && 'macos-latest' || 'none' }}
+        os: ${{ fromJSON(github.event.pull_request.draft == true && github.event.action != 'ready_for_review' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
