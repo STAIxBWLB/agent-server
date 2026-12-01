@@ -2,6 +2,9 @@
 
 mod sqlite;
 
+pub use asrv_index::{
+    EmbeddingNamespace, IndexItem, ItemKey, ItemScope, ItemVector, SearchFilter, SearchHit,
+};
 pub use sqlite::SqliteStorageBackend;
 
 use std::{error::Error, path::Path, time::Duration};
@@ -67,6 +70,26 @@ pub trait StorageBackend: Send + Sync {
     fn ping(&self) -> Result<u32>;
     fn stats(&self) -> Result<Stats>;
     fn backup(&self, destination: &Path) -> Result<()>;
+
+    fn upsert_items(&self, items: &[IndexItem<'_>]) -> Result<()>;
+    fn put_vectors(
+        &self,
+        namespace: &EmbeddingNamespace<'_>,
+        vectors: &[ItemVector<'_>],
+    ) -> Result<()>;
+    fn lexical_search(
+        &self,
+        query: &str,
+        filter: SearchFilter<'_>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>>;
+    fn vector_search(
+        &self,
+        namespace: &EmbeddingNamespace<'_>,
+        query: &[f32],
+        filter: SearchFilter<'_>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>>;
 
     fn upsert_machine(&self, meta: MachineMeta<'_>) -> Result<()>;
     fn get_cursor(&self, machine_id: &str, stream: &str, scope_id: &str) -> Result<Option<u64>>;

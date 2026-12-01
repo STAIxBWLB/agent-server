@@ -1,0 +1,63 @@
+use rusqlite::{Error, Result};
+use serde_json::to_string;
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Debug)]
+pub struct EmbeddingNamespace<'a> {
+    pub model: &'a str,
+    pub version: &'a str,
+    pub dimensions: usize,
+}
+
+impl EmbeddingNamespace<'_> {
+    pub fn id(&self) -> String {
+        // RFC 8785 orders these ASCII property names lexicographically.
+        let model = to_string(self.model).expect("serializing a string cannot fail");
+        let version = to_string(self.version).expect("serializing a string cannot fail");
+        let canonical = format!(
+            r#"{{"dimensions":{},"model":{model},"normalized":true,"version":{version}}}"#,
+            self.dimensions
+        );
+        hex::encode(Sha256::digest(canonical.as_bytes()))
+    }
+
+    pub(crate) fn validate(&self, values: &[f32]) -> Result<()> {
+        if self.model.trim().is_empty()
+            || self.version.trim().is_empty()
+            || values.is_empty()
+            || values.len() != self.dimensions
+        {
+            return Err(Error::InvalidQuery);
+        }
+        // Accumulate in f64 to avoid overflow and loss from long vectors.
+        let norm_squared: f64 = values.iter().map(|&x| f64::from(x).powi(2)).sum();
+        if !(0.999..=1.001).contains(&norm_squared) {
+            return Err(Error::InvalidQuery);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn encode(vector: &[f32]) -> Vec<u8> {
+    vector
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+pub(crate) fn dot(blob: &[u8], query: &[f32]) -> Result<f64> {
+    if blob.len() != std::mem::size_of_val(query) {
+        return Err(Error::InvalidQuery);
+    }
+    let score: f64 = blob
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(query)
+        .map(|(bytes, &q)| f64::from(f32::from_le_bytes(*bytes)) * f64::from(q))
+        .sum();
+    if !score.is_finite() {
+        return Err(Error::InvalidQuery);
+    }
+    Ok(score)
+}
