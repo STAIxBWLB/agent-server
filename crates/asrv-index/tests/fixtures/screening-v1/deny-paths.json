@@ -1,0 +1,174 @@
+[
+  {
+    "path": "repo/nested/.maru/secrets/fixture.txt",
+    "extra": [],
+    "denied": true
+  },
+  {
+    "path": "repo/nested/.maru/secrets-old/fixture.txt",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/.agenthub/state/fixture.txt",
+    "extra": [],
+    "denied": true
+  },
+  {
+    "path": "repo/nested/.agenthub/state-old/fixture.txt",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/.agenthub/archive/fixture.txt",
+    "extra": [],
+    "denied": true
+  },
+  {
+    "path": "repo/nested/.agenthub/archive-old/fixture.txt",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/.env.local",
+    "extra": [],
+    "denied": true
+  },
+  {
+    "path": "repo/nested/demo.env.local",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/example.pem",
+    "extra": [],
+    "denied": true
+  },
+  {
+    "path": "repo/nested/example.pem.txt",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/example.key",
+    "extra": [],
+    "denied": true
+  },
+  {
+    "path": "repo/nested/example.key.txt",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/id_rsa.pub",
+    "extra": [],
+    "denied": true
+  },
+  {
+    "path": "repo/nested/demo_id_rsa.pub",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/id_ed25519.pub",
+    "extra": [],
+    "denied": true
+  },
+  {
+    "path": "repo/nested/demo_id_ed25519.pub",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/credentials.json",
+    "extra": [],
+    "denied": true
+  },
+  {
+    "path": "repo/nested/credentials-old",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/auth.json",
+    "extra": [],
+    "denied": true
+  },
+  {
+    "path": "repo/nested/auth.json.bak",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/.netrc",
+    "extra": [],
+    "denied": true
+  },
+  {
+    "path": "repo/nested/.netrc.bak",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/.npmrc",
+    "extra": [],
+    "denied": true
+  },
+  {
+    "path": "repo/nested/.npmrc.bak",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/.pypirc",
+    "extra": [],
+    "denied": true
+  },
+  {
+    "path": "repo/nested/.pypirc.bak",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/fixture.txt",
+    "extra": [
+      "sted/fi"
+    ],
+    "denied": true
+  },
+  {
+    "path": "repo/nested/fixture.txt",
+    "extra": [
+      "STED/FI"
+    ],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/fixture.txt",
+    "extra": [
+      "",
+      "restricted"
+    ],
+    "denied": false
+  },
+  {
+    "path": "repo/.env.template/ordinary.txt",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/EXAMPLE.PEM",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/.ENV",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/.MARU/secrets/fixture.txt",
+    "extra": [],
+    "denied": false
+  }
+]

@@ -20,3 +20,9 @@ pub use hybrid::{
 };
 pub use rrf::{FusedHit, fuse_rrf};
 pub use vector::EmbeddingNamespace;
+
+mod screen;
+
+pub use screen::{
+    DropCounts, ScreenItem, ScreenOutcome, ScreenPolicy, ScreenPolicyError, screen_item,
+};
