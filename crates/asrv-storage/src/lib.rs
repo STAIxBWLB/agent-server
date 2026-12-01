@@ -8,8 +8,8 @@ pub use asrv_index::{
     PutReport, SearchFilter, SearchHit,
 };
 pub use embedding::{
-    EMBED_BATCH, EmbeddingCandidate, EmbeddingItemFailure, EmbeddingOutcome, EmbeddingResult,
-    EmbeddingStage, EmbeddingStageError,
+    EMBED_BATCH, EmbeddingCandidate, EmbeddingItemFailure, EmbeddingOutcome, EmbeddingProgress,
+    EmbeddingResult, EmbeddingStage, EmbeddingStageError, EmbeddingSwitchError,
 };
 pub use sqlite::SqliteStorageBackend;
 
@@ -115,7 +115,8 @@ pub trait StorageBackend: Send + Sync {
         results: &[EmbeddingResult<'_>],
         now: i64,
     ) -> Result<()>;
-    fn switch_embedding(&self, namespace_id: &str) -> Result<()>;
+    fn embedding_progress(&self, namespace_id: &str) -> Result<EmbeddingProgress>;
+    fn switch_embedding(&self, namespace_id: &str) -> Result<EmbeddingProgress>;
     fn active_embedding_namespace(&self) -> Result<Option<String>>;
 
     fn upsert_machine(&self, meta: MachineMeta<'_>) -> Result<()>;

@@ -11,9 +11,9 @@ use asrv_index::{HYBRID_SCHEMA, HybridIndex};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    DeadLetter, EmbeddingCandidate, EmbeddingNamespace, EmbeddingResult, EmbeddingStage, IndexItem,
-    ItemVector, JobCounts, JobErrorClass, JobLease, MachineMeta, NewJob, PutReport, Result,
-    SearchFilter, SearchHit, Stats, StorageBackend,
+    DeadLetter, EmbeddingCandidate, EmbeddingNamespace, EmbeddingProgress, EmbeddingResult,
+    EmbeddingStage, IndexItem, ItemVector, JobCounts, JobErrorClass, JobLease, MachineMeta, NewJob,
+    PutReport, Result, SearchFilter, SearchHit, Stats, StorageBackend,
 };
 
 const MIGRATIONS: &[&str] = &[
@@ -195,7 +195,12 @@ impl StorageBackend for SqliteStorageBackend {
         embedding::finish(&mut connection, lease, namespace, results, now)
     }
 
-    fn switch_embedding(&self, namespace_id: &str) -> Result<()> {
+    fn embedding_progress(&self, namespace_id: &str) -> Result<EmbeddingProgress> {
+        let connection = self.lock()?;
+        embedding::progress(&connection, namespace_id)
+    }
+
+    fn switch_embedding(&self, namespace_id: &str) -> Result<EmbeddingProgress> {
         let mut connection = self.lock()?;
         embedding::switch(&mut connection, namespace_id)
     }

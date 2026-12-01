@@ -112,6 +112,10 @@ fn index_rebuild_queues_configured_provider_and_switch_requires_confirmation() {
     let id = queued["namespaceId"].as_str().unwrap();
     assert_eq!(id.len(), 64);
     assert!(queued["jobId"].is_i64());
+    for count in ["written", "failed", "skipped"] {
+        assert_eq!(queued[count], 0);
+    }
+    assert!(queued["upstreamModel"].is_null());
 
     let unconfirmed = run(dir.path(), &["index", "switch", "--namespace", id]);
     assert!(!unconfirmed.status.success());
@@ -125,9 +129,7 @@ fn index_rebuild_queues_configured_provider_and_switch_requires_confirmation() {
         &["index", "switch", "--namespace", id, "--confirm"],
     );
     assert!(!incomplete.status.success());
-    assert!(
-        String::from_utf8(incomplete.stderr)
-            .unwrap()
-            .contains("no completed rebuild")
-    );
+    let refusal = String::from_utf8(incomplete.stderr).unwrap();
+    assert!(refusal.contains("no completed rebuild"));
+    assert!(refusal.contains("written 0, failed 0, skipped 0, upstream model unavailable"));
 }

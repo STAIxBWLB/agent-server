@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use asrv_server::stage_embedding;
-use asrv_storage::{SqliteStorageBackend, StorageBackend};
+use asrv_storage::{EmbeddingProgress, SqliteStorageBackend, StorageBackend};
 use clap::Subcommand;
 use serde_json::json;
 
@@ -14,7 +14,7 @@ pub enum IndexCommand {
         #[arg(long)]
         provider: String,
     },
-    /// Make a fully built embedding namespace active.
+    /// Make a fully processed namespace with usable vectors active.
     Switch {
         #[arg(long)]
         namespace: String,
@@ -26,43 +26,74 @@ pub enum IndexCommand {
 pub fn run(cli: &Cli, command: &IndexCommand, data_dir: &Path) -> Result<(), Failure> {
     match command {
         IndexCommand::Rebuild { provider } => {
-            let (namespace_id, job_id) = stage_embedding(data_dir, provider).map_err(|error| {
-                Failure::new(
-                    "could not queue the embedding rebuild",
-                    error.to_string(),
-                    "Check config.json and the data directory.",
-                )
-            })?;
-            output(
+            let (namespace, job_id, progress) =
+                stage_embedding(data_dir, provider).map_err(|error| {
+                    Failure::new(
+                        "could not queue the embedding rebuild",
+                        error.to_string(),
+                        "Check config.json and the data directory.",
+                    )
+                })?;
+            report_progress(
                 cli,
                 "Embedding rebuild queued",
-                &json!({ "namespaceId": namespace_id, "jobId": job_id }),
-                &[("Namespace", namespace_id), ("Job ID", job_id.to_string())],
+                &namespace,
+                Some(job_id),
+                &progress,
             )
         }
-        IndexCommand::Switch { namespace, confirm } => {
-            if !confirm {
-                return Err(Failure::new(
-                    "could not switch the embedding namespace",
-                    "explicit confirmation is required",
-                    "Pass --confirm to switch namespaces.",
-                ));
-            }
-            SqliteStorageBackend::open(data_dir)
+        IndexCommand::Switch { namespace, .. } => {
+            let progress = SqliteStorageBackend::open(data_dir)
                 .and_then(|storage| storage.switch_embedding(namespace))
                 .map_err(|error| {
                     Failure::new(
                         "could not switch the embedding namespace",
                         error.to_string(),
-                        "Check that the rebuild has completed with full coverage.",
+                        "Wait for the rebuild. If no vectors were written, check the provider model and dimensions, then rebuild.",
                     )
                 })?;
-            output(
+            report_progress(
                 cli,
                 "Embedding namespace active",
-                &json!({ "namespaceId": namespace }),
-                &[("Namespace", namespace.clone())],
+                namespace,
+                None,
+                &progress,
             )
         }
     }
+}
+
+fn report_progress(
+    cli: &Cli,
+    title: &str,
+    namespace: &str,
+    job_id: Option<i64>,
+    progress: &EmbeddingProgress,
+) -> Result<(), Failure> {
+    let mut payload = json!({
+        "namespaceId": namespace,
+        "written": progress.written,
+        "failed": progress.failed,
+        "skipped": progress.skipped,
+        "upstreamModel": progress.upstream_model,
+    });
+    let mut fields = vec![
+        ("Namespace", namespace.to_owned()),
+        ("Written", progress.written.to_string()),
+        ("Failed", progress.failed.to_string()),
+        ("Skipped", progress.skipped.to_string()),
+        (
+            "Upstream model",
+            progress
+                .upstream_model
+                .as_deref()
+                .unwrap_or("unavailable")
+                .to_owned(),
+        ),
+    ];
+    if let Some(job_id) = job_id {
+        payload["jobId"] = json!(job_id);
+        fields.insert(1, ("Job ID", job_id.to_string()));
+    }
+    output(cli, title, &payload, &fields)
 }

@@ -8,8 +8,42 @@ pub struct EmbeddingStage {
     pub provider: String,
     pub on_prem: bool,
     pub upstream_model: Option<String>,
-    pub failed_items: u64,
 }
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EmbeddingProgress {
+    pub written: u64,
+    pub failed: u64,
+    pub skipped: u64,
+    pub upstream_model: Option<String>,
+}
+
+impl std::fmt::Display for EmbeddingProgress {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "written {}, failed {}, skipped {}, upstream model {}",
+            self.written,
+            self.failed,
+            self.skipped,
+            self.upstream_model.as_deref().unwrap_or("unavailable")
+        )
+    }
+}
+
+#[derive(Debug)]
+pub struct EmbeddingSwitchError {
+    pub reason: &'static str,
+    pub progress: EmbeddingProgress,
+}
+
+impl std::fmt::Display for EmbeddingSwitchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} ({})", self.reason, self.progress)
+    }
+}
+
+impl std::error::Error for EmbeddingSwitchError {}
 
 pub struct EmbeddingCandidate {
     pub key: ItemKey,
@@ -24,7 +58,10 @@ pub enum EmbeddingOutcome<'a> {
         upstream_model: &'a str,
     },
     SkippedOffPrem,
-    Failed(EmbeddingItemFailure),
+    Failed {
+        reason: EmbeddingItemFailure,
+        upstream_model: Option<&'a str>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -69,7 +106,6 @@ impl EmbeddingStage {
             provider,
             on_prem,
             upstream_model: None,
-            failed_items: 0,
         }
     }
 }

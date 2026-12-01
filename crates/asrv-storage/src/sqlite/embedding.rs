@@ -5,8 +5,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
     EMBED_BATCH, EmbeddingCandidate, EmbeddingItemFailure, EmbeddingNamespace, EmbeddingOutcome,
-    EmbeddingResult, EmbeddingStage, EmbeddingStageError, ItemKey, ItemScope, ItemVector, JobLease,
-    PrivacyTier, Result,
+    EmbeddingProgress, EmbeddingResult, EmbeddingStage, EmbeddingStageError, EmbeddingSwitchError,
+    ItemKey, ItemScope, ItemVector, JobLease, PrivacyTier, Result,
 };
 
 pub(super) const SCHEMA: &str = "
@@ -111,13 +111,8 @@ pub(super) fn stage(db: &mut Connection, stage: &EmbeddingStage, now: i64) -> Re
 pub(super) fn load(db: &Connection, job_id: i64) -> Result<Option<EmbeddingStage>> {
     Ok(db
         .query_row(
-            "SELECT stage.namespace_id, provider, on_prem, upstream_model,
-                    (SELECT COUNT(*) FROM embedding_outcomes o JOIN embedding_source s
-                       ON o.kind = s.kind AND o.scope_id = s.scope_id AND o.item_id = s.item_id
-                      AND o.content_sha256 = s.content_sha256
-                     WHERE o.namespace_id = stage.namespace_id AND o.status GLOB 'failed_*'
-                       AND (stage.on_prem OR s.privacy_tier = 'standard'))
-             FROM embedding_stages stage WHERE job_id = ?1",
+            "SELECT namespace_id, provider, on_prem, upstream_model
+             FROM embedding_stages WHERE job_id = ?1",
             [job_id],
             |row| {
                 Ok(EmbeddingStage {
@@ -125,8 +120,6 @@ pub(super) fn load(db: &Connection, job_id: i64) -> Result<Option<EmbeddingStage
                     provider: row.get(1)?,
                     on_prem: row.get(2)?,
                     upstream_model: row.get(3)?,
-                    // SQLite COUNT returns a nonnegative signed integer.
-                    failed_items: row.get::<_, i64>(4)? as u64,
                 })
             },
         )
@@ -192,6 +185,8 @@ pub(super) fn finish(
     if id != namespace.id() {
         return Err(io::Error::other("embedding provider namespace changed").into());
     }
+    // ponytail: the worker supplies at most 16 results. Each freshness check
+    // uses the source's unique key and never scans the joined FTS view.
     let mut vectors = Vec::new();
     for result in results {
         let item = result.item;
@@ -209,7 +204,7 @@ pub(super) fn finish(
         let status = match (&result.outcome, eligible) {
             (EmbeddingOutcome::Written { .. }, true) => "written",
             (EmbeddingOutcome::SkippedOffPrem, false) => "skipped_off_prem",
-            (EmbeddingOutcome::Failed(reason), true) => match reason {
+            (EmbeddingOutcome::Failed { reason, .. }, true) => match reason {
                 EmbeddingItemFailure::EmptyInput => "failed_empty_input",
                 EmbeddingItemFailure::InputRejected => "failed_input_rejected",
                 EmbeddingItemFailure::InvalidVector => "failed_invalid_vector",
@@ -221,33 +216,58 @@ pub(super) fn finish(
                 .into());
             }
         };
-        let changed = tx.execute(
-            "INSERT INTO embedding_outcomes
-             SELECT ?1, kind, scope_id, item_id, content_sha256, ?2 FROM embedding_source
-             WHERE kind = ?3 AND scope_id = ?4 AND item_id = ?5 AND content_sha256 = ?6 AND privacy_tier = ?7
-             ON CONFLICT(namespace_id, kind, scope_id, item_id) DO UPDATE SET
-               content_sha256 = excluded.content_sha256, status = excluded.status",
-            params![id, status, kind, item.key.scope_id, item.key.item_id, item.content_sha256, tier],
+        let source_lookup = match item.key.scope {
+            ItemScope::Amem => "SELECT EXISTS(SELECT 1 FROM amem_entries
+                WHERE entry_id = ?1 AND project_id = ?2 AND content_sha256 = ?3 AND privacy_tier = ?4)",
+            ItemScope::Vmem => "SELECT EXISTS(SELECT 1 FROM vmem_notes
+                WHERE stem = ?1 AND vault_id = ?2 AND content_sha256 = ?3 AND privacy_tier = ?4)",
+        };
+        let current: bool = tx.prepare_cached(source_lookup)?.query_row(
+            params![
+                item.key.item_id,
+                item.key.scope_id,
+                item.content_sha256,
+                tier
+            ],
+            |row| row.get(0),
         )?;
-        if changed == 0 {
+        if !current {
             continue;
         }
+        tx.prepare_cached(
+            "INSERT INTO embedding_outcomes VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(namespace_id, kind, scope_id, item_id) DO UPDATE SET
+               content_sha256 = excluded.content_sha256, status = excluded.status",
+        )?
+        .execute(params![
+            id,
+            kind,
+            item.key.scope_id,
+            item.key.item_id,
+            item.content_sha256,
+            status
+        ])?;
+
+        let observed_model = match &result.outcome {
+            EmbeddingOutcome::Written { upstream_model, .. } => Some(*upstream_model),
+            EmbeddingOutcome::Failed { upstream_model, .. } => *upstream_model,
+            EmbeddingOutcome::SkippedOffPrem => None,
+        };
+        if let Some(model) = observed_model {
+            let expected = pinned_upstream.get_or_insert_with(|| model.to_owned());
+            if expected.as_str() != model {
+                return Err(EmbeddingStageError::UpstreamModelChanged.into());
+            }
+        }
         match &result.outcome {
-            EmbeddingOutcome::Written {
-                values,
-                upstream_model,
-            } => {
-                let expected = pinned_upstream.get_or_insert_with(|| (*upstream_model).to_owned());
-                if expected.as_str() != *upstream_model {
-                    return Err(EmbeddingStageError::UpstreamModelChanged.into());
-                }
+            EmbeddingOutcome::Written { values, .. } => {
                 vectors.push(ItemVector {
                     key: &item.key,
                     expected_sha256: &item.content_sha256,
                     values,
                 });
             }
-            EmbeddingOutcome::SkippedOffPrem | EmbeddingOutcome::Failed(_) => {
+            EmbeddingOutcome::SkippedOffPrem | EmbeddingOutcome::Failed { .. } => {
                 tx.execute(
                     "DELETE FROM item_vectors WHERE namespace_id = ?1 AND kind = ?2 AND scope_id = ?3 AND item_id = ?4",
                     params![id, kind, item.key.scope_id, item.key.item_id],
@@ -283,8 +303,42 @@ fn has_uncovered(db: &Connection, id: &str, on_prem: bool) -> rusqlite::Result<b
     )
 }
 
-pub(super) fn switch(db: &mut Connection, id: &str) -> Result<()> {
+pub(super) fn progress(db: &Connection, id: &str) -> Result<EmbeddingProgress> {
+    // Only administrative commands request the rollup. Every source lookup here
+    // joins a unique base-table key and avoids reading the FTS body.
+    Ok(db.query_row(
+        "WITH current AS (
+             SELECT o.*, a.privacy_tier FROM embedding_outcomes o JOIN amem_entries a
+               ON a.entry_id = o.item_id AND a.project_id = o.scope_id AND a.content_sha256 = o.content_sha256
+             WHERE o.namespace_id = ?1 AND o.kind = 'amem'
+             UNION ALL
+             SELECT o.*, n.privacy_tier FROM embedding_outcomes o JOIN vmem_notes n
+               ON n.vault_id = o.scope_id AND n.stem = o.item_id AND n.content_sha256 = o.content_sha256
+             WHERE o.namespace_id = ?1 AND o.kind = 'vmem'
+         )
+         SELECT COUNT(*) FILTER (WHERE (stage.on_prem OR c.privacy_tier = 'standard')
+                                        AND c.status = 'written' AND v.namespace_id IS NOT NULL),
+                COUNT(*) FILTER (WHERE (stage.on_prem OR c.privacy_tier = 'standard')
+                                        AND c.status GLOB 'failed_*'),
+                COUNT(*) FILTER (WHERE NOT stage.on_prem AND c.privacy_tier <> 'standard'
+                                        AND c.status = 'skipped_off_prem'),
+                (SELECT upstream_model FROM embedding_stages WHERE namespace_id = ?1)
+         FROM current c JOIN embedding_stages stage ON stage.namespace_id = c.namespace_id
+         LEFT JOIN item_vectors v ON v.namespace_id = c.namespace_id AND v.kind = c.kind
+            AND v.scope_id = c.scope_id AND v.item_id = c.item_id AND v.content_sha256 = c.content_sha256",
+        [id],
+        |row| Ok(EmbeddingProgress {
+            written: row.get::<_, i64>(0)? as u64,
+            failed: row.get::<_, i64>(1)? as u64,
+            skipped: row.get::<_, i64>(2)? as u64,
+            upstream_model: row.get(3)?,
+        }),
+    )?)
+}
+
+pub(super) fn switch(db: &mut Connection, id: &str) -> Result<EmbeddingProgress> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let progress = progress(&tx, id)?;
     let on_prem: Option<bool> = tx
         .query_row(
             "SELECT s.on_prem FROM embedding_stages s JOIN jobs j ON j.id = s.job_id
@@ -294,12 +348,24 @@ pub(super) fn switch(db: &mut Connection, id: &str) -> Result<()> {
         )
         .optional()?;
     let Some(on_prem) = on_prem else {
-        return Err(io::Error::other("embedding namespace has no completed rebuild").into());
+        return Err(EmbeddingSwitchError {
+            reason: "embedding namespace has no completed rebuild",
+            progress,
+        }
+        .into());
     };
     if has_uncovered(&tx, id, on_prem)? {
-        return Err(io::Error::other(
-            "embedding namespace coverage is incomplete; rebuild before switching",
-        )
+        return Err(EmbeddingSwitchError {
+            reason: "embedding namespace coverage is incomplete",
+            progress,
+        }
+        .into());
+    }
+    if progress.written == 0 {
+        return Err(EmbeddingSwitchError {
+            reason: "embedding namespace has no current written vectors",
+            progress,
+        }
         .into());
     }
     tx.execute(
@@ -308,5 +374,5 @@ pub(super) fn switch(db: &mut Connection, id: &str) -> Result<()> {
         [id],
     )?;
     tx.commit()?;
-    Ok(())
+    Ok(progress)
 }

@@ -6,16 +6,30 @@ use std::{
 
 use asrv_providers::{EmbedItem, EmbeddingConfig, EmbeddingInput, ItemFailure, ProviderError};
 use asrv_storage::{
-    EmbeddingItemFailure, EmbeddingOutcome, EmbeddingResult, EmbeddingStage, EmbeddingStageError,
-    JobErrorClass, JobLease, SqliteStorageBackend, StorageBackend,
+    EmbeddingItemFailure, EmbeddingOutcome, EmbeddingProgress, EmbeddingResult, EmbeddingStage,
+    EmbeddingStageError, JobErrorClass, JobLease, SqliteStorageBackend, StorageBackend,
 };
 
 use crate::{ServerError, unix_seconds};
 
+// ponytail: one worker batch serves up to 16 items with a 20-second aggregate
+// deadline and a 10-second HTTP deadline per request. Slow providers need
+// smaller inputs or a separately tuned worker before raising these bounds.
 const BATCH_SIZE: u32 = 16;
 
-pub fn stage_embedding(data_dir: &Path, provider_name: &str) -> Result<(String, i64), ServerError> {
-    let provider = EmbeddingConfig::load(data_dir)?.provider(provider_name)?;
+pub fn stage_embedding(
+    data_dir: &Path,
+    provider_name: &str,
+) -> Result<(String, i64, EmbeddingProgress), ServerError> {
+    stage_with_config(data_dir, provider_name, EmbeddingConfig::load(data_dir)?)
+}
+
+fn stage_with_config(
+    data_dir: &Path,
+    provider_name: &str,
+    config: EmbeddingConfig,
+) -> Result<(String, i64, EmbeddingProgress), ServerError> {
+    let provider = config.provider(provider_name)?;
     let stage = EmbeddingStage::new(
         provider_name.to_owned(),
         &provider.namespace(),
@@ -25,13 +39,25 @@ pub fn stage_embedding(data_dir: &Path, provider_name: &str) -> Result<(String, 
     let job_id = storage
         .stage_embedding(&stage, unix_seconds()?)
         .map_err(stage_error)?;
-    Ok((stage.namespace_id, job_id))
+    let progress = storage
+        .embedding_progress(&stage.namespace_id)
+        .map_err(|_| ServerError::Storage)?;
+    Ok((stage.namespace_id, job_id, progress))
 }
 
 pub async fn run_embed_batch(
     storage: Arc<dyn StorageBackend>,
     data_dir: PathBuf,
     lease: JobLease,
+) -> Result<(), ServerError> {
+    run_with_config_loader(storage, data_dir, lease, EmbeddingConfig::load).await
+}
+
+async fn run_with_config_loader(
+    storage: Arc<dyn StorageBackend>,
+    data_dir: PathBuf,
+    lease: JobLease,
+    load_config: fn(&Path) -> Result<EmbeddingConfig, ProviderError>,
 ) -> Result<(), ServerError> {
     let read_storage = Arc::clone(&storage);
     let job_id = lease.id;
@@ -40,7 +66,7 @@ pub async fn run_embed_batch(
             .embedding_stage(job_id)
             .map_err(|_| ServerError::Storage)?
             .ok_or(ServerError::EmbeddingStage)?;
-        let provider = EmbeddingConfig::load(&data_dir)?.provider(&stage.provider)?;
+        let provider = load_config(&data_dir)?.provider(&stage.provider)?;
         if provider.namespace().id() != stage.namespace_id || provider.on_prem() != stage.on_prem {
             return Err(ServerError::EmbeddingStageConfigMismatch);
         }
@@ -75,11 +101,17 @@ pub async fn run_embed_batch(
                             .ok_or(ServerError::EmbeddingStage)?,
                     },
                     EmbedItem::SkippedOffPrem => EmbeddingOutcome::SkippedOffPrem,
-                    EmbedItem::Failed(reason) => EmbeddingOutcome::Failed(match reason {
-                        ItemFailure::EmptyInput => EmbeddingItemFailure::EmptyInput,
-                        ItemFailure::InputRejected => EmbeddingItemFailure::InputRejected,
-                        ItemFailure::InvalidVector => EmbeddingItemFailure::InvalidVector,
-                    }),
+                    EmbedItem::Failed(reason) => EmbeddingOutcome::Failed {
+                        reason: match reason {
+                            ItemFailure::EmptyInput => EmbeddingItemFailure::EmptyInput,
+                            ItemFailure::InputRejected => EmbeddingItemFailure::InputRejected,
+                            ItemFailure::InvalidVector => EmbeddingItemFailure::InvalidVector,
+                        },
+                        upstream_model: match reason {
+                            ItemFailure::InvalidVector => outcome.upstream_model.as_deref(),
+                            _ => None,
+                        },
+                    },
                 };
                 Ok(EmbeddingResult { item, outcome })
             })
@@ -126,6 +158,18 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    fn load_test_config(data_dir: &Path) -> Result<EmbeddingConfig, ProviderError> {
+        let bytes = std::fs::read(data_dir.join("config.json")).unwrap();
+        Ok(serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn stage_test(
+        data_dir: &Path,
+        provider: &str,
+    ) -> Result<(String, i64, EmbeddingProgress), ServerError> {
+        stage_with_config(data_dir, provider, load_test_config(data_dir)?)
+    }
 
     #[tokio::test]
     async fn off_prem_worker_skips_restricted_rows_and_switches_only_after_coverage() {
@@ -182,16 +226,22 @@ mod tests {
                 item(&pii, PrivacyTier::Pii, "pii text"),
             ])
             .unwrap();
-        let (id, job_id) = stage_embedding(data.path(), "offprem").unwrap();
+        let (id, job_id, initial) = stage_test(data.path(), "offprem").unwrap();
+        assert_eq!(initial, EmbeddingProgress::default());
         let stage = storage.embedding_stage(job_id).unwrap().unwrap();
         let run_once = || async {
             let lease = storage
                 .lease_next_job(unix_seconds().unwrap(), std::time::Duration::from_secs(30))
                 .unwrap()
                 .unwrap();
-            run_embed_batch(Arc::clone(&storage), data.path().to_path_buf(), lease)
-                .await
-                .unwrap();
+            run_with_config_loader(
+                Arc::clone(&storage),
+                data.path().to_path_buf(),
+                lease,
+                load_test_config,
+            )
+            .await
+            .unwrap();
         };
 
         assert!(storage.switch_embedding(&id).is_err());
@@ -205,10 +255,9 @@ mod tests {
         assert!(storage.switch_embedding(&id).is_err());
         assert_eq!(storage.active_embedding_namespace().unwrap(), None);
         write_config(None, "1");
-        assert_eq!(
-            stage_embedding(data.path(), "offprem").unwrap(),
-            (id.clone(), job_id)
-        );
+        let (resumed_id, resumed_job, resumed) = stage_test(data.path(), "offprem").unwrap();
+        assert_eq!((resumed_id, resumed_job), (id.clone(), job_id));
+        assert_eq!(resumed.skipped, 2);
         run_once().await;
         assert_eq!(requests.load(Ordering::Relaxed), 1);
         storage.switch_embedding(&id).unwrap();
@@ -217,7 +266,7 @@ mod tests {
             Some(id.as_str())
         );
 
-        let provider = EmbeddingConfig::load(data.path())
+        let provider = load_test_config(data.path())
             .unwrap()
             .provider("offprem")
             .unwrap();
@@ -240,7 +289,7 @@ mod tests {
                 .as_deref(),
             Some("resolved-embedding-2")
         );
-        let refusal = stage_embedding(data.path(), "offprem").unwrap_err();
+        let refusal = stage_test(data.path(), "offprem").unwrap_err();
         assert!(matches!(
             refusal,
             ServerError::EmbeddingStageCause(EmbeddingStageError::ActiveNamespace)
@@ -251,7 +300,7 @@ mod tests {
                 .contains("other than the active namespace")
         );
         write_config(None, "2");
-        let (next_id, _) = stage_embedding(data.path(), "offprem").unwrap();
+        let (next_id, _, _) = stage_test(data.path(), "offprem").unwrap();
         assert_ne!(id, next_id);
         assert!(storage.switch_embedding(&next_id).is_err());
         assert_eq!(
@@ -339,26 +388,27 @@ mod tests {
             })
             .collect::<Vec<_>>();
         storage.upsert_items(&items).unwrap();
-        let (namespace, job_id) = stage_embedding(data.path(), "test").unwrap();
+        let (namespace, _, _) = stage_test(data.path(), "test").unwrap();
         let lease = storage
             .lease_next_job(unix_seconds().unwrap(), Duration::from_secs(30))
             .unwrap()
             .unwrap();
-        run_embed_batch(Arc::clone(&storage), data.path().to_path_buf(), lease)
-            .await
-            .unwrap();
-        assert_eq!(
-            storage
-                .embedding_stage(job_id)
-                .unwrap()
-                .unwrap()
-                .failed_items,
-            3
-        );
+        run_with_config_loader(
+            Arc::clone(&storage),
+            data.path().to_path_buf(),
+            lease,
+            load_test_config,
+        )
+        .await
+        .unwrap();
         assert!(storage.list_dead_letter_jobs(5).unwrap().is_empty());
-        storage.switch_embedding(&namespace).unwrap();
+        let progress = storage.switch_embedding(&namespace).unwrap();
+        assert_eq!(
+            (progress.written, progress.failed, progress.skipped),
+            (1, 3, 0)
+        );
 
-        let provider = EmbeddingConfig::load(data.path())
+        let provider = load_test_config(data.path())
             .unwrap()
             .provider("test")
             .unwrap();
@@ -372,6 +422,47 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].key.item_id, "entry-good");
+        // The same provider always returns two-dimensional vectors. A
+        // three-dimensional staging namespace therefore has no usable vectors.
+        let config_path = data.path().join("config.json");
+        let mut config: Value =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        config["embeddingProviders"]["test"]["dimensions"] = json!(3);
+        std::fs::write(config_path, config.to_string()).unwrap();
+        let (invalid_namespace, _, _) = stage_test(data.path(), "test").unwrap();
+        let lease = storage
+            .lease_next_job(unix_seconds().unwrap(), Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        run_with_config_loader(
+            Arc::clone(&storage),
+            data.path().to_path_buf(),
+            lease,
+            load_test_config,
+        )
+        .await
+        .unwrap();
+        let error = storage.switch_embedding(&invalid_namespace).unwrap_err();
+        let error = error
+            .downcast::<asrv_storage::EmbeddingSwitchError>()
+            .unwrap();
+        assert_eq!(
+            error.reason,
+            "embedding namespace has no current written vectors"
+        );
+        assert_eq!(
+            (
+                error.progress.written,
+                error.progress.failed,
+                error.progress.skipped
+            ),
+            (0, 4, 0)
+        );
+        assert_eq!(error.progress.upstream_model.as_deref(), Some("resolved-2"));
+        assert_eq!(
+            storage.active_embedding_namespace().unwrap().as_deref(),
+            Some(namespace.as_str())
+        );
         spy.abort();
         let _ = spy.await;
     }
