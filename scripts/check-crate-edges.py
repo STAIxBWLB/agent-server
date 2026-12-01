@@ -26,6 +26,8 @@ def check(metadata):
         libsqlite3-sys linux-raw-sys once_cell pin-project-lite pkg-config
         proc-macro2 quote r-efi rand_core rsqlite-vfs rusqlite rustix rustversion
         shlex slab smallvec sqlite-wasm-rs syn tempfile thiserror thiserror-impl
+        block-buffer cpufeatures crypto-common digest generic-array hex itoa memchr
+        serde serde_core serde_derive serde_json sha2 typenum version_check zmij
         unicode-ident vcpkg wasm-bindgen wasm-bindgen-macro
         wasm-bindgen-macro-support wasm-bindgen-shared windows-link windows-sys
     """.split())

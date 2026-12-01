@@ -71,7 +71,10 @@ dependencies = [
 name = "asrv-index"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "rusqlite",
+ "serde_json",
+ "sha2",
  "tempfile",
 ]
 

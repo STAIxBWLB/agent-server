@@ -5,14 +5,16 @@ use std::{
     time::Duration,
 };
 
+use asrv_index::{HYBRID_SCHEMA, HybridIndex};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    DeadLetter, JobCounts, JobErrorClass, JobLease, MachineMeta, NewJob, Result, Stats,
-    StorageBackend,
+    DeadLetter, EmbeddingNamespace, IndexItem, ItemVector, JobCounts, JobErrorClass, JobLease,
+    MachineMeta, NewJob, PutReport, Result, SearchFilter, SearchHit, Stats, StorageBackend,
 };
 
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
 CREATE TABLE machines (
     machine_id TEXT PRIMARY KEY NOT NULL,
     last_seen_at INTEGER NOT NULL
@@ -38,7 +40,9 @@ CREATE TABLE jobs (
 ) STRICT;
 CREATE INDEX jobs_available ON jobs (state, available_at, id);
 CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
-"];
+",
+    HYBRID_SCHEMA,
+];
 
 pub struct SqliteStorageBackend {
     path: PathBuf,
@@ -120,6 +124,41 @@ impl StorageBackend for SqliteStorageBackend {
         // A separate connection lets this backend continue serving while SQLite makes the snapshot.
         let connection = asrv_index::open(&self.path)?;
         asrv_index::backup(&connection, destination)
+    }
+
+    fn upsert_items(&self, items: &[IndexItem<'_>]) -> Result<()> {
+        let mut connection = self.lock()?;
+        Ok(HybridIndex::new(&mut connection).upsert_items(items)?)
+    }
+
+    fn put_vectors(
+        &self,
+        namespace: &EmbeddingNamespace<'_>,
+        vectors: &[ItemVector<'_>],
+    ) -> Result<PutReport> {
+        let mut connection = self.lock()?;
+        Ok(HybridIndex::new(&mut connection).put_vectors(namespace, vectors)?)
+    }
+
+    fn lexical_search(
+        &self,
+        query: &str,
+        filter: SearchFilter<'_>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        let mut connection = self.lock()?;
+        Ok(HybridIndex::new(&mut connection).search_lexical(query, filter, limit)?)
+    }
+
+    fn vector_search(
+        &self,
+        namespace: &EmbeddingNamespace<'_>,
+        query: &[f32],
+        filter: SearchFilter<'_>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        let mut connection = self.lock()?;
+        Ok(HybridIndex::new(&mut connection).search_vector(namespace, query, filter, limit)?)
     }
 
     fn upsert_machine(&self, meta: MachineMeta<'_>) -> Result<()> {
@@ -290,5 +329,72 @@ impl JobErrorClass {
             Self::LeaseExpired => "lease_expired",
             Self::Transient => "transient",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ItemKey, ItemScope, PrivacyTier};
+
+    #[test]
+    fn version_one_database_upgrades_and_searches_through_storage_contract() {
+        let data = tempfile::tempdir().unwrap();
+        {
+            let mut connection = asrv_index::open(&data.path().join("server.db")).unwrap();
+            asrv_index::migrate(&mut connection, &MIGRATIONS[..1]).unwrap();
+            connection
+                .execute("INSERT INTO machines VALUES ('machine', 1)", [])
+                .unwrap();
+        }
+        let storage = SqliteStorageBackend::open(data.path()).unwrap();
+        let storage: &dyn StorageBackend = &storage;
+        assert_eq!(storage.ping().unwrap(), 2);
+        assert_eq!(storage.stats().unwrap().machine_count, 1);
+
+        let key = ItemKey {
+            scope: ItemScope::Amem,
+            scope_id: "project".into(),
+            item_id: "entry".into(),
+        };
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        storage
+            .upsert_items(&[IndexItem {
+                key: &key,
+                machine_id: "machine",
+                session_id: Some("session"),
+                content_sha256: sha,
+                body: "searchable text",
+                privacy_tier: PrivacyTier::Private,
+            }])
+            .unwrap();
+        let namespace = EmbeddingNamespace {
+            model: "example",
+            version: "1",
+            dimensions: 2,
+        };
+        storage
+            .put_vectors(
+                &namespace,
+                &[ItemVector {
+                    key: &key,
+                    expected_sha256: sha,
+                    values: &[1.0, 0.0],
+                }],
+            )
+            .unwrap();
+
+        let filter = SearchFilter::default();
+        assert_eq!(
+            storage.lexical_search("searchable", filter, 1).unwrap()[0].key,
+            key
+        );
+        assert_eq!(
+            storage
+                .vector_search(&namespace, &[1.0, 0.0], filter, 1)
+                .unwrap()[0]
+                .key,
+            key
+        );
     }
 }
