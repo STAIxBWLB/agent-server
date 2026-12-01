@@ -6,7 +6,7 @@ use std::{
 };
 
 use asrv_index::{EmbeddingNamespace, PrivacyTier};
-use reqwest::{Client, Url, redirect::Policy};
+use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -14,8 +14,12 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Error, Debug)]
 pub enum ProviderError {
-    #[error("embedding provider configuration is missing or invalid")]
-    Config,
+    #[error("embedding provider configuration: {0}")]
+    Config(&'static str),
+    #[error("embedding provider rejected an input (HTTP {0})")]
+    InputRejected(StatusCode),
+    #[error("embedding provider rejected the request (HTTP {0})")]
+    Client(StatusCode),
     #[error("embedding credentials could not be read")]
     Credential,
     #[error("embedding provider request failed")]
@@ -29,33 +33,32 @@ pub enum ProviderError {
 pub struct EmbeddingConfig {
     #[serde(default)]
     pub embedding_providers: BTreeMap<String, ProviderConfig>,
-    pub active_embedding: Option<String>,
 }
 
 impl EmbeddingConfig {
     pub fn load(data_dir: &Path) -> Result<Self, ProviderError> {
         let mut config: Self = match fs::read(data_dir.join("config.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| ProviderError::Config)?,
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+                ProviderError::Config("invalid JSON or provider fields in config.json")
+            })?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
-            Err(_) => return Err(ProviderError::Config),
+            Err(_) => return Err(ProviderError::Config("cannot read config.json")),
         };
         if let Some(value) = env::var_os("ASRV_EMBEDDING_PROVIDERS") {
-            config.embedding_providers =
-                serde_json::from_str(value.to_str().ok_or(ProviderError::Config)?)
-                    .map_err(|_| ProviderError::Config)?;
-        }
-        if let Some(value) = env::var_os("ASRV_ACTIVE_EMBEDDING") {
-            config.active_embedding = Some(value.into_string().map_err(|_| ProviderError::Config)?);
+            config.embedding_providers = value
+                .to_str()
+                .and_then(|value| serde_json::from_str(value).ok())
+                .ok_or(ProviderError::Config(
+                    "invalid JSON or provider fields in ASRV_EMBEDDING_PROVIDERS",
+                ))?;
         }
         Ok(config)
     }
 
     pub fn provider(mut self, name: &str) -> Result<EmbeddingProvider, ProviderError> {
-        EmbeddingProvider::new(
-            self.embedding_providers
-                .remove(name)
-                .ok_or(ProviderError::Config)?,
-        )
+        EmbeddingProvider::new(self.embedding_providers.remove(name).ok_or(
+            ProviderError::Config("requested provider is not configured"),
+        )?)
     }
 }
 
@@ -75,10 +78,23 @@ pub struct EmbeddingInput<'a> {
     pub privacy_tier: PrivacyTier,
 }
 
+#[derive(Clone, Copy)]
+pub enum ItemFailure {
+    EmptyInput,
+    InputRejected,
+    InvalidVector,
+}
+
+pub enum EmbedItem {
+    Written(Vec<f32>),
+    SkippedOffPrem,
+    Failed(ItemFailure),
+}
+
 pub struct EmbedOutcome {
     pub upstream_model: Option<String>,
-    /// One slot per input. Restricted inputs skipped by the fence have no vector.
-    pub vectors: Vec<Option<Vec<f32>>>,
+    /// One outcome per input, in input order.
+    pub items: Vec<EmbedItem>,
 }
 
 pub struct EmbeddingProvider {
@@ -107,31 +123,47 @@ struct ResponseItem {
 
 impl EmbeddingProvider {
     pub fn new(config: ProviderConfig) -> Result<Self, ProviderError> {
-        let mut endpoint = Url::parse(&config.endpoint).map_err(|_| ProviderError::Config)?;
-        let host = endpoint.host_str().ok_or(ProviderError::Config)?;
+        let invalid_url = ProviderError::Config("endpoint must be an absolute HTTP(S) URL");
+        let mut endpoint = Url::parse(&config.endpoint).map_err(|_| invalid_url)?;
+        let host = endpoint
+            .host_str()
+            .ok_or(ProviderError::Config("endpoint host is required"))?;
         let loopback = host.eq_ignore_ascii_case("localhost")
             || host
                 .trim_matches(['[', ']'])
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback());
-        if !matches!(endpoint.scheme(), "http" | "https")
-            || (!config.on_prem && endpoint.scheme() == "http" && !loopback)
-            || !endpoint.username().is_empty()
+        if !matches!(endpoint.scheme(), "http" | "https") {
+            return Err(ProviderError::Config(
+                "endpoint scheme must be HTTP or HTTPS",
+            ));
+        }
+        if !config.on_prem && endpoint.scheme() == "http" && !loopback {
+            return Err(ProviderError::Config(
+                "off-prem endpoints outside loopback require HTTPS",
+            ));
+        }
+        if !endpoint.username().is_empty()
             || endpoint.password().is_some()
             || endpoint.query().is_some()
             || endpoint.fragment().is_some()
         {
-            return Err(ProviderError::Config);
+            return Err(ProviderError::Config(
+                "endpoint must not contain credentials, a query, or a fragment",
+            ));
         }
         let namespace = EmbeddingNamespace {
             model: &config.model,
             version: &config.version,
             dimensions: config.dimensions,
         };
-        namespace.validate().map_err(|_| ProviderError::Config)?;
+        namespace.validate().map_err(|error| match error {
+            asrv_index::IndexError::Invalid(reason) => ProviderError::Config(reason),
+            _ => ProviderError::Config("invalid embedding namespace"),
+        })?;
         endpoint
             .path_segments_mut()
-            .map_err(|_| ProviderError::Config)?
+            .map_err(|_| ProviderError::Config("endpoint path cannot be extended"))?
             .pop_if_empty()
             .push("embeddings");
         let client = Client::builder()
@@ -139,7 +171,7 @@ impl EmbeddingProvider {
             .redirect(Policy::none())
             .timeout(Duration::from_secs(10))
             .build()
-            .map_err(|_| ProviderError::Config)?;
+            .map_err(|_| ProviderError::Config("cannot initialize the HTTP client"))?;
         Ok(Self {
             config,
             endpoint,
@@ -160,36 +192,108 @@ impl EmbeddingProvider {
     }
 
     pub async fn embed(&self, input: &[EmbeddingInput<'_>]) -> Result<EmbedOutcome, ProviderError> {
+        let mut items = Vec::with_capacity(input.len());
+        let mut eligible = Vec::new();
+        for (index, item) in input.iter().enumerate() {
+            items.push(
+                if !self.on_prem() && item.privacy_tier != PrivacyTier::Standard {
+                    EmbedItem::SkippedOffPrem
+                } else if item.text.trim().is_empty() {
+                    EmbedItem::Failed(ItemFailure::EmptyInput)
+                } else {
+                    eligible.push((index, item.text));
+                    EmbedItem::Failed(ItemFailure::InputRejected)
+                },
+            );
+        }
         let mut outcome = EmbedOutcome {
             upstream_model: None,
-            vectors: vec![None; input.len()],
+            items,
         };
-        let mut positions = Vec::new();
-        let mut texts = Vec::new();
-        for (index, item) in input.iter().enumerate() {
-            if self.on_prem() || item.privacy_tier == PrivacyTier::Standard {
-                positions.push(index);
-                texts.push(item.text);
-            }
-        }
-        if texts.is_empty() {
+        if eligible.is_empty() {
             return Ok(outcome);
         }
 
-        let mut request = self.client.post(self.endpoint.clone()).json(&Request {
-            model: &self.config.model,
-            input: texts,
-        });
-        if let Some(path) = &self.config.key_file {
+        let credential = self.credential().await?;
+        let mut batches = vec![eligible.as_slice()];
+        while let Some(batch) = batches.pop() {
+            let response = match self.request(batch, credential.as_ref()).await {
+                Ok(response) => response,
+                Err(ProviderError::InputRejected(_)) if batch.len() > 1 => {
+                    let (left, right) = batch.split_at(batch.len() / 2);
+                    batches.extend([right, left]);
+                    continue;
+                }
+                Err(ProviderError::InputRejected(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            if outcome
+                .upstream_model
+                .as_ref()
+                .is_some_and(|model| *model != response.model)
+            {
+                return Err(ProviderError::Response);
+            }
+            let mut seen = vec![false; batch.len()];
+            for item in response.data {
+                let (slot, _) = batch.get(item.index).ok_or(ProviderError::Response)?;
+                if std::mem::replace(&mut seen[item.index], true) {
+                    return Err(ProviderError::Response);
+                }
+                outcome.items[*slot] = match normalize(item.embedding, self.config.dimensions) {
+                    Some(values) => EmbedItem::Written(values),
+                    None => EmbedItem::Failed(ItemFailure::InvalidVector),
+                };
+            }
+            outcome.upstream_model = Some(response.model);
+        }
+        Ok(outcome)
+    }
+
+    async fn credential(&self) -> Result<Option<reqwest::header::HeaderValue>, ProviderError> {
+        let Some(path) = &self.config.key_file else {
+            return Ok(None);
+        };
+        let path = path.clone();
+        let mut value = tokio::task::spawn_blocking(move || {
             let key = fs::read_to_string(path).map_err(|_| ProviderError::Credential)?;
             if key.trim().is_empty() {
                 return Err(ProviderError::Credential);
             }
-            request = request.bearer_auth(key.trim());
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key.trim()))
+                .map_err(|_| ProviderError::Credential)
+        })
+        .await
+        .map_err(|_| ProviderError::Credential)??;
+        value.set_sensitive(true);
+        Ok(Some(value))
+    }
+
+    async fn request(
+        &self,
+        batch: &[(usize, &str)],
+        credential: Option<&reqwest::header::HeaderValue>,
+    ) -> Result<Response, ProviderError> {
+        let mut request = self.client.post(self.endpoint.clone()).json(&Request {
+            model: &self.config.model,
+            input: batch.iter().map(|(_, text)| *text).collect(),
+        });
+        if let Some(value) = credential {
+            request = request.header(reqwest::header::AUTHORIZATION, value);
         }
         let mut response = request.send().await.map_err(|_| ProviderError::Request)?;
-        if !response.status().is_success() {
-            return Err(ProviderError::Request);
+        let status = response.status();
+        if !status.is_success() {
+            return Err(match status {
+                StatusCode::BAD_REQUEST
+                | StatusCode::PAYLOAD_TOO_LARGE
+                | StatusCode::UNPROCESSABLE_ENTITY => ProviderError::InputRejected(status),
+                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => {
+                    ProviderError::Request
+                }
+                status if status.is_server_error() => ProviderError::Request,
+                status => ProviderError::Client(status),
+            });
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| ProviderError::Request)? {
@@ -203,35 +307,33 @@ impl EmbeddingProvider {
         if response.model.trim().is_empty()
             || response.model.len() > 512
             || response.model.chars().any(char::is_control)
-            || response.data.len() != positions.len()
+            || response.data.len() != batch.len()
         {
             return Err(ProviderError::Response);
         }
-        for item in response.data {
-            let slot = positions.get(item.index).ok_or(ProviderError::Response)?;
-            if outcome.vectors[*slot].is_some() {
-                return Err(ProviderError::Response);
-            }
-            outcome.vectors[*slot] = Some(normalize(item.embedding, self.config.dimensions)?);
+        EmbeddingNamespace {
+            model: &response.model,
+            ..self.namespace()
         }
-        outcome.upstream_model = Some(response.model);
-        Ok(outcome)
+        .validate()
+        .map_err(|_| ProviderError::Response)?;
+        Ok(response)
     }
 }
 
-fn normalize(mut values: Vec<f32>, dimensions: usize) -> Result<Vec<f32>, ProviderError> {
+fn normalize(mut values: Vec<f32>, dimensions: usize) -> Option<Vec<f32>> {
     let norm = values
         .iter()
         .map(|&value| f64::from(value).powi(2))
         .sum::<f64>()
         .sqrt();
     if values.len() != dimensions || norm == 0.0 || !norm.is_finite() {
-        return Err(ProviderError::Response);
+        return None;
     }
     for value in &mut values {
         *value = (f64::from(*value) / norm) as f32;
     }
-    Ok(values)
+    Some(values)
 }
 
 #[cfg(test)]
@@ -257,5 +359,41 @@ mod tests {
         );
         assert!(EmbeddingProvider::new(config("http://[::1]:12121/v1", "example-2")).is_ok());
         assert!(EmbeddingProvider::new(config("https://example.test/v1", "example-2")).is_ok());
+    }
+    #[test]
+    fn configuration_errors_name_the_cause_without_echoing_payloads() {
+        let cases = [
+            (
+                "http://example.test/v1",
+                "example-2",
+                "outside loopback require HTTPS",
+            ),
+            (
+                "http://127.0.0.1:12121/v1",
+                "Example-LATEST",
+                "must be pinned",
+            ),
+            (
+                "https://example.test/v1?test-marker",
+                "example-2",
+                "must not contain credentials, a query, or a fragment",
+            ),
+        ];
+        for (endpoint, model, cause) in cases {
+            let error = EmbeddingProvider::new(config(endpoint, model))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains(cause));
+            assert!(!error.contains(endpoint));
+            assert!(!error.contains(model));
+        }
+        let error = EmbeddingConfig::default()
+            .provider("unknown-provider")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("requested provider is not configured"));
+        assert!(!error.contains("unknown-provider"));
     }
 }

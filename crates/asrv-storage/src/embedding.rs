@@ -8,6 +8,7 @@ pub struct EmbeddingStage {
     pub provider: String,
     pub on_prem: bool,
     pub upstream_model: Option<String>,
+    pub failed_items: u64,
 }
 
 pub struct EmbeddingCandidate {
@@ -23,7 +24,38 @@ pub enum EmbeddingOutcome<'a> {
         upstream_model: &'a str,
     },
     SkippedOffPrem,
+    Failed(EmbeddingItemFailure),
 }
+
+#[derive(Clone, Copy)]
+pub enum EmbeddingItemFailure {
+    EmptyInput,
+    InputRejected,
+    InvalidVector,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EmbeddingStageError {
+    ActiveNamespace,
+    ProviderConflict,
+    UpstreamModelChanged,
+}
+
+impl std::fmt::Display for EmbeddingStageError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::ActiveNamespace => {
+                "embedding rebuild requires a namespace other than the active namespace"
+            }
+            Self::ProviderConflict => {
+                "embedding namespace already belongs to another provider configuration"
+            }
+            Self::UpstreamModelChanged => "upstream embedding model changed inside the namespace",
+        })
+    }
+}
+
+impl std::error::Error for EmbeddingStageError {}
 
 pub struct EmbeddingResult<'a> {
     pub item: &'a EmbeddingCandidate,
@@ -37,6 +69,7 @@ impl EmbeddingStage {
             provider,
             on_prem,
             upstream_model: None,
+            failed_items: 0,
         }
     }
 }

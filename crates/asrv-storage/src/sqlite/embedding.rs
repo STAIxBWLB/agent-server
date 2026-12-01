@@ -4,11 +4,30 @@ use asrv_index::HybridIndex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    EMBED_BATCH, EmbeddingCandidate, EmbeddingNamespace, EmbeddingOutcome, EmbeddingResult,
-    EmbeddingStage, ItemKey, ItemScope, ItemVector, JobLease, PrivacyTier, Result,
+    EMBED_BATCH, EmbeddingCandidate, EmbeddingItemFailure, EmbeddingNamespace, EmbeddingOutcome,
+    EmbeddingResult, EmbeddingStage, EmbeddingStageError, ItemKey, ItemScope, ItemVector, JobLease,
+    PrivacyTier, Result,
 };
 
 pub(super) const SCHEMA: &str = "
+ALTER TABLE jobs RENAME TO jobs_v2;
+CREATE TABLE jobs (
+    id INTEGER PRIMARY KEY,
+    dedupe_key TEXT UNIQUE NOT NULL,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'leased', 'completed', 'failed', 'dead_letter')),
+    available_at INTEGER NOT NULL,
+    leased_until INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    max_attempts INTEGER NOT NULL CHECK (max_attempts > 0 AND attempts <= max_attempts),
+    error_class TEXT CHECK (error_class IN ('unsupported_kind', 'lease_expired', 'transient',
+        'embedding_config', 'embedding_client', 'embedding_response', 'embedding_transient')),
+    CHECK ((state = 'leased') = (leased_until IS NOT NULL))
+) STRICT;
+INSERT INTO jobs SELECT * FROM jobs_v2;
+DROP TABLE jobs_v2;
+CREATE INDEX jobs_available ON jobs (state, available_at, id);
+CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
 CREATE TABLE embedding_stages (
     namespace_id TEXT PRIMARY KEY NOT NULL,
     provider TEXT NOT NULL,
@@ -22,7 +41,7 @@ CREATE TABLE embedding_outcomes (
     scope_id TEXT NOT NULL,
     item_id TEXT NOT NULL,
     content_sha256 TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('written', 'skipped_off_prem')),
+    status TEXT NOT NULL CHECK (status IN ('written', 'skipped_off_prem', 'failed_empty_input', 'failed_input_rejected', 'failed_invalid_vector')),
     PRIMARY KEY (namespace_id, kind, scope_id, item_id)
 ) STRICT;
 CREATE TABLE active_embedding_namespace (
@@ -48,7 +67,8 @@ const UNCOVERED: &str = "
    ON v.namespace_id = ?1 AND v.kind = s.kind AND v.scope_id = s.scope_id
   AND v.item_id = s.item_id AND v.content_sha256 = s.content_sha256
  WHERE CASE WHEN ?2 OR s.privacy_tier = 'standard'
-            THEN o.status IS NOT 'written' OR v.namespace_id IS NULL
+            THEN CASE WHEN o.status IN ('failed_empty_input', 'failed_input_rejected', 'failed_invalid_vector')
+                      THEN 0 ELSE o.status IS NOT 'written' OR v.namespace_id IS NULL END
             ELSE o.status IS NOT 'skipped_off_prem'
        END";
 
@@ -60,10 +80,7 @@ pub(super) fn stage(db: &mut Connection, stage: &EmbeddingStage, now: i64) -> Re
         |row| row.get(0),
     )?;
     if active {
-        return Err(io::Error::other(
-            "embedding rebuild requires a namespace other than the active namespace",
-        )
-        .into());
+        return Err(EmbeddingStageError::ActiveNamespace.into());
     }
     let job_id = tx.query_row(
         "INSERT INTO jobs(dedupe_key, kind, state, available_at, max_attempts)
@@ -85,10 +102,7 @@ pub(super) fn stage(db: &mut Connection, stage: &EmbeddingStage, now: i64) -> Re
         params![stage.namespace_id, stage.provider, stage.on_prem, job_id],
     )?;
     if count == 0 {
-        return Err(io::Error::other(
-            "embedding namespace already belongs to another provider configuration",
-        )
-        .into());
+        return Err(EmbeddingStageError::ProviderConflict.into());
     }
     tx.commit()?;
     Ok(job_id)
@@ -97,7 +111,13 @@ pub(super) fn stage(db: &mut Connection, stage: &EmbeddingStage, now: i64) -> Re
 pub(super) fn load(db: &Connection, job_id: i64) -> Result<Option<EmbeddingStage>> {
     Ok(db
         .query_row(
-            "SELECT namespace_id, provider, on_prem, upstream_model FROM embedding_stages WHERE job_id = ?1",
+            "SELECT stage.namespace_id, provider, on_prem, upstream_model,
+                    (SELECT COUNT(*) FROM embedding_outcomes o JOIN embedding_source s
+                       ON o.kind = s.kind AND o.scope_id = s.scope_id AND o.item_id = s.item_id
+                      AND o.content_sha256 = s.content_sha256
+                     WHERE o.namespace_id = stage.namespace_id AND o.status GLOB 'failed_*'
+                       AND (stage.on_prem OR s.privacy_tier = 'standard'))
+             FROM embedding_stages stage WHERE job_id = ?1",
             [job_id],
             |row| {
                 Ok(EmbeddingStage {
@@ -105,6 +125,8 @@ pub(super) fn load(db: &Connection, job_id: i64) -> Result<Option<EmbeddingStage
                     provider: row.get(1)?,
                     on_prem: row.get(2)?,
                     upstream_model: row.get(3)?,
+                    // SQLite COUNT returns a nonnegative signed integer.
+                    failed_items: row.get::<_, i64>(4)? as u64,
                 })
             },
         )
@@ -183,10 +205,21 @@ pub(super) fn finish(
             PrivacyTier::Pii => "pii",
         };
         // Fenced by both the content revision and the tier captured before the request.
-        let status = if on_prem || item.privacy_tier == PrivacyTier::Standard {
-            "written"
-        } else {
-            "skipped_off_prem"
+        let eligible = on_prem || item.privacy_tier == PrivacyTier::Standard;
+        let status = match (&result.outcome, eligible) {
+            (EmbeddingOutcome::Written { .. }, true) => "written",
+            (EmbeddingOutcome::SkippedOffPrem, false) => "skipped_off_prem",
+            (EmbeddingOutcome::Failed(reason), true) => match reason {
+                EmbeddingItemFailure::EmptyInput => "failed_empty_input",
+                EmbeddingItemFailure::InputRejected => "failed_input_rejected",
+                EmbeddingItemFailure::InvalidVector => "failed_invalid_vector",
+            },
+            _ => {
+                return Err(io::Error::other(
+                    "embedding outcome disagrees with privacy eligibility",
+                )
+                .into());
+            }
         };
         let changed = tx.execute(
             "INSERT INTO embedding_outcomes
@@ -199,20 +232,14 @@ pub(super) fn finish(
         if changed == 0 {
             continue;
         }
-        match (&result.outcome, status) {
-            (
-                EmbeddingOutcome::Written {
-                    values,
-                    upstream_model,
-                },
-                "written",
-            ) => {
+        match &result.outcome {
+            EmbeddingOutcome::Written {
+                values,
+                upstream_model,
+            } => {
                 let expected = pinned_upstream.get_or_insert_with(|| (*upstream_model).to_owned());
                 if expected.as_str() != *upstream_model {
-                    return Err(io::Error::other(
-                        "upstream embedding model changed inside the namespace",
-                    )
-                    .into());
+                    return Err(EmbeddingStageError::UpstreamModelChanged.into());
                 }
                 vectors.push(ItemVector {
                     key: &item.key,
@@ -220,17 +247,11 @@ pub(super) fn finish(
                     values,
                 });
             }
-            (EmbeddingOutcome::SkippedOffPrem, "skipped_off_prem") => {
+            EmbeddingOutcome::SkippedOffPrem | EmbeddingOutcome::Failed(_) => {
                 tx.execute(
                     "DELETE FROM item_vectors WHERE namespace_id = ?1 AND kind = ?2 AND scope_id = ?3 AND item_id = ?4",
                     params![id, kind, item.key.scope_id, item.key.item_id],
                 )?;
-            }
-            _ => {
-                return Err(io::Error::other(
-                    "embedding outcome disagrees with privacy eligibility",
-                )
-                .into());
             }
         }
     }

@@ -73,6 +73,10 @@ pub enum ServerError {
         "Embedding rebuild cannot proceed. Check provider configuration and namespace coverage."
     )]
     EmbeddingStage,
+    #[error(transparent)]
+    EmbeddingStageCause(#[from] asrv_storage::EmbeddingStageError),
+    #[error("Embedding provider configuration changed after the rebuild was queued")]
+    EmbeddingStageConfigMismatch,
 }
 
 fn unix_seconds() -> Result<i64, ServerError> {

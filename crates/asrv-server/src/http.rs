@@ -216,17 +216,16 @@ async fn work_loop(storage: Arc<dyn StorageBackend>, data_dir: PathBuf) {
             continue;
         };
         let error = if job.kind == EMBED_BATCH {
-            if crate::embed_worker::run_embed_batch(
+            match crate::embed_worker::run_embed_batch(
                 Arc::clone(&storage),
                 data_dir.clone(),
                 job.clone(),
             )
             .await
-            .is_ok()
             {
-                continue;
+                Ok(()) => continue,
+                Err(error) => crate::embed_worker::failure_class(&error),
             }
-            JobErrorClass::Transient
         } else {
             JobErrorClass::UnsupportedKind
         };

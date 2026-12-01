@@ -340,10 +340,17 @@ impl StorageBackend for SqliteStorageBackend {
         let retry_at = now.saturating_add(1_i64 << lease.attempt.min(8));
         Ok(self.lock()?.execute(
             "UPDATE jobs SET state = CASE
-                    WHEN attempts >= max_attempts THEN 'dead_letter' ELSE 'failed' END,
+                    WHEN ?6 OR attempts >= max_attempts THEN 'dead_letter' ELSE 'failed' END,
                 leased_until = NULL, error_class = ?4, available_at = ?5
              WHERE id = ?1 AND attempts = ?2 AND state = 'leased' AND leased_until > ?3",
-            params![lease.id, lease.attempt, now, error.as_str(), retry_at],
+            params![
+                lease.id,
+                lease.attempt,
+                now,
+                error.as_str(),
+                retry_at,
+                error.is_terminal()
+            ],
         )? == 1)
     }
 
@@ -359,6 +366,10 @@ impl StorageBackend for SqliteStorageBackend {
                 "unsupported_kind" => JobErrorClass::UnsupportedKind,
                 "lease_expired" => JobErrorClass::LeaseExpired,
                 "transient" => JobErrorClass::Transient,
+                "embedding_config" => JobErrorClass::EmbeddingConfig,
+                "embedding_client" => JobErrorClass::EmbeddingClient,
+                "embedding_response" => JobErrorClass::EmbeddingResponse,
+                "embedding_transient" => JobErrorClass::EmbeddingTransient,
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };
             Ok(DeadLetter {
@@ -373,11 +384,22 @@ impl StorageBackend for SqliteStorageBackend {
 }
 
 impl JobErrorClass {
+    fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::EmbeddingConfig | Self::EmbeddingClient | Self::EmbeddingResponse
+        )
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::UnsupportedKind => "unsupported_kind",
             Self::LeaseExpired => "lease_expired",
             Self::Transient => "transient",
+            Self::EmbeddingConfig => "embedding_config",
+            Self::EmbeddingClient => "embedding_client",
+            Self::EmbeddingResponse => "embedding_response",
+            Self::EmbeddingTransient => "embedding_transient",
         }
     }
 }

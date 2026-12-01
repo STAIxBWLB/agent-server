@@ -15,9 +15,9 @@ Status: S1 foundation (`0.1.0`). The plan of record, architecture contracts, and
 
 ## Embedding rebuilds
 
-Configure named OpenAI-compatible embedding providers in the data directory's `config.json`. Each `embeddingProviders` entry specifies a base `endpoint`, pinned `model` and `version`, `dimensions`, and explicit `onPrem`. Set `keyFile` when the endpoint requires a bearer credential. A gateway marked on-prem must keep all embedding requests on-prem, including its routing and fallback policy. `ASRV_EMBEDDING_PROVIDERS` can override the provider map with a JSON object, and `ASRV_ACTIVE_EMBEDDING` can override the configured default provider name.
+Configure named OpenAI-compatible embedding providers in the data directory's `config.json`. Each `embeddingProviders` entry specifies a base `endpoint`, pinned `model` and `version`, `dimensions`, and explicit `onPrem`. Set `keyFile` when the endpoint requires a bearer credential. A gateway marked on-prem must keep all embedding requests on-prem, including its routing and fallback policy. `ASRV_EMBEDDING_PROVIDERS` can override the provider map with a JSON object.
 
-With the server worker running, use `asrv index rebuild --provider NAME` to queue a staging rebuild for a namespace other than the active one. Run `asrv index switch --namespace ID --confirm` once all eligible items have vectors for their current revisions. The worker records off-prem skips for private and PII content without reading credentials for those items.
+With the server worker running, use `asrv index rebuild --provider NAME` to queue a staging rebuild for a namespace other than the active one. Run `asrv index switch --namespace ID --confirm` once the worker has processed all current revisions. Individual inputs the provider rejects are recorded as failed and omitted from vector coverage. The worker records off-prem skips for private and PII content without reading credentials for those items.
 
 ## CLI reference
 

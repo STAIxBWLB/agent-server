@@ -1,12 +1,13 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
-use asrv_providers::{EmbeddingConfig, EmbeddingInput};
+use asrv_providers::{EmbedItem, EmbeddingConfig, EmbeddingInput, ItemFailure, ProviderError};
 use asrv_storage::{
-    EmbeddingOutcome, EmbeddingResult, EmbeddingStage, JobLease, SqliteStorageBackend,
-    StorageBackend,
+    EmbeddingItemFailure, EmbeddingOutcome, EmbeddingResult, EmbeddingStage, EmbeddingStageError,
+    JobErrorClass, JobLease, SqliteStorageBackend, StorageBackend,
 };
 
 use crate::{ServerError, unix_seconds};
@@ -23,7 +24,7 @@ pub fn stage_embedding(data_dir: &Path, provider_name: &str) -> Result<(String, 
     let storage = SqliteStorageBackend::open(data_dir).map_err(|_| ServerError::Storage)?;
     let job_id = storage
         .stage_embedding(&stage, unix_seconds()?)
-        .map_err(|_| ServerError::EmbeddingStage)?;
+        .map_err(stage_error)?;
     Ok((stage.namespace_id, job_id))
 }
 
@@ -41,7 +42,7 @@ pub async fn run_embed_batch(
             .ok_or(ServerError::EmbeddingStage)?;
         let provider = EmbeddingConfig::load(&data_dir)?.provider(&stage.provider)?;
         if provider.namespace().id() != stage.namespace_id || provider.on_prem() != stage.on_prem {
-            return Err(ServerError::EmbeddingStage);
+            return Err(ServerError::EmbeddingStageConfigMismatch);
         }
         let candidates = read_storage
             .embedding_candidates(&stage, BATCH_SIZE)
@@ -57,31 +58,62 @@ pub async fn run_embed_batch(
             privacy_tier: item.privacy_tier,
         })
         .collect::<Vec<_>>();
-    let outcome = provider.embed(&input).await?;
+    let outcome = tokio::time::timeout(Duration::from_secs(20), provider.embed(&input))
+        .await
+        .map_err(|_| ProviderError::Request)??;
     tokio::task::spawn_blocking(move || {
         let results = candidates
             .iter()
-            .zip(&outcome.vectors)
-            .map(|(item, values)| {
-                let outcome = match values {
-                    Some(values) => EmbeddingOutcome::Written {
+            .zip(&outcome.items)
+            .map(|(item, result)| {
+                let outcome = match result {
+                    EmbedItem::Written(values) => EmbeddingOutcome::Written {
                         values,
                         upstream_model: outcome
                             .upstream_model
                             .as_deref()
                             .ok_or(ServerError::EmbeddingStage)?,
                     },
-                    None => EmbeddingOutcome::SkippedOffPrem,
+                    EmbedItem::SkippedOffPrem => EmbeddingOutcome::SkippedOffPrem,
+                    EmbedItem::Failed(reason) => EmbeddingOutcome::Failed(match reason {
+                        ItemFailure::EmptyInput => EmbeddingItemFailure::EmptyInput,
+                        ItemFailure::InputRejected => EmbeddingItemFailure::InputRejected,
+                        ItemFailure::InvalidVector => EmbeddingItemFailure::InvalidVector,
+                    }),
                 };
                 Ok(EmbeddingResult { item, outcome })
             })
             .collect::<Result<Vec<_>, ServerError>>()?;
         storage
             .finish_embedding_batch(&lease, &provider.namespace(), &results, unix_seconds()?)
-            .map_err(|_| ServerError::EmbeddingStage)
+            .map_err(stage_error)
     })
     .await
     .map_err(|_| ServerError::Storage)?
+}
+
+fn stage_error(error: Box<dyn std::error::Error + Send + Sync>) -> ServerError {
+    match error.downcast::<EmbeddingStageError>() {
+        Ok(cause) => (*cause).into(),
+        Err(_) => ServerError::Storage,
+    }
+}
+
+pub fn failure_class(error: &ServerError) -> JobErrorClass {
+    match error {
+        ServerError::EmbeddingStageConfigMismatch
+        | ServerError::EmbeddingProvider(ProviderError::Config(_) | ProviderError::Credential) => {
+            JobErrorClass::EmbeddingConfig
+        }
+        ServerError::EmbeddingProvider(
+            ProviderError::Client(_) | ProviderError::InputRejected(_),
+        ) => JobErrorClass::EmbeddingClient,
+        ServerError::EmbeddingStageCause(EmbeddingStageError::UpstreamModelChanged)
+        | ServerError::EmbeddingProvider(ProviderError::Response) => {
+            JobErrorClass::EmbeddingResponse
+        }
+        _ => JobErrorClass::EmbeddingTransient,
+    }
 }
 
 #[cfg(test)]
@@ -208,7 +240,16 @@ mod tests {
                 .as_deref(),
             Some("resolved-embedding-2")
         );
-        assert!(stage_embedding(data.path(), "offprem").is_err());
+        let refusal = stage_embedding(data.path(), "offprem").unwrap_err();
+        assert!(matches!(
+            refusal,
+            ServerError::EmbeddingStageCause(EmbeddingStageError::ActiveNamespace)
+        ));
+        assert!(
+            refusal
+                .to_string()
+                .contains("other than the active namespace")
+        );
         write_config(None, "2");
         let (next_id, _) = stage_embedding(data.path(), "offprem").unwrap();
         assert_ne!(id, next_id);
@@ -231,5 +272,160 @@ mod tests {
 
         spy.abort();
         let _ = spy.await;
+    }
+    #[tokio::test]
+    async fn rejected_and_invalid_vectors_do_not_block_rebuild_coverage() {
+        use axum::{http::StatusCode, response::IntoResponse};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1/embeddings",
+            post(|Json(body): Json<Value>| async move {
+                let inputs = body["input"].as_array().unwrap();
+                assert!(inputs.iter().all(|text| text != ""));
+                if inputs.iter().any(|text| text == "rejected") {
+                    return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                }
+                let data = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, text)| {
+                        let values = if text == "zero" {
+                            [0.0, 0.0]
+                        } else {
+                            [1.0, 0.0]
+                        };
+                        json!({ "index": index, "embedding": values })
+                    })
+                    .collect::<Vec<_>>();
+                Json(json!({ "model": "resolved-2", "data": data })).into_response()
+            }),
+        );
+        let spy = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(
+            data.path().join("config.json"),
+            json!({
+                "embeddingProviders": { "test": {
+                    "endpoint": format!("http://{address}/v1"),
+                    "model": "example-2", "version": "1", "dimensions": 2, "onPrem": true,
+                }}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let storage: Arc<dyn StorageBackend> =
+            Arc::new(SqliteStorageBackend::open(data.path()).unwrap());
+        let rows = ["rejected", "zero", "good", ""].map(|text| {
+            (
+                ItemKey {
+                    scope: ItemScope::Amem,
+                    scope_id: "project".into(),
+                    item_id: format!("entry-{text}"),
+                },
+                text,
+            )
+        });
+        let items = rows
+            .iter()
+            .map(|(key, body)| IndexItem {
+                key,
+                session_id: Some("session"),
+                machine_id: "machine",
+                privacy_tier: PrivacyTier::Standard,
+                content_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                body,
+            })
+            .collect::<Vec<_>>();
+        storage.upsert_items(&items).unwrap();
+        let (namespace, job_id) = stage_embedding(data.path(), "test").unwrap();
+        let lease = storage
+            .lease_next_job(unix_seconds().unwrap(), Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        run_embed_batch(Arc::clone(&storage), data.path().to_path_buf(), lease)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .embedding_stage(job_id)
+                .unwrap()
+                .unwrap()
+                .failed_items,
+            3
+        );
+        assert!(storage.list_dead_letter_jobs(5).unwrap().is_empty());
+        storage.switch_embedding(&namespace).unwrap();
+
+        let provider = EmbeddingConfig::load(data.path())
+            .unwrap()
+            .provider("test")
+            .unwrap();
+        let hits = storage
+            .vector_search(
+                &provider.namespace(),
+                &[1.0, 0.0],
+                SearchFilter::default(),
+                10,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key.item_id, "entry-good");
+        spy.abort();
+        let _ = spy.await;
+    }
+
+    #[test]
+    fn terminal_job_errors_preserve_their_classes_without_retries() {
+        let data = tempfile::tempdir().unwrap();
+        let storage = SqliteStorageBackend::open(data.path()).unwrap();
+        for (label, error, expected) in [
+            (
+                "config",
+                ProviderError::Config("requested provider is not configured"),
+                JobErrorClass::EmbeddingConfig,
+            ),
+            (
+                "client",
+                ProviderError::Client(reqwest::StatusCode::UNAUTHORIZED),
+                JobErrorClass::EmbeddingClient,
+            ),
+        ] {
+            let id = storage
+                .enqueue_job(
+                    asrv_storage::NewJob {
+                        dedupe_key: label,
+                        kind: asrv_storage::EMBED_BATCH,
+                        max_attempts: 3,
+                    },
+                    100,
+                )
+                .unwrap();
+            let lease = storage
+                .lease_next_job(100, Duration::from_secs(30))
+                .unwrap()
+                .unwrap();
+            assert_eq!(lease.id, id);
+            assert!(
+                storage
+                    .fail_job(&lease, 101, failure_class(&error.into()))
+                    .unwrap()
+            );
+            let dead = storage
+                .list_dead_letter_jobs(5)
+                .unwrap()
+                .into_iter()
+                .find(|job| job.id == id)
+                .unwrap();
+            assert_eq!(dead.attempts, 1);
+            assert_eq!(dead.error, expected);
+        }
+        assert!(
+            storage
+                .lease_next_job(500, Duration::from_secs(30))
+                .unwrap()
+                .is_none()
+        );
     }
 }

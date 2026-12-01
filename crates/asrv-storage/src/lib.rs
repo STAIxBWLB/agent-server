@@ -8,7 +8,8 @@ pub use asrv_index::{
     PutReport, SearchFilter, SearchHit,
 };
 pub use embedding::{
-    EMBED_BATCH, EmbeddingCandidate, EmbeddingOutcome, EmbeddingResult, EmbeddingStage,
+    EMBED_BATCH, EmbeddingCandidate, EmbeddingItemFailure, EmbeddingOutcome, EmbeddingResult,
+    EmbeddingStage, EmbeddingStageError,
 };
 pub use sqlite::SqliteStorageBackend;
 
@@ -63,6 +64,10 @@ pub enum JobErrorClass {
     UnsupportedKind,
     LeaseExpired,
     Transient,
+    EmbeddingConfig,
+    EmbeddingClient,
+    EmbeddingResponse,
+    EmbeddingTransient,
 }
 
 pub trait StorageBackend: Send + Sync {
