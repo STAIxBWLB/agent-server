@@ -6,6 +6,7 @@ dist/
 .env
 .env.*
 !.env.example
+/asrv.token
 data/
 /.agenthub/*
 !/.agenthub/config.json

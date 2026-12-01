@@ -1,0 +1,299 @@
+mod cli;
+mod probe;
+
+use std::{
+    io::{self, IsTerminal, Write},
+    net::SocketAddr,
+    process::ExitCode,
+};
+
+use asrv_server::{ServerConfig, create_token, read_token, serve};
+use asrv_storage::{SqliteStorageBackend, StorageBackend};
+use clap::{CommandFactory, FromArgMatches};
+use cli::{Cli, Command, TokenCommand};
+use serde::Serialize;
+use serde_json::json;
+use staix_cli_output::{
+    EXIT, ErrorOptions, KvOptions, Report, ReportOptions, Styles, ascii_markers, error_spans,
+    paint, resolve_color, stream_env, stream_width,
+};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+struct Failure {
+    what: &'static str,
+    why: String,
+    next: &'static str,
+}
+
+impl Failure {
+    fn new(what: &'static str, why: impl Into<String>, next: &'static str) -> Self {
+        Self {
+            what,
+            why: why.into(),
+            next,
+        }
+    }
+
+    fn io(error: io::Error) -> Self {
+        Self::new(
+            "could not write output",
+            error.to_string(),
+            "Check the output stream.",
+        )
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = match Cli::command()
+        .try_get_matches()
+        .and_then(|matches| Cli::from_arg_matches(&matches))
+    {
+        Ok(cli) => cli,
+        Err(error) => {
+            let code = if error.use_stderr() {
+                EXIT.usage
+            } else {
+                EXIT.ok
+            };
+            let _ = error.print();
+            return ExitCode::from(code as u8);
+        }
+    };
+
+    match run(&cli).await {
+        Ok(()) => ExitCode::from(EXIT.ok as u8),
+        Err(error) => {
+            report_error(&cli, &error);
+            ExitCode::from(EXIT.fail as u8)
+        }
+    }
+}
+
+async fn run(cli: &Cli) -> Result<(), Failure> {
+    match &cli.command {
+        Command::Serve {
+            host,
+            port,
+            data_dir,
+            token_file,
+            no_worker,
+        } => serve(ServerConfig {
+            address: SocketAddr::new(*host, *port),
+            data_dir: data_dir.clone(),
+            token_file: token_file.clone(),
+            no_worker: *no_worker,
+        })
+        .await
+        .map_err(|error| {
+            Failure::new(
+                "could not start or run the server",
+                error.to_string(),
+                "Check `asrv serve --help` for configuration.",
+            )
+        }),
+        Command::Token {
+            command: TokenCommand::Create { out, data_dir },
+        } => {
+            if out.is_none() && !io::stdout().is_terminal() {
+                return Err(Failure::new(
+                    "could not print the bearer token",
+                    "raw credentials can only be displayed on a terminal",
+                    "asrv token create --out FILE",
+                ));
+            }
+            let created = create_token(data_dir, out.as_deref()).map_err(|error| {
+                Failure::new(
+                    "could not create the bearer token",
+                    error.to_string(),
+                    "Check data and output file permissions.",
+                )
+            })?;
+            if let Some(token) = created.token {
+                let written = if cli.json {
+                    output_json(&json!({ "keyId": created.key_id, "token": token }))
+                } else {
+                    writeln!(io::stdout().lock(), "{token}").map_err(Failure::io)
+                };
+                written
+                    .and_then(|()| io::stdout().lock().flush().map_err(Failure::io))
+                    .map_err(|failure| Failure {
+                        next: "If you did not receive the token, remove auth/principal.json from the selected data directory and retry with --out FILE.",
+                        ..failure
+                    })
+            } else {
+                output(
+                    cli,
+                    "Token created",
+                    &json!({ "keyId": created.key_id }),
+                    &[("Key ID", created.key_id.clone())],
+                )
+            }
+        }
+        Command::Backup { out, data_dir } => {
+            let backup_error = |_| {
+                Failure::new(
+                    "could not create the SQLite backup",
+                    "the source database or destination is unavailable",
+                    "Check --data-dir and choose a new writable --out file.",
+                )
+            };
+            // Opening storage initializes a missing database. A backup must target
+            // an existing store, so fail before opening if its file is absent.
+            if !data_dir.join("server.db").is_file() {
+                return Err(Failure::new(
+                    "could not create the SQLite backup",
+                    "the source database does not exist",
+                    "Check --data-dir or start `asrv serve` to initialize storage.",
+                ));
+            }
+            let storage = SqliteStorageBackend::open(data_dir).map_err(backup_error)?;
+            storage.backup(out).map_err(backup_error)?;
+            output(
+                cli,
+                "Backup saved",
+                &json!({ "out": out }),
+                &[("File", out.display().to_string())],
+            )
+        }
+        Command::Health { endpoint } => {
+            let health: probe::Health = probe::get(endpoint, "/v1/health", None).await?;
+            if !health.ok || health.storage != "sqlite" {
+                return Err(Failure::new(
+                    "health probe failed",
+                    "the endpoint did not report healthy SQLite storage",
+                    "Check the server and --endpoint.",
+                ));
+            }
+            output(
+                cli,
+                "Healthy",
+                &health,
+                &[
+                    ("Version", health.version.clone()),
+                    ("Storage", health.storage.clone()),
+                    ("Schema version", health.schema_version.to_string()),
+                ],
+            )
+        }
+        Command::Status {
+            endpoint,
+            token_file,
+        } => {
+            let token = token_file
+                .as_deref()
+                .map(read_token)
+                .transpose()
+                .map_err(|error| {
+                    Failure::new(
+                        "could not read the bearer credential",
+                        error.to_string(),
+                        "Check --token-file and its permissions.",
+                    )
+                })?;
+            let status: probe::Status =
+                probe::get(endpoint, "/v1/status", token.as_deref()).await?;
+            output(
+                cli,
+                "Status",
+                &status,
+                &[
+                    ("Uptime (seconds)", status.uptime_seconds.to_string()),
+                    ("Schema version", status.schema_version.to_string()),
+                    ("Machines", status.machine_count.to_string()),
+                    ("Storage (bytes)", status.storage_size_bytes.to_string()),
+                    ("Queued", status.jobs.queued.to_string()),
+                    ("Leased", status.jobs.leased.to_string()),
+                    ("Failed", status.jobs.failed.to_string()),
+                    ("Dead letter", status.jobs.dead_letter.to_string()),
+                ],
+            )
+        }
+        Command::Version => output(
+            cli,
+            "Version",
+            &json!({ "version": VERSION }),
+            &[("Version", VERSION.to_owned())],
+        ),
+    }
+}
+
+fn env_value(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+fn output_json(value: &impl Serialize) -> Result<(), Failure> {
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, value).map_err(|_| {
+        Failure::new(
+            "could not write JSON output",
+            "serialization or output failed",
+            "Check the output stream.",
+        )
+    })?;
+    writeln!(stdout).map_err(Failure::io)
+}
+
+fn output(
+    cli: &Cli,
+    title: &str,
+    value: &impl Serialize,
+    rows: &[(&str, String)],
+) -> Result<(), Failure> {
+    if cli.json {
+        return output_json(value);
+    }
+    let mut stdout = io::stdout().lock();
+    let tty = stdout.is_terminal();
+    let color = resolve_color(
+        Some(cli.color.as_str()),
+        &stream_env(tty, env_value),
+        "asrv",
+    )
+    .unwrap_or(false);
+    let mut report = Report::new(
+        stream_width(tty, None, env_value),
+        ascii_markers(env_value, cli.ascii),
+        ReportOptions::default(),
+    );
+    report
+        .header("asrv", title, None)
+        .kv(rows, 2, &KvOptions::default());
+    let lines = report
+        .render(color)
+        .map_err(|error| Failure::new("could not format output", error, "Retry with --json."))?;
+    for line in lines {
+        writeln!(stdout, "{line}").map_err(Failure::io)?;
+    }
+    Ok(())
+}
+
+fn report_error(cli: &Cli, failure: &Failure) {
+    let mut stderr = io::stderr().lock();
+    let tty = stderr.is_terminal();
+    let color = resolve_color(
+        Some(cli.color.as_str()),
+        &stream_env(tty, env_value),
+        "asrv",
+    )
+    .unwrap_or(false);
+    let options = ErrorOptions {
+        next: Some(failure.next.to_owned()),
+        tty,
+        ascii: ascii_markers(env_value, cli.ascii),
+    };
+    if let Ok(lines) = error_spans(
+        "asrv",
+        failure.what,
+        &failure.why,
+        &options,
+        stream_width(tty, None, env_value),
+    ) {
+        for line in lines {
+            if let Ok(line) = paint(&line, color, &Styles::new()) {
+                let _ = writeln!(stderr, "{line}");
+            }
+        }
+    }
+}

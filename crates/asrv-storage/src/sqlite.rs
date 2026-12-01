@@ -1,0 +1,294 @@
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+    time::Duration,
+};
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use crate::{
+    DeadLetter, JobCounts, JobErrorClass, JobLease, MachineMeta, NewJob, Result, Stats,
+    StorageBackend,
+};
+
+const MIGRATIONS: &[&str] = &["
+CREATE TABLE machines (
+    machine_id TEXT PRIMARY KEY NOT NULL,
+    last_seen_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE cursors (
+    machine_id TEXT NOT NULL REFERENCES machines(machine_id),
+    stream TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    position BLOB NOT NULL CHECK (length(position) = 8),
+    PRIMARY KEY (machine_id, stream, scope_id)
+) STRICT;
+CREATE TABLE jobs (
+    id INTEGER PRIMARY KEY,
+    dedupe_key TEXT UNIQUE NOT NULL,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'leased', 'completed', 'failed', 'dead_letter')),
+    available_at INTEGER NOT NULL,
+    leased_until INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    max_attempts INTEGER NOT NULL CHECK (max_attempts > 0 AND attempts <= max_attempts),
+    error_class TEXT CHECK (error_class IN ('unsupported_kind', 'lease_expired', 'transient')),
+    CHECK ((state = 'leased') = (leased_until IS NOT NULL))
+) STRICT;
+CREATE INDEX jobs_available ON jobs (state, available_at, id);
+CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
+"];
+
+pub struct SqliteStorageBackend {
+    path: PathBuf,
+    connection: Mutex<Connection>,
+}
+
+impl SqliteStorageBackend {
+    pub fn open(data_dir: &Path) -> Result<Self> {
+        <Self as StorageBackend>::open(data_dir)
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.connection
+            .lock()
+            .map_err(|_| io::Error::other("SQLite connection lock is poisoned").into())
+    }
+}
+
+impl StorageBackend for SqliteStorageBackend {
+    fn open(data_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(data_dir)?;
+        let path = data_dir.join("server.db");
+        let mut connection = asrv_index::open(&path)?;
+        asrv_index::migrate(&mut connection, MIGRATIONS)?;
+        Ok(Self {
+            path,
+            connection: Mutex::new(connection),
+        })
+    }
+
+    fn close(self) -> Result<()> {
+        self.connection
+            .into_inner()
+            .map_err(|_| io::Error::other("SQLite connection lock is poisoned"))?
+            .close()
+            .map_err(|(_, error)| error.into())
+    }
+
+    fn ping(&self) -> Result<u32> {
+        let connection = self.lock()?;
+        Ok(asrv_index::schema_version(&connection)?)
+    }
+
+    fn stats(&self) -> Result<Stats> {
+        let connection = self.lock()?;
+        let storage_size_bytes = fs::metadata(&self.path)?.len()
+            + match fs::metadata(self.path.with_file_name("server.db-wal")) {
+                Ok(metadata) => metadata.len(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+                Err(error) => return Err(error.into()),
+            };
+        Ok(connection.query_row(
+            "SELECT (SELECT user_version FROM pragma_user_version),
+                    (SELECT COUNT(*) FROM machines),
+                    COUNT(*) FILTER (WHERE state = 'queued'),
+                    COUNT(*) FILTER (WHERE state = 'leased'),
+                    COUNT(*) FILTER (WHERE state = 'failed'),
+                    COUNT(*) FILTER (WHERE state = 'dead_letter')
+             FROM jobs",
+            [],
+            |row| {
+                // SQLite COUNT returns a nonnegative signed integer.
+                Ok(Stats {
+                    schema_version: row.get(0)?,
+                    machine_count: row.get::<_, i64>(1)? as u64,
+                    storage_size_bytes,
+                    jobs: JobCounts {
+                        queued: row.get::<_, i64>(2)? as u64,
+                        leased: row.get::<_, i64>(3)? as u64,
+                        failed: row.get::<_, i64>(4)? as u64,
+                        dead_letter: row.get::<_, i64>(5)? as u64,
+                    },
+                })
+            },
+        )?)
+    }
+
+    fn backup(&self, destination: &Path) -> Result<()> {
+        // A separate connection lets this backend continue serving while SQLite makes the snapshot.
+        let connection = asrv_index::open(&self.path)?;
+        asrv_index::backup(&connection, destination)
+    }
+
+    fn upsert_machine(&self, meta: MachineMeta<'_>) -> Result<()> {
+        self.lock()?.execute(
+            "INSERT INTO machines (machine_id, last_seen_at) VALUES (?1, ?2)
+             ON CONFLICT(machine_id) DO UPDATE SET last_seen_at =
+                MAX(machines.last_seen_at, excluded.last_seen_at)",
+            params![meta.machine_id, meta.last_seen_at],
+        )?;
+        Ok(())
+    }
+
+    fn get_cursor(&self, machine_id: &str, stream: &str, scope_id: &str) -> Result<Option<u64>> {
+        Ok(self
+            .lock()?
+            .query_row(
+                "SELECT position FROM cursors WHERE machine_id = ?1 AND stream = ?2 AND scope_id = ?3",
+                params![machine_id, stream, scope_id],
+                |row| {
+                    let bytes: Vec<u8> = row.get(0)?;
+                    let bytes = bytes.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?;
+                    Ok(u64::from_be_bytes(bytes))
+                },
+            )
+            .optional()?)
+    }
+
+    fn advance_cursor(
+        &self,
+        machine_id: &str,
+        stream: &str,
+        scope_id: &str,
+        cursor: u64,
+    ) -> Result<()> {
+        // SQLite compares BLOBs bytewise, making the big-endian cursor monotonic across all u64s.
+        self.lock()?.execute(
+            "INSERT INTO cursors (machine_id, stream, scope_id, position)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(machine_id, stream, scope_id) DO UPDATE SET position = excluded.position
+             WHERE excluded.position > cursors.position",
+            params![
+                machine_id,
+                stream,
+                scope_id,
+                cursor.to_be_bytes().as_slice()
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn enqueue_job(&self, job: NewJob<'_>, now: i64) -> Result<i64> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = transaction
+            .query_row(
+                "SELECT id FROM jobs WHERE dedupe_key = ?1",
+                [job.dedupe_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let id = match existing {
+            Some(id) => id,
+            None => transaction.query_row(
+                "INSERT INTO jobs (dedupe_key, kind, state, available_at, max_attempts)
+                 VALUES (?1, ?2, 'queued', ?3, ?4) RETURNING id",
+                params![job.dedupe_key, job.kind, now, job.max_attempts],
+                |row| row.get(0),
+            )?,
+        };
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    fn lease_next_job(&self, now: i64, lease_for: Duration) -> Result<Option<JobLease>> {
+        let seconds = i64::try_from(lease_for.as_secs())?;
+        if seconds == 0 || lease_for.subsec_nanos() != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "job lease must be a positive number of whole seconds",
+            )
+            .into());
+        }
+        let expires = now.checked_add(seconds).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "job lease expiration overflows",
+            )
+        })?;
+
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "UPDATE jobs SET state = CASE
+                    WHEN attempts >= max_attempts THEN 'dead_letter' ELSE 'queued' END,
+                available_at = leased_until, leased_until = NULL, error_class = 'lease_expired'
+             WHERE state = 'leased' AND leased_until <= ?1",
+            [now],
+        )?;
+        let lease = transaction
+            .query_row(
+                "UPDATE jobs SET state = 'leased', attempts = attempts + 1, leased_until = ?2
+                 WHERE id = (
+                    SELECT id FROM jobs WHERE state IN ('queued', 'failed') AND available_at <= ?1
+                    ORDER BY available_at, id LIMIT 1
+                 ) RETURNING id, kind, attempts",
+                params![now, expires],
+                |row| {
+                    Ok(JobLease {
+                        id: row.get(0)?,
+                        kind: row.get(1)?,
+                        attempt: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        transaction.commit()?;
+        Ok(lease)
+    }
+
+    fn complete_job(&self, lease: &JobLease, now: i64) -> Result<bool> {
+        Ok(self.lock()?.execute(
+            "UPDATE jobs SET state = 'completed', leased_until = NULL, error_class = NULL
+             WHERE id = ?1 AND attempts = ?2 AND state = 'leased' AND leased_until > ?3",
+            params![lease.id, lease.attempt, now],
+        )? == 1)
+    }
+
+    fn fail_job(&self, lease: &JobLease, now: i64, error: JobErrorClass) -> Result<bool> {
+        let retry_at = now.saturating_add(1_i64 << lease.attempt.min(8));
+        Ok(self.lock()?.execute(
+            "UPDATE jobs SET state = CASE
+                    WHEN attempts >= max_attempts THEN 'dead_letter' ELSE 'failed' END,
+                leased_until = NULL, error_class = ?4, available_at = ?5
+             WHERE id = ?1 AND attempts = ?2 AND state = 'leased' AND leased_until > ?3",
+            params![lease.id, lease.attempt, now, error.as_str(), retry_at],
+        )? == 1)
+    }
+
+    fn list_dead_letter_jobs(&self, limit: u32) -> Result<Vec<DeadLetter>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, kind, attempts, error_class FROM jobs WHERE state = 'dead_letter'
+             ORDER BY id LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], |row| {
+            let error: String = row.get(3)?;
+            let error = match error.as_str() {
+                "unsupported_kind" => JobErrorClass::UnsupportedKind,
+                "lease_expired" => JobErrorClass::LeaseExpired,
+                "transient" => JobErrorClass::Transient,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            };
+            Ok(DeadLetter {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                attempts: row.get(2)?,
+                error,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+impl JobErrorClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsupportedKind => "unsupported_kind",
+            Self::LeaseExpired => "lease_expired",
+            Self::Transient => "transient",
+        }
+    }
+}

@@ -1,0 +1,56 @@
+"""Check declared SQLite edges, the resolved index graph and the CLI renderer pin."""
+
+import json
+import re
+import sys
+
+
+def check(metadata):
+    packages = {package["id"]: package for package in metadata["packages"]}
+    workspace = [packages[member] for member in metadata["workspace_members"]]
+    for package in workspace:
+        if package["name"] in {"asrv-index", "asrv-storage"}:
+            continue
+        if any(dependency["name"] == "rusqlite" for dependency in package["dependencies"]):
+            raise ValueError(f'{package["name"]} must use the storage contract')
+
+    index = next(package for package in workspace if package["name"] == "asrv-index")
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+    pending = [index["id"]]
+    visited = set()
+    # Audit the exact leaf dependency families allowed in the local index.
+    allowed = set("""
+        asrv-index bitflags bumpalo cc cfg-if errno fallible-iterator
+        fallible-streaming-iterator fastrand find-msvc-tools foldhash futures-core
+        futures-task futures-util getrandom hashbrown hashlink js-sys libc
+        libsqlite3-sys linux-raw-sys once_cell pin-project-lite pkg-config
+        proc-macro2 quote r-efi rand_core rsqlite-vfs rusqlite rustix rustversion
+        shlex slab smallvec sqlite-wasm-rs syn tempfile thiserror thiserror-impl
+        unicode-ident vcpkg wasm-bindgen wasm-bindgen-macro
+        wasm-bindgen-macro-support wasm-bindgen-shared windows-link windows-sys
+    """.split())
+    while pending:
+        package_id = pending.pop()
+        if package_id in visited:
+            continue
+        visited.add(package_id)
+        name = packages[package_id]["name"]
+        if name not in allowed:
+            raise ValueError(f"asrv-index dependency needs a boundary review: {name}")
+        pending.extend(nodes[package_id]["dependencies"])
+
+    cli = next(package for package in workspace if package["name"] == "asrv-cli")
+    pins = [dep["source"] for dep in cli["dependencies"] if dep["name"] == "staix-cli-output"]
+    if len(pins) != 1 or not re.fullmatch(
+        r"git\+https://github\.com/STAIxBWLB/cli-output\.git\?tag=v\d+\.\d+\.\d+(?:-[a-zA-Z0-9.]+)?",
+        pins[0] or "",
+    ):
+        raise ValueError("asrv-cli must pin staix-cli-output to an exact git tag")
+
+
+if __name__ == "__main__":
+    try:
+        check(json.load(sys.stdin))
+    except (KeyError, StopIteration, ValueError) as error:
+        sys.exit(f"Crate edge check failed: {error}")
+    print("Crate edges and CLI renderer pin verified.")

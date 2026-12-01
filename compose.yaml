@@ -1,0 +1,28 @@
+x-asrv: &asrv
+  image: ${ASRV_IMAGE:-ghcr.io/staixbwlb/agent-server:0.1.0}
+  build: .
+  user: "${ASRV_UID:-1000}:${ASRV_GID:-1000}"
+  command: [serve, --host, 0.0.0.0, --data-dir, /data, --token-file, /run/secrets/asrv_token]
+  environment:
+    - ASRV_ACCESS_TEAM
+    - ASRV_ACCESS_AUD
+  volumes:
+    - ${ASRV_DATA_DIR:-./data}:/data
+  secrets:
+    - asrv_token
+  mem_limit: ${ASRV_MEM_LIMIT:-2g}
+  cpus: ${ASRV_CPUS:-2}
+  restart: unless-stopped
+
+services:
+  asrv:
+    <<: *asrv
+    ports:
+      - "${ASRV_PUBLISH_HOST:-127.0.0.1}:${ASRV_PORT:-8790}:8790"
+  asrv-tunnel:
+    <<: *asrv
+    profiles: [tunnel]
+
+secrets:
+  asrv_token:
+    file: ${ASRV_TOKEN_FILE:-./asrv.token}

@@ -1,0 +1,13 @@
+[package]
+name = "asrv-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+asrv-index = { path = "../asrv-index" }
+rusqlite = "0.38"
+
+[dev-dependencies]
+tempfile = "3"
