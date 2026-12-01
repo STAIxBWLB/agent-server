@@ -4,7 +4,23 @@ use icu_normalizer::ComposingNormalizer;
 use icu_properties::{CodePointSetData, props::DefaultIgnorableCodePoint};
 use regex::{Regex, RegexSet};
 
+// ECMAScript includes the literal BOM (U+FEFF) and excludes NEL (U+0085).
+const ECMASCRIPT_WHITESPACE: &str = r"\t\n\v\f\r\p{Zs}\p{Zl}\p{Zp}﻿";
+
+static EMAIL_DELIMITERS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r#"[{ECMASCRIPT_WHITESPACE}<>()\[\]{{}}",;:]+"#))
+        .expect("built-in email delimiters are valid")
+});
+
+static PATH_DELIMITERS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r#"[{ECMASCRIPT_WHITESPACE}"'`(){{}}\[\],;:=<>]+"#))
+        .expect("built-in path delimiters are valid")
+});
+
 static SECRETS: LazyLock<RegexSet> = LazyLock::new(|| {
+    let keyword = format!(
+        r"(?-u:\b)(?i-u:password|passwd|secret|api[_-]?key|token)[{ECMASCRIPT_WHITESPACE}]*[:=][{ECMASCRIPT_WHITESPACE}]*[^{ECMASCRIPT_WHITESPACE}]{{8,}}"
+    );
     RegexSet::new([
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
         r"(?-u:\b)AKIA[0-9A-Z]{16}(?-u:\b)",
@@ -14,7 +30,7 @@ static SECRETS: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?-u:\b)xox[abprs]-[A-Za-z0-9-]{10,}",
         r"(?-u:\b)AIza[0-9A-Za-z_-]{35}(?-u:\b)",
         r"(?-u:\b)eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
-        r"(?-u:\b)(?i-u:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*\S{8,}",
+        &keyword,
     ])
     .expect("built-in secret expressions are valid")
 });
@@ -179,8 +195,8 @@ fn personal_data(text: &str, literals: &[String]) -> bool {
     PII_NUMBER.is_match(text)
         || literals.iter().any(|pattern| text.contains(pattern))
         || (text.contains('@')
-            && text
-                .split(|c: char| c.is_whitespace() || "<>()[]{}\",;:".contains(c))
+            && EMAIL_DELIMITERS
+                .split(text)
                 .filter(|token| token.contains('@'))
                 .any(|token| {
                     token.encode_utf16().take(321).count() > 320 || PII_EMAIL.is_match(token)
@@ -243,7 +259,7 @@ fn mentions_denied_path(text: &str, extra: &[String]) -> bool {
                 .find_iter(&canonical)
                 .map(|candidate| candidate.as_str()),
         )
-        .chain(text.split(|c: char| c.is_whitespace() || "\"'`(){}[],;:=<>".contains(c)))
+        .chain(PATH_DELIMITERS.split(text))
         .any(|path| !path.is_empty() && is_denied_path(&normalize_path(path), extra))
 }
 
