@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
     DeadLetter, EmbeddingNamespace, IndexItem, ItemVector, JobCounts, JobErrorClass, JobLease,
-    MachineMeta, NewJob, Result, SearchFilter, SearchHit, Stats, StorageBackend,
+    MachineMeta, NewJob, PutReport, Result, SearchFilter, SearchHit, Stats, StorageBackend,
 };
 
 const MIGRATIONS: &[&str] = &[
@@ -135,7 +135,7 @@ impl StorageBackend for SqliteStorageBackend {
         &self,
         namespace: &EmbeddingNamespace<'_>,
         vectors: &[ItemVector<'_>],
-    ) -> Result<()> {
+    ) -> Result<PutReport> {
         let mut connection = self.lock()?;
         Ok(HybridIndex::new(&mut connection).put_vectors(namespace, vectors)?)
     }
@@ -335,7 +335,7 @@ impl JobErrorClass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ItemKey, ItemScope};
+    use crate::{ItemKey, ItemScope, PrivacyTier};
 
     #[test]
     fn version_one_database_upgrades_and_searches_through_storage_contract() {
@@ -365,6 +365,7 @@ mod tests {
                 session_id: Some("session"),
                 content_sha256: sha,
                 body: "searchable text",
+                privacy_tier: PrivacyTier::Private,
             }])
             .unwrap();
         let namespace = EmbeddingNamespace {

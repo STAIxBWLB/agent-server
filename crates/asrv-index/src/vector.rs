@@ -1,4 +1,4 @@
-use rusqlite::{Error, Result};
+use crate::{IndexError, error::Result};
 use serde_json::to_string;
 use sha2::{Digest, Sha256};
 
@@ -22,17 +22,20 @@ impl EmbeddingNamespace<'_> {
     }
 
     pub(crate) fn validate(&self, values: &[f32]) -> Result<()> {
-        if self.model.trim().is_empty()
-            || self.version.trim().is_empty()
-            || values.is_empty()
-            || values.len() != self.dimensions
-        {
-            return Err(Error::InvalidQuery);
+        if self.model.trim().is_empty() || self.version.trim().is_empty() {
+            return Err(IndexError::Invalid(
+                "embedding model and version are required",
+            ));
+        }
+        if values.is_empty() || values.len() != self.dimensions {
+            return Err(IndexError::Invalid(
+                "vector dimensions do not match the namespace",
+            ));
         }
         // Accumulate in f64 to avoid overflow and loss from long vectors.
         let norm_squared: f64 = values.iter().map(|&x| f64::from(x).powi(2)).sum();
         if !(0.999..=1.001).contains(&norm_squared) {
-            return Err(Error::InvalidQuery);
+            return Err(IndexError::Invalid("vector must be finite and normalized"));
         }
         Ok(())
     }
@@ -47,7 +50,9 @@ pub(crate) fn encode(vector: &[f32]) -> Vec<u8> {
 
 pub(crate) fn dot(blob: &[u8], query: &[f32]) -> Result<f64> {
     if blob.len() != std::mem::size_of_val(query) {
-        return Err(Error::InvalidQuery);
+        return Err(IndexError::Corrupt(
+            "vector blob length does not match its namespace",
+        ));
     }
     let score: f64 = blob
         .as_chunks::<4>()
@@ -57,7 +62,9 @@ pub(crate) fn dot(blob: &[u8], query: &[f32]) -> Result<f64> {
         .map(|(bytes, &q)| f64::from(f32::from_le_bytes(*bytes)) * f64::from(q))
         .sum();
     if !score.is_finite() {
-        return Err(Error::InvalidQuery);
+        return Err(IndexError::Corrupt(
+            "vector blob contains non-finite values",
+        ));
     }
     Ok(score)
 }

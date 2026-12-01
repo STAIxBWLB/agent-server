@@ -3,7 +3,8 @@
 mod sqlite;
 
 pub use asrv_index::{
-    EmbeddingNamespace, IndexItem, ItemKey, ItemScope, ItemVector, SearchFilter, SearchHit,
+    EmbeddingNamespace, IndexError, IndexItem, ItemKey, ItemScope, ItemVector, PrivacyTier,
+    PutReport, SearchFilter, SearchHit,
 };
 pub use sqlite::SqliteStorageBackend;
 
@@ -76,7 +77,7 @@ pub trait StorageBackend: Send + Sync {
         &self,
         namespace: &EmbeddingNamespace<'_>,
         vectors: &[ItemVector<'_>],
-    ) -> Result<()>;
+    ) -> Result<PutReport>;
     fn lexical_search(
         &self,
         query: &str,

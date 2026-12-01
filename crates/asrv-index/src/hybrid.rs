@@ -1,7 +1,8 @@
-use rusqlite::{Connection, Error, OptionalExtension, Result, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    EmbeddingNamespace,
+    EmbeddingNamespace, IndexError,
+    error::Result,
     vector::{dot, encode},
 };
 
@@ -13,7 +14,8 @@ CREATE TABLE amem_entries (
     machine_id TEXT NOT NULL,
     session_id TEXT NOT NULL,
     project_id TEXT NOT NULL,
-    content_sha256 TEXT NOT NULL
+    content_sha256 TEXT NOT NULL,
+    privacy_tier TEXT NOT NULL CHECK (privacy_tier IN ('standard', 'private', 'pii'))
 ) STRICT;
 CREATE TABLE vmem_notes (
     id INTEGER PRIMARY KEY,
@@ -21,6 +23,7 @@ CREATE TABLE vmem_notes (
     stem TEXT NOT NULL,
     machine_id TEXT NOT NULL,
     content_sha256 TEXT NOT NULL,
+    privacy_tier TEXT NOT NULL CHECK (privacy_tier IN ('standard', 'private', 'pii')),
     UNIQUE (vault_id, stem)
 ) STRICT;
 CREATE VIRTUAL TABLE fts_items USING fts5(
@@ -66,18 +69,43 @@ pub struct ItemKey {
     pub item_id: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivacyTier {
+    Standard,
+    Private,
+    Pii,
+}
+
+impl PrivacyTier {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Private => "private",
+            Self::Pii => "pii",
+        }
+    }
+}
+
 pub struct IndexItem<'a> {
     pub key: &'a ItemKey,
     pub machine_id: &'a str,
     pub session_id: Option<&'a str>,
     pub content_sha256: &'a str,
     pub body: &'a str,
+    pub privacy_tier: PrivacyTier,
 }
 
 pub struct ItemVector<'a> {
     pub key: &'a ItemKey,
     pub expected_sha256: &'a str,
     pub values: &'a [f32],
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PutReport {
+    pub written: usize,
+    /// Items whose current indexed content differs or is no longer present.
+    pub stale: Vec<ItemKey>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -103,13 +131,22 @@ fn key_from_row(row: &rusqlite::Row<'_>) -> Result<ItemKey> {
     let scope = match kind.as_str() {
         "amem" => ItemScope::Amem,
         "vmem" => ItemScope::Vmem,
-        _ => return Err(Error::InvalidQuery),
+        _ => return Err(IndexError::Corrupt("unknown item scope")),
     };
     Ok(ItemKey {
         scope,
         scope_id: row.get(1)?,
         item_id: row.get(2)?,
     })
+}
+
+fn validate_sha(sha: &str) -> Result<()> {
+    if sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(IndexError::Invalid(
+            "content SHA-256 must be 64 hexadecimal digits",
+        ));
+    }
+    Ok(())
 }
 
 impl<'a> HybridIndex<'a> {
@@ -127,37 +164,37 @@ impl<'a> HybridIndex<'a> {
             if key.scope_id.trim().is_empty()
                 || key.item_id.trim().is_empty()
                 || item.machine_id.trim().is_empty()
-                || item.content_sha256.len() != 64
-                || !item
-                    .content_sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit())
             {
-                return Err(Error::InvalidQuery);
+                return Err(IndexError::Invalid(
+                    "scope, item, and machine IDs are required",
+                ));
             }
+            validate_sha(item.content_sha256)?;
             // Use disjoint rowid ranges so FTS updates can look up a row directly.
             let fts_id: i64 = match key.scope {
                 ItemScope::Amem => {
                     let session = item
                         .session_id
                         .filter(|id| !id.trim().is_empty())
-                        .ok_or(Error::InvalidQuery)?;
+                        .ok_or(IndexError::Invalid("amem session ID is required"))?;
                     tx.query_row(
-                        "INSERT INTO amem_entries(entry_id, machine_id, session_id, project_id, content_sha256) VALUES (?1, ?2, ?3, ?4, ?5)
+                        "INSERT INTO amem_entries(entry_id, machine_id, session_id, project_id, content_sha256, privacy_tier) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                          ON CONFLICT(entry_id) DO UPDATE SET entry_id = excluded.entry_id
                          WHERE machine_id = excluded.machine_id AND session_id = excluded.session_id
                            AND project_id = excluded.project_id AND content_sha256 = excluded.content_sha256
+                           AND privacy_tier = excluded.privacy_tier
                          RETURNING -rowid",
-                        params![key.item_id, item.machine_id, session, key.scope_id, item.content_sha256],
+                        params![key.item_id, item.machine_id, session, key.scope_id, item.content_sha256, item.privacy_tier.sql()],
                         |row| row.get(0),
-                    )?
+                    ).optional()?.ok_or_else(|| IndexError::Conflict(key.clone()))?
                 }
                 ItemScope::Vmem => tx.query_row(
-                    "INSERT INTO vmem_notes(vault_id, stem, machine_id, content_sha256) VALUES (?1, ?2, ?3, ?4)
+                    "INSERT INTO vmem_notes(vault_id, stem, machine_id, content_sha256, privacy_tier) VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(vault_id, stem) DO UPDATE SET
-                       machine_id = excluded.machine_id, content_sha256 = excluded.content_sha256
+                       machine_id = excluded.machine_id, content_sha256 = excluded.content_sha256,
+                       privacy_tier = excluded.privacy_tier
                      RETURNING rowid",
-                    params![key.scope_id, key.item_id, item.machine_id, item.content_sha256],
+                    params![key.scope_id, key.item_id, item.machine_id, item.content_sha256, item.privacy_tier.sql()],
                     |row| row.get(0),
                 )?,
             };
@@ -188,7 +225,7 @@ impl<'a> HybridIndex<'a> {
                 params![fts_id, key.scope.sql(), key.scope_id, key.item_id, item.content_sha256, item.body],
             )?;
         }
-        tx.commit()
+        Ok(tx.commit()?)
     }
 
     /// Write vectors only for the content revision that was embedded.
@@ -196,12 +233,17 @@ impl<'a> HybridIndex<'a> {
         &mut self,
         namespace: &EmbeddingNamespace<'_>,
         vectors: &[ItemVector<'_>],
-    ) -> Result<()> {
+    ) -> Result<PutReport> {
+        let mut report = PutReport::default();
         if vectors.is_empty() {
-            return Ok(());
+            return Ok(report);
+        }
+        if namespace.dimensions == 0 {
+            return Err(IndexError::Invalid("embedding dimensions must be positive"));
         }
         let id = namespace.id();
-        let dimensions = i64::try_from(namespace.dimensions).map_err(|_| Error::InvalidQuery)?;
+        let dimensions = i64::try_from(namespace.dimensions)
+            .map_err(|_| IndexError::Invalid("embedding dimensions exceed SQLite integer range"))?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -211,6 +253,7 @@ impl<'a> HybridIndex<'a> {
         )?;
         for vector in vectors {
             namespace.validate(vector.values)?;
+            validate_sha(vector.expected_sha256)?;
             let key = vector.key;
             let current: bool = match key.scope {
                 ItemScope::Amem => tx.query_row(
@@ -227,7 +270,8 @@ impl<'a> HybridIndex<'a> {
                 )?,
             };
             if !current {
-                return Err(Error::InvalidQuery);
+                report.stale.push(key.clone());
+                continue;
             }
             tx.execute(
                 "INSERT INTO item_vectors VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -242,8 +286,10 @@ impl<'a> HybridIndex<'a> {
                     encode(vector.values)
                 ],
             )?;
+            report.written += 1;
         }
-        tx.commit()
+        tx.commit()?;
+        Ok(report)
     }
 
     pub fn search_lexical(
@@ -269,23 +315,22 @@ impl<'a> HybridIndex<'a> {
                     OR (kind = 'vmem' AND scope_id = ?4))
              ORDER BY score DESC, kind, scope_id, item_id LIMIT ?5",
         )?;
-        stmt.query_map(
-            params![
-                query,
-                filter.scope.map(ItemScope::sql),
-                filter.project_id,
-                filter.vault_id,
-                i64::try_from(limit).unwrap_or(i64::MAX)
-            ],
-            |row| {
-                Ok(SearchHit {
-                    key: key_from_row(row)?,
-                    content_sha256: row.get(3)?,
-                    score: row.get(4)?,
-                })
-            },
-        )?
-        .collect()
+        let mut rows = stmt.query(params![
+            query,
+            filter.scope.map(ItemScope::sql),
+            filter.project_id,
+            filter.vault_id,
+            i64::try_from(limit).unwrap_or(i64::MAX)
+        ])?;
+        let mut hits = Vec::new();
+        while let Some(row) = rows.next()? {
+            hits.push(SearchHit {
+                key: key_from_row(row)?,
+                content_sha256: row.get(3)?,
+                score: row.get(4)?,
+            });
+        }
+        Ok(hits)
     }
 
     pub fn search_vector(
@@ -319,7 +364,9 @@ impl<'a> HybridIndex<'a> {
                 key: key_from_row(row)?,
                 content_sha256: row.get(3)?,
                 score: dot(
-                    row.get_ref(4)?.as_blob().map_err(|_| Error::InvalidQuery)?,
+                    row.get_ref(4)?
+                        .as_blob()
+                        .map_err(|_| IndexError::Corrupt("vector is not a blob"))?,
                     query,
                 )?,
             });
