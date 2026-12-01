@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use asrv_server::stage_embedding;
-use asrv_storage::{EmbeddingProgress, SqliteStorageBackend, StorageBackend};
+use asrv_storage::{EmbeddingProgress, EmbeddingSwitchError, SqliteStorageBackend, StorageBackend};
 use clap::Subcommand;
 use serde_json::json;
 
@@ -49,7 +49,10 @@ pub fn run(cli: &Cli, command: &IndexCommand, data_dir: &Path) -> Result<(), Fai
                     Failure::new(
                         "could not switch the embedding namespace",
                         error.to_string(),
-                        "Wait for the rebuild. If no vectors were written, check the provider model and dimensions, then rebuild.",
+                        error.downcast_ref::<EmbeddingSwitchError>().map_or(
+                            "Check the data directory and storage permissions.",
+                            |refusal| refusal.next,
+                        ),
                     )
                 })?;
             report_progress(

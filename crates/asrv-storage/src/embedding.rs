@@ -33,7 +33,8 @@ impl std::fmt::Display for EmbeddingProgress {
 
 #[derive(Debug)]
 pub struct EmbeddingSwitchError {
-    pub reason: &'static str,
+    pub reason: String,
+    pub next: &'static str,
     pub progress: EmbeddingProgress,
 }
 

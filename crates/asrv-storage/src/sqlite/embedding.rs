@@ -104,6 +104,10 @@ pub(super) fn stage(db: &mut Connection, stage: &EmbeddingStage, now: i64) -> Re
     if count == 0 {
         return Err(EmbeddingStageError::ProviderConflict.into());
     }
+    tx.execute(
+        "DELETE FROM embedding_outcomes WHERE namespace_id = ?1 AND status GLOB 'failed_*'",
+        [&stage.namespace_id],
+    )?;
     tx.commit()?;
     Ok(job_id)
 }
@@ -185,8 +189,9 @@ pub(super) fn finish(
     if id != namespace.id() {
         return Err(io::Error::other("embedding provider namespace changed").into());
     }
-    // ponytail: the worker supplies at most 16 results. Each freshness check
-    // uses the source's unique key and never scans the joined FTS view.
+    // ponytail: each of the worker's at most 16 results uses a keyed lookup.
+    // Candidate discovery and the final coverage check can still scan O(N)
+    // source rows per batch.
     let mut vectors = Vec::new();
     for result in results {
         let item = result.item;
@@ -339,31 +344,42 @@ pub(super) fn progress(db: &Connection, id: &str) -> Result<EmbeddingProgress> {
 pub(super) fn switch(db: &mut Connection, id: &str) -> Result<EmbeddingProgress> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let progress = progress(&tx, id)?;
-    let on_prem: Option<bool> = tx
+    let job: Option<(bool, String, Option<String>)> = tx
         .query_row(
-            "SELECT s.on_prem FROM embedding_stages s JOIN jobs j ON j.id = s.job_id
-         WHERE s.namespace_id = ?1 AND j.state = 'completed'",
+            "SELECT s.on_prem, j.state, j.error_class FROM embedding_stages s
+         JOIN jobs j ON j.id = s.job_id WHERE s.namespace_id = ?1",
             [id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let Some(on_prem) = on_prem else {
-        return Err(EmbeddingSwitchError {
-            reason: "embedding namespace has no completed rebuild",
-            progress,
+    let rebuild = "Run asrv index rebuild --provider NAME, then try the switch again.";
+    let repair = "Check the provider configuration and model output, then run asrv index rebuild --provider NAME.";
+    let refusal = match job.as_ref() {
+        None => Some(("embedding namespace has no queued rebuild".into(), rebuild)),
+        Some((_, state, class)) if state == "dead_letter" => Some((
+            format!(
+                "embedding rebuild failed with error class {}",
+                class.as_deref().unwrap_or("unknown")
+            ),
+            repair,
+        )),
+        Some((_, state, _)) if state != "completed" => Some((
+            "embedding namespace has no completed rebuild".into(),
+            "Wait for the rebuild to complete, then try the switch again.",
+        )),
+        Some((on_prem, _, _)) if has_uncovered(&tx, id, *on_prem)? => {
+            Some(("embedding namespace coverage is incomplete".into(), rebuild))
         }
-        .into());
+        Some(_) if progress.written == 0 => Some((
+            "embedding namespace has no current written vectors".into(),
+            repair,
+        )),
+        Some(_) => None,
     };
-    if has_uncovered(&tx, id, on_prem)? {
+    if let Some((reason, next)) = refusal {
         return Err(EmbeddingSwitchError {
-            reason: "embedding namespace coverage is incomplete",
-            progress,
-        }
-        .into());
-    }
-    if progress.written == 0 {
-        return Err(EmbeddingSwitchError {
-            reason: "embedding namespace has no current written vectors",
+            reason,
+            next,
             progress,
         }
         .into());

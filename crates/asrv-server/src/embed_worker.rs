@@ -328,27 +328,39 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let repaired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let upstream_repaired = Arc::clone(&repaired);
         let app = Router::new().route(
             "/v1/embeddings",
-            post(|Json(body): Json<Value>| async move {
-                let inputs = body["input"].as_array().unwrap();
-                assert!(inputs.iter().all(|text| text != ""));
-                if inputs.iter().any(|text| text == "rejected") {
-                    return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            post(move |Json(body): Json<Value>| {
+                let repaired = upstream_repaired.load(Ordering::Relaxed);
+                async move {
+                    let inputs = body["input"].as_array().unwrap();
+                    if repaired {
+                        let data = inputs.iter().enumerate().map(|(index, _)| {
+                        json!({ "index": index, "embedding": [1.0, 0.0, 0.0] })
+                    }).collect::<Vec<_>>();
+                        return Json(json!({ "model": "resolved-2", "data": data }))
+                            .into_response();
+                    }
+                    assert!(inputs.iter().all(|text| text != ""));
+                    if inputs.iter().any(|text| text == "rejected") {
+                        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                    }
+                    let data = inputs
+                        .iter()
+                        .enumerate()
+                        .map(|(index, text)| {
+                            let values = if text == "zero" {
+                                [0.0, 0.0]
+                            } else {
+                                [1.0, 0.0]
+                            };
+                            json!({ "index": index, "embedding": values })
+                        })
+                        .collect::<Vec<_>>();
+                    Json(json!({ "model": "resolved-2", "data": data })).into_response()
                 }
-                let data = inputs
-                    .iter()
-                    .enumerate()
-                    .map(|(index, text)| {
-                        let values = if text == "zero" {
-                            [0.0, 0.0]
-                        } else {
-                            [1.0, 0.0]
-                        };
-                        json!({ "index": index, "embedding": values })
-                    })
-                    .collect::<Vec<_>>();
-                Json(json!({ "model": "resolved-2", "data": data })).into_response()
             }),
         );
         let spy = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -462,6 +474,31 @@ mod tests {
         assert_eq!(
             storage.active_embedding_namespace().unwrap().as_deref(),
             Some(namespace.as_str())
+        );
+        repaired.store(true, Ordering::Relaxed);
+        let (retry_namespace, _, retry_progress) = stage_test(data.path(), "test").unwrap();
+        assert_eq!(retry_namespace, invalid_namespace);
+        assert_eq!(retry_progress.failed, 0);
+        let lease = storage
+            .lease_next_job(unix_seconds().unwrap(), Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        run_with_config_loader(
+            Arc::clone(&storage),
+            data.path().to_path_buf(),
+            lease,
+            load_test_config,
+        )
+        .await
+        .unwrap();
+        let progress = storage.switch_embedding(&retry_namespace).unwrap();
+        assert_eq!(
+            (progress.written, progress.failed, progress.skipped),
+            (3, 1, 0)
+        );
+        assert_eq!(
+            storage.active_embedding_namespace().unwrap().as_deref(),
+            Some(retry_namespace.as_str())
         );
         spy.abort();
         let _ = spy.await;
