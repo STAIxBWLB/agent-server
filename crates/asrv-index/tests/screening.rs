@@ -35,6 +35,13 @@ struct SecretCase {
 }
 
 #[derive(Deserialize)]
+struct DenyCase {
+    path: String,
+    extra: Vec<String>,
+    denied: bool,
+}
+
+#[derive(Deserialize)]
 struct PiiCase {
     text: String,
     patterns: Vec<String>,
@@ -106,6 +113,88 @@ fn published_screening_v1_manifest_secret_and_pii_cases_match() {
             },
             "pii.json",
             index + 1,
+        );
+    }
+}
+
+#[test]
+fn published_deny_paths_match_public_policy_expectations() {
+    use PublicDenyVerdict::{Accept, Deny, DenyAfterFolding, InvalidPolicy};
+
+    #[derive(Clone, Copy, Debug)]
+    enum PublicDenyVerdict {
+        Accept,
+        Deny,
+        DenyAfterFolding,
+        InvalidPolicy,
+    }
+
+    let cases: Vec<DenyCase> = serde_json::from_slice(FIXTURES[1].1).unwrap();
+    // One entry per upstream case, in published order.
+    let expected = [
+        Deny,             // 1
+        Accept,           // 2
+        Deny,             // 3
+        Accept,           // 4
+        Deny,             // 5
+        Accept,           // 6
+        Deny,             // 7
+        Accept,           // 8
+        Deny,             // 9
+        Accept,           // 10
+        Deny,             // 11
+        Accept,           // 12
+        Deny,             // 13
+        Accept,           // 14
+        Deny,             // 15
+        Accept,           // 16
+        Deny,             // 17
+        Accept,           // 18
+        Deny,             // 19
+        Accept,           // 20
+        Deny,             // 21
+        Accept,           // 22
+        Deny,             // 23
+        Accept,           // 24
+        Deny,             // 25
+        Accept,           // 26
+        Deny,             // 27
+        DenyAfterFolding, // 28
+        InvalidPolicy,    // 29
+        Accept,           // 30
+        DenyAfterFolding, // 31
+        DenyAfterFolding, // 32
+        DenyAfterFolding, // 33
+    ];
+    assert_eq!(cases.len(), 33);
+    assert_eq!(cases.len(), expected.len());
+    for (offset, (case, verdict)) in cases.iter().zip(expected).enumerate() {
+        let index = offset + 1;
+        assert_eq!(
+            case.denied,
+            matches!(verdict, Deny),
+            "deny-paths.json fixture #{index}"
+        );
+        let extra: Vec<_> = case.extra.iter().map(String::as_str).collect();
+        let policy = ScreenPolicy::new(&extra, &[]);
+        if matches!(verdict, InvalidPolicy) {
+            assert!(policy.is_err(), "deny-paths.json fixture #{index}");
+            continue;
+        }
+        check(
+            screen_item(
+                ScreenItem {
+                    text: &[],
+                    paths: &[&case.path],
+                },
+                &policy.unwrap(),
+            ),
+            DropCounts {
+                deny_path: usize::from(matches!(verdict, Deny | DenyAfterFolding)),
+                ..Default::default()
+            },
+            "deny-paths.json",
+            index,
         );
     }
 }
