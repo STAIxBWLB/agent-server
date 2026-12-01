@@ -1,4 +1,6 @@
 mod cli;
+#[path = "cmd/index_admin.rs"]
+mod index_admin;
 mod probe;
 
 use std::{
@@ -73,6 +75,7 @@ async fn main() -> ExitCode {
 
 async fn run(cli: &Cli) -> Result<(), Failure> {
     match &cli.command {
+        Command::Index { command, data_dir } => index_admin::run(cli, command, data_dir),
         Command::Serve {
             host,
             port,
