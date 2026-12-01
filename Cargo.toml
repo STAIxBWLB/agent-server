@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/asrv-index", "crates/asrv-storage", "crates/asrv-server", "crates/asrv-cli"]
+members = ["crates/asrv-index", "crates/asrv-storage", "crates/asrv-providers", "crates/asrv-server", "crates/asrv-cli"]
 resolver = "3"
 
 [workspace.package]
@@ -11,6 +11,7 @@ license = "MIT"
 [workspace.dependencies]
 asrv-index = { path = "crates/asrv-index" }
 asrv-storage = { path = "crates/asrv-storage" }
+asrv-providers = { path = "crates/asrv-providers" }
 asrv-server = { path = "crates/asrv-server" }
 clap = { version = "4.5", features = ["derive", "env"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

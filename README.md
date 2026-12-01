@@ -13,6 +13,12 @@ Status: S1 foundation (`0.1.0`). The plan of record, architecture contracts, and
 - **On-prem default + optional BYOK**: model and embedding providers use OpenAI-compatible HTTP endpoints (self-hosted `vLLM`, `SGLang`, `TEI`, `Ollama`, or an on-prem gateway by default; external APIs optional). Records flagged `pii` or `private` are hard-fenced to `onPrem: true` providers before request construction.
 - **Single-container Compose start**: ships as one minimal non-root OCI image (`asrv` Rust binary + bundled SQLite WAL + embedded vector index + persistent SQLite job queue) with a single `/data` volume and a generic `compose.yaml`, isolated behind a `StorageBackend` trait for a `PostgreSQL + pgvector` adapter (`S5`).
 
+## Embedding rebuilds
+
+Configure named OpenAI-compatible embedding providers in the data directory's `config.json`. Each `embeddingProviders` entry specifies a base `endpoint`, pinned `model` and `version`, `dimensions`, and explicit `onPrem`. Set `keyFile` when the endpoint requires a bearer credential. A gateway marked on-prem must keep all embedding requests on-prem, including its routing and fallback policy. `ASRV_EMBEDDING_PROVIDERS` can override the provider map with a JSON object, and `ASRV_ACTIVE_EMBEDDING` can override the configured default provider name.
+
+With the server worker running, use `asrv index rebuild --provider NAME` to queue a staging rebuild for a namespace other than the active one. Run `asrv index switch --namespace ID --confirm` once all eligible items have vectors for their current revisions. The worker records off-prem skips for private and PII content without reading credentials for those items.
+
 ## CLI reference
 
 - `asrv serve` starts the API and worker on `127.0.0.1:8790` by default. Use `--no-worker` for an API-only process.
@@ -20,6 +26,8 @@ Status: S1 foundation (`0.1.0`). The plan of record, architecture contracts, and
 - `asrv backup` writes an online SQLite snapshot to a new path given by `--out FILE`.
 - `asrv health` probes the public health endpoint.
 - `asrv status` reports storage and queue counts using an owner token supplied by `--token-file FILE`.
+- `asrv index rebuild` queues a background embedding rebuild.
+- `asrv index switch` activates a fully covered namespace.
 - `asrv version` prints the version. `asrv --version` is also available.
 - `asrv help` lists commands and flags.
 

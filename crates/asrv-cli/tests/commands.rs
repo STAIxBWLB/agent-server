@@ -95,3 +95,39 @@ fn backup_captures_committed_rows_while_source_is_open() {
     let snapshot = SqliteStorageBackend::open(snapshot_dir.path()).unwrap();
     assert_eq!(snapshot.stats().unwrap().machine_count, 1);
 }
+
+#[test]
+fn index_rebuild_queues_configured_provider_and_switch_requires_confirmation() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"embeddingProviders":{"local":{"endpoint":"http://127.0.0.1:1/v1","model":"embedding-2","version":"1","dimensions":2,"onPrem":true}}}"#,
+    ).unwrap();
+    let queued = run(
+        dir.path(),
+        &["index", "rebuild", "--provider", "local", "--json"],
+    );
+    assert!(queued.status.success(), "{:?}", queued.stderr);
+    let queued: Value = serde_json::from_slice(&queued.stdout).unwrap();
+    let id = queued["namespaceId"].as_str().unwrap();
+    assert_eq!(id.len(), 64);
+    assert!(queued["jobId"].is_i64());
+
+    let unconfirmed = run(dir.path(), &["index", "switch", "--namespace", id]);
+    assert!(!unconfirmed.status.success());
+    assert!(
+        String::from_utf8(unconfirmed.stderr)
+            .unwrap()
+            .contains("--confirm")
+    );
+    let incomplete = run(
+        dir.path(),
+        &["index", "switch", "--namespace", id, "--confirm"],
+    );
+    assert!(!incomplete.status.success());
+    assert!(
+        String::from_utf8(incomplete.stderr)
+            .unwrap()
+            .contains("no completed rebuild")
+    );
+}

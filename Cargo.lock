@@ -79,9 +79,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "asrv-providers"
+version = "0.1.0"
+dependencies = [
+ "asrv-index",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "asrv-server"
 version = "0.1.0"
 dependencies = [
+ "asrv-providers",
  "asrv-storage",
  "axum",
  "base64 0.22.1",

@@ -1,3 +1,5 @@
+mod embedding;
+
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -9,8 +11,9 @@ use asrv_index::{HYBRID_SCHEMA, HybridIndex};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    DeadLetter, EmbeddingNamespace, IndexItem, ItemVector, JobCounts, JobErrorClass, JobLease,
-    MachineMeta, NewJob, PutReport, Result, SearchFilter, SearchHit, Stats, StorageBackend,
+    DeadLetter, EmbeddingCandidate, EmbeddingNamespace, EmbeddingResult, EmbeddingStage, IndexItem,
+    ItemVector, JobCounts, JobErrorClass, JobLease, MachineMeta, NewJob, PutReport, Result,
+    SearchFilter, SearchHit, Stats, StorageBackend,
 };
 
 const MIGRATIONS: &[&str] = &[
@@ -42,6 +45,7 @@ CREATE INDEX jobs_available ON jobs (state, available_at, id);
 CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
 ",
     HYBRID_SCHEMA,
+    embedding::SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -159,6 +163,52 @@ impl StorageBackend for SqliteStorageBackend {
     ) -> Result<Vec<SearchHit>> {
         let mut connection = self.lock()?;
         Ok(HybridIndex::new(&mut connection).search_vector(namespace, query, filter, limit)?)
+    }
+
+    fn stage_embedding(&self, stage: &EmbeddingStage, now: i64) -> Result<i64> {
+        let mut connection = self.lock()?;
+        embedding::stage(&mut connection, stage, now)
+    }
+
+    fn embedding_stage(&self, job_id: i64) -> Result<Option<EmbeddingStage>> {
+        let connection = self.lock()?;
+        embedding::load(&connection, job_id)
+    }
+
+    fn embedding_candidates(
+        &self,
+        stage: &EmbeddingStage,
+        limit: u32,
+    ) -> Result<Vec<EmbeddingCandidate>> {
+        let connection = self.lock()?;
+        embedding::candidates(&connection, stage, limit)
+    }
+
+    fn finish_embedding_batch(
+        &self,
+        lease: &JobLease,
+        namespace: &EmbeddingNamespace<'_>,
+        results: &[EmbeddingResult<'_>],
+        now: i64,
+    ) -> Result<()> {
+        let mut connection = self.lock()?;
+        embedding::finish(&mut connection, lease, namespace, results, now)
+    }
+
+    fn switch_embedding(&self, namespace_id: &str) -> Result<()> {
+        let mut connection = self.lock()?;
+        embedding::switch(&mut connection, namespace_id)
+    }
+
+    fn active_embedding_namespace(&self) -> Result<Option<String>> {
+        let connection = self.lock()?;
+        Ok(connection
+            .query_row(
+                "SELECT namespace_id FROM active_embedding_namespace WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     fn upsert_machine(&self, meta: MachineMeta<'_>) -> Result<()> {
@@ -349,7 +399,7 @@ mod tests {
         }
         let storage = SqliteStorageBackend::open(data.path()).unwrap();
         let storage: &dyn StorageBackend = &storage;
-        assert_eq!(storage.ping().unwrap(), 2);
+        assert_eq!(storage.ping().unwrap(), 3);
         assert_eq!(storage.stats().unwrap().machine_count, 1);
 
         let key = ItemKey {

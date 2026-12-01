@@ -2,13 +2,14 @@ use std::{
     future::Future,
     io,
     net::SocketAddr,
+    path::PathBuf,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 
-use asrv_storage::{JobErrorClass, SqliteStorageBackend, StorageBackend};
+use asrv_storage::{EMBED_BATCH, JobErrorClass, SqliteStorageBackend, StorageBackend};
 use axum::{
     Json, Router,
     body::Body,
@@ -64,7 +65,8 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         lifetime: CONNECTION_LIFETIME,
     };
-    let worker = (!config.no_worker).then(|| tokio::spawn(work_loop(Arc::clone(&storage))));
+    let worker =
+        (!config.no_worker).then(|| tokio::spawn(work_loop(Arc::clone(&storage), config.data_dir)));
     let result = axum::serve(
         listener,
         router(AppState {
@@ -197,18 +199,41 @@ fn unavailable() -> Response<Body> {
         .into_response()
 }
 
-async fn work_loop(storage: Arc<dyn StorageBackend>) {
+async fn work_loop(storage: Arc<dyn StorageBackend>, data_dir: PathBuf) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
+        let read_storage = Arc::clone(&storage);
+        let Ok(Some(job)) = tokio::task::spawn_blocking(move || {
+            read_storage
+                .lease_next_job(crate::unix_seconds().ok()?, JOB_LEASE)
+                .ok()
+                .flatten()
+        })
+        .await
+        else {
+            continue;
+        };
+        let error = if job.kind == EMBED_BATCH {
+            if crate::embed_worker::run_embed_batch(
+                Arc::clone(&storage),
+                data_dir.clone(),
+                job.clone(),
+            )
+            .await
+            .is_ok()
+            {
+                continue;
+            }
+            JobErrorClass::Transient
+        } else {
+            JobErrorClass::UnsupportedKind
+        };
         let storage = Arc::clone(&storage);
         let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(now) = crate::unix_seconds()
-                && let Ok(Some(job)) = storage.lease_next_job(now, JOB_LEASE)
-            {
-                // S1 has no job producers or executable job kinds.
-                let _ = storage.fail_job(&job, now, JobErrorClass::UnsupportedKind);
+            if let Ok(now) = crate::unix_seconds() {
+                let _ = storage.fail_job(&job, now, error);
             }
         })
         .await;

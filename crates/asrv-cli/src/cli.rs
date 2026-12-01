@@ -71,6 +71,13 @@ pub enum Command {
         #[arg(long, env = "ASRV_TOKEN_FILE")]
         token_file: Option<PathBuf>,
     },
+    /// Manage embedding namespaces.
+    Index {
+        #[arg(long, global = true, env = "ASRV_HOME", default_value = "./data")]
+        data_dir: PathBuf,
+        #[command(subcommand)]
+        command: crate::index_admin::IndexCommand,
+    },
     /// Print the binary version.
     Version,
 }
