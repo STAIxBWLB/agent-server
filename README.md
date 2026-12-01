@@ -27,7 +27,7 @@ Status: S1 foundation (`0.1.0`). The plan of record, architecture contracts, and
 
 Build the image with `docker compose --env-file .env.example build`. Create the host data directory, restrict it to the configured container UID/GID, then initialize the principal and token with `asrv token create --data-dir ./data --out ./asrv.token`. Arrange for the configured container UID to read the token file. Keep the token file outside the data volume.
 
-Run `docker compose --env-file .env.example up -d asrv` to publish on loopback. For a deployment behind a tunnel, run `docker compose --env-file .env.example --profile tunnel up -d asrv-tunnel` and connect the tunnel to the Compose network. Run only one service against the data directory.
+Run `docker compose --env-file .env.example up -d asrv` to publish on loopback. For a deployment behind a tunnel, run `docker compose --env-file .env.example --profile tunnel up -d asrv-tunnel` and connect the tunnel to the Compose network. Run only one service against the data directory. Set both `ASRV_ACCESS_TEAM` and `ASRV_ACCESS_AUD` in the Compose env file to enable Cloudflare Access JWT verification for the tunnel deployment.
 
 ## License
 

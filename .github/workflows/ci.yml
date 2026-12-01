@@ -79,9 +79,15 @@ jobs:
       - run: scripts/check.sh
       - if: matrix.os == 'ubuntu-latest'
         run: |
-          unset ASRV_PUBLISH_HOST
+          unset ASRV_PUBLISH_HOST ASRV_ACCESS_TEAM ASRV_ACCESS_AUD
           docker compose --env-file .env.example config -q
           docker compose --env-file .env.example config --format json |
             jq -e '.services.asrv.ports[0].host_ip == "127.0.0.1"'
           docker compose --env-file /dev/null config --format json |
             jq -e '.services.asrv.ports[0].host_ip == "127.0.0.1"'
+          # Compose may render unset entries as null. Neither variable may have a value.
+          docker compose --env-file .env.example --profile tunnel config --format json |
+            jq -e 'all(.services[]; .environment.ASRV_ACCESS_TEAM == null and .environment.ASRV_ACCESS_AUD == null)'
+          ASRV_ACCESS_TEAM=example-team ASRV_ACCESS_AUD=example-audience \
+            docker compose --env-file .env.example --profile tunnel config --format json |
+            jq -e 'all(.services[]; .environment.ASRV_ACCESS_TEAM == "example-team" and .environment.ASRV_ACCESS_AUD == "example-audience")'

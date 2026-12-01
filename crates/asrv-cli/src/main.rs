@@ -111,10 +111,17 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
                 )
             })?;
             if let Some(token) = created.token {
-                if cli.json {
-                    return output_json(&json!({ "keyId": created.key_id, "token": token }));
-                }
-                writeln!(io::stdout().lock(), "{token}").map_err(Failure::io)
+                let written = if cli.json {
+                    output_json(&json!({ "keyId": created.key_id, "token": token }))
+                } else {
+                    writeln!(io::stdout().lock(), "{token}").map_err(Failure::io)
+                };
+                written
+                    .and_then(|()| io::stdout().lock().flush().map_err(Failure::io))
+                    .map_err(|failure| Failure {
+                        next: "If you did not receive the token, remove auth/principal.json from the selected data directory and retry with --out FILE.",
+                        ..failure
+                    })
             } else {
                 output(
                     cli,
