@@ -1,0 +1,71 @@
+[
+  {
+    "text": "A RESTRICTED marker",
+    "patterns": [
+      "restricted"
+    ],
+    "match": true
+  },
+  {
+    "text": "A restricted marker",
+    "patterns": [
+      "RESTRICTED"
+    ],
+    "match": true
+  },
+  {
+    "text": "An ordinary marker",
+    "patterns": [
+      "restricted"
+    ],
+    "match": false
+  },
+  {
+    "text": "restricted standalone",
+    "patterns": [],
+    "match": false
+  },
+  {
+    "text": "",
+    "patterns": [
+      "restricted"
+    ],
+    "match": false
+  },
+  {
+    "text": "A ＲＥＳＴＲＩＣＴＥＤ marker",
+    "patterns": [
+      "restricted"
+    ],
+    "match": true
+  },
+  {
+    "text": "A restri‍cted marker",
+    "patterns": [
+      "restricted"
+    ],
+    "match": true
+  },
+  {
+    "text": "Sample region\\zone",
+    "patterns": [
+      "region/zone"
+    ],
+    "match": true
+  },
+  {
+    "text": "sample: intraPhrase",
+    "patterns": [
+      "unused",
+      "TRAPHR"
+    ],
+    "match": true
+  },
+  {
+    "text": "sample: intra phrase",
+    "patterns": [
+      "intraphrase"
+    ],
+    "match": false
+  }
+]

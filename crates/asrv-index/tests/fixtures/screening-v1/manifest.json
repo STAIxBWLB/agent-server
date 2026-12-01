@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "rulesSha256": "1d342884448f63e8ad11f5f80906a3cc2aae6a5fa9520c2a59fb030e6dbf5f87",
+  "files": [
+    {
+      "path": "secrets.json",
+      "sha256": "558f5eb357be30265fbe05c3377213fe935bb938ec52ee61369af8e2b0211415"
+    },
+    {
+      "path": "deny-paths.json",
+      "sha256": "513befd16514484a8ea559351ff0bcc566bfb9251646d06b31c60e3130b95292"
+    },
+    {
+      "path": "pii.json",
+      "sha256": "c46cf69802f2964cf4e7abd7f1c50424872234283d4ee9e53b82d146b6687eaa"
+    }
+  ]
+}
