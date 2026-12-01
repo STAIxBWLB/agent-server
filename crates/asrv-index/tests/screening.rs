@@ -35,13 +35,6 @@ struct SecretCase {
 }
 
 #[derive(Deserialize)]
-struct DenyCase {
-    path: String,
-    extra: Vec<String>,
-    denied: bool,
-}
-
-#[derive(Deserialize)]
 struct PiiCase {
     text: String,
     patterns: Vec<String>,
@@ -59,7 +52,7 @@ fn check(outcome: ScreenOutcome<'_>, expected: DropCounts, file: &str, index: us
 }
 
 #[test]
-fn published_screening_v1_manifest_and_every_case_match() {
+fn published_screening_v1_manifest_secret_and_pii_cases_match() {
     assert_eq!(format!("{:x}", Sha256::digest(MANIFEST)), MANIFEST_SHA);
     let manifest: Manifest = serde_json::from_slice(MANIFEST).unwrap();
     assert_eq!(manifest.version, 1);
@@ -73,7 +66,7 @@ fn published_screening_v1_manifest_and_every_case_match() {
         );
     }
 
-    let [(_, secrets), (_, deny_paths), (_, pii)] = FIXTURES;
+    let [(_, secrets), _, (_, pii)] = FIXTURES;
     let policy = ScreenPolicy::default();
     let cases: Vec<SecretCase> = serde_json::from_slice(secrets).unwrap();
     assert_eq!(cases.len(), 18);
@@ -91,33 +84,6 @@ fn published_screening_v1_manifest_and_every_case_match() {
                 ..Default::default()
             },
             "secrets.json",
-            index + 1,
-        );
-    }
-    let cases: Vec<DenyCase> = serde_json::from_slice(deny_paths).unwrap();
-    assert_eq!(cases.len(), 33);
-    for (index, case) in cases.iter().enumerate() {
-        // The upstream primitive ignores empty extras. A configured policy rejects them.
-        let extra: Vec<_> = case
-            .extra
-            .iter()
-            .map(String::as_str)
-            .filter(|value| !value.is_empty())
-            .collect();
-        let policy = ScreenPolicy::new(&extra, &[]).unwrap();
-        check(
-            screen_item(
-                ScreenItem {
-                    text: &[],
-                    paths: &[&case.path],
-                },
-                &policy,
-            ),
-            DropCounts {
-                deny_path: usize::from(case.denied),
-                ..Default::default()
-            },
-            "deny-paths.json",
             index + 1,
         );
     }
@@ -197,5 +163,92 @@ fn policy_rejects_invalid_literals_without_echoing_them() {
             assert!(message.contains("1-256 bytes"));
             assert!(message.contains("no control characters"));
         }
+    }
+}
+
+#[test]
+fn explicit_paths_are_screened_after_folding_and_normalization() {
+    let policy = ScreenPolicy::new(&[], &["restricted-marker"]).unwrap();
+    for (index, (path, expected)) in [
+        (
+            r"repo\.env",
+            DropCounts {
+                deny_path: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            r"repo\.agenthub\state\fixture.txt",
+            DropCounts {
+                deny_path: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            "repo/.maru/foo/../secrets/fixture.txt",
+            DropCounts {
+                deny_path: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            "repo/.maru/./secrets/fixture.txt",
+            DropCounts {
+                deny_path: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            "repo/.maru//secrets/fixture.txt",
+            DropCounts {
+                deny_path: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            "repo/.ENV",
+            DropCounts {
+                deny_path: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            "repo/123456-1234567.txt",
+            DropCounts {
+                pii: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            "notes/person@example.invalid.md",
+            DropCounts {
+                pii: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            "notes/RESTRICTED-MARKER.md",
+            DropCounts {
+                pii: 1,
+                ..Default::default()
+            },
+        ),
+        ("notes/ordinary.md", DropCounts::default()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        check(
+            screen_item(
+                ScreenItem {
+                    text: &[],
+                    paths: &[path],
+                },
+                &policy,
+            ),
+            expected,
+            "explicit path",
+            index + 1,
+        );
     }
 }

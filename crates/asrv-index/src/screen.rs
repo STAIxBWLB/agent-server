@@ -51,7 +51,6 @@ static PATH_CANDIDATE: LazyLock<Regex> = LazyLock::new(|| {
 
 #[derive(Default)]
 pub struct ScreenPolicy {
-    deny_paths: Vec<String>,
     normalized_deny_paths: Vec<String>,
     pii_patterns: Vec<String>,
 }
@@ -68,17 +67,13 @@ impl fmt::Display for ScreenPolicyError {
 impl Error for ScreenPolicyError {}
 
 impl ScreenPolicy {
-    /// Configured patterns are literals, with folded matching in free text.
+    /// Configured patterns are literals, with folded matching in text and paths.
     pub fn new(deny_paths: &[&str], pii_patterns: &[&str]) -> Result<Self, ScreenPolicyError> {
         let normalized_deny_paths = normalize_literals(deny_paths)?
             .iter()
             .map(|path| normalize_path(path))
             .collect();
         Ok(Self {
-            deny_paths: deny_paths
-                .iter()
-                .map(|literal| (*literal).to_string())
-                .collect(),
             normalized_deny_paths,
             pii_patterns: normalize_literals(pii_patterns)?,
         })
@@ -110,7 +105,7 @@ fn normalize_literals(literals: &[&str]) -> Result<Vec<String>, ScreenPolicyErro
 pub struct ScreenItem<'a> {
     /// All caller-supplied text fields intended for storage or transfer.
     pub text: &'a [&'a str],
-    /// Explicit path fields screened with case-sensitive platform rules.
+    /// Explicit path fields screened for PII and denied paths after folding.
     pub paths: &'a [&'a str],
 }
 
@@ -136,25 +131,25 @@ pub fn screen_item<'a>(item: ScreenItem<'a>, policy: &ScreenPolicy) -> ScreenOut
             ..Default::default()
         });
     }
-    if item
+    for (field, explicit_path) in item
         .paths
         .iter()
-        .any(|path| is_denied_path(path, &policy.deny_paths))
+        .map(|field| (field, true))
+        .chain(item.text.iter().map(|field| (field, false)))
     {
-        return ScreenOutcome::Dropped(DropCounts {
-            deny_path: 1,
-            ..Default::default()
-        });
-    }
-    for text in item.text {
-        let folded = fold(text);
+        let folded = fold(field);
         if personal_data(&folded, &policy.pii_patterns) {
             return ScreenOutcome::Dropped(DropCounts {
                 pii: 1,
                 ..Default::default()
             });
         }
-        if mentions_denied_path(&folded, &policy.normalized_deny_paths) {
+        let denied = if explicit_path {
+            is_denied_path(&normalize_path(&folded), &policy.normalized_deny_paths)
+        } else {
+            mentions_denied_path(&folded, &policy.normalized_deny_paths)
+        };
+        if denied {
             return ScreenOutcome::Dropped(DropCounts {
                 deny_path: 1,
                 ..Default::default()
@@ -250,4 +245,35 @@ fn mentions_denied_path(text: &str, extra: &[String]) -> bool {
         )
         .chain(text.split(|c: char| c.is_whitespace() || "\"'`(){}[],;:=<>".contains(c)))
         .any(|path| !path.is_empty() && is_denied_path(&normalize_path(path), extra))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_denied_path;
+
+    #[derive(serde::Deserialize)]
+    struct DenyCase {
+        path: String,
+        extra: Vec<String>,
+        denied: bool,
+    }
+
+    #[test]
+    fn upstream_deny_fixtures_match_the_raw_platform_predicate() {
+        // Upstream generated these outcomes with isDenied, before the
+        // standalone policy folds field values and validates configured extras.
+        let cases: Vec<DenyCase> = serde_json::from_str(include_str!(
+            "../tests/fixtures/screening-v1/deny-paths.json"
+        ))
+        .unwrap();
+        assert_eq!(cases.len(), 33);
+        for (index, case) in cases.iter().enumerate() {
+            assert_eq!(
+                is_denied_path(&case.path, &case.extra),
+                case.denied,
+                "deny-paths.json fixture #{}",
+                index + 1
+            );
+        }
+    }
 }
