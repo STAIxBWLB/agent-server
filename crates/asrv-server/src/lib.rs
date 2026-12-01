@@ -1,5 +1,6 @@
 mod access_jwt;
 mod auth;
+mod embed_worker;
 mod http;
 
 use std::{
@@ -9,6 +10,7 @@ use std::{
 };
 
 pub use auth::{CreatedToken, create_token, read_token};
+pub use embed_worker::stage_embedding;
 pub use http::serve;
 
 #[derive(Debug)]
@@ -65,6 +67,16 @@ pub enum ServerError {
     Listen,
     #[error("Cannot read the current time. Check the system clock.")]
     Clock,
+    #[error(transparent)]
+    EmbeddingProvider(#[from] asrv_providers::ProviderError),
+    #[error(
+        "Embedding rebuild cannot proceed. Check provider configuration and namespace coverage."
+    )]
+    EmbeddingStage,
+    #[error(transparent)]
+    EmbeddingStageCause(#[from] asrv_storage::EmbeddingStageError),
+    #[error("Embedding provider configuration changed after the rebuild was queued")]
+    EmbeddingStageConfigMismatch,
 }
 
 fn unix_seconds() -> Result<i64, ServerError> {

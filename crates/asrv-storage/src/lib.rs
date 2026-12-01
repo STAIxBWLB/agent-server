@@ -1,10 +1,15 @@
 //! Storage contract shared by the server and CLI.
 
+mod embedding;
 mod sqlite;
 
 pub use asrv_index::{
     EmbeddingNamespace, IndexError, IndexItem, ItemKey, ItemScope, ItemVector, PrivacyTier,
     PutReport, SearchFilter, SearchHit,
+};
+pub use embedding::{
+    EMBED_BATCH, EmbeddingCandidate, EmbeddingItemFailure, EmbeddingOutcome, EmbeddingProgress,
+    EmbeddingResult, EmbeddingStage, EmbeddingStageError, EmbeddingSwitchError,
 };
 pub use sqlite::SqliteStorageBackend;
 
@@ -39,7 +44,7 @@ pub struct NewJob<'a> {
     pub max_attempts: u32,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobLease {
     pub id: i64,
     pub kind: String,
@@ -59,6 +64,10 @@ pub enum JobErrorClass {
     UnsupportedKind,
     LeaseExpired,
     Transient,
+    EmbeddingConfig,
+    EmbeddingClient,
+    EmbeddingResponse,
+    EmbeddingTransient,
 }
 
 pub trait StorageBackend: Send + Sync {
@@ -91,6 +100,24 @@ pub trait StorageBackend: Send + Sync {
         filter: SearchFilter<'_>,
         limit: usize,
     ) -> Result<Vec<SearchHit>>;
+
+    fn stage_embedding(&self, stage: &EmbeddingStage, now: i64) -> Result<i64>;
+    fn embedding_stage(&self, job_id: i64) -> Result<Option<EmbeddingStage>>;
+    fn embedding_candidates(
+        &self,
+        stage: &EmbeddingStage,
+        limit: u32,
+    ) -> Result<Vec<EmbeddingCandidate>>;
+    fn finish_embedding_batch(
+        &self,
+        lease: &JobLease,
+        namespace: &EmbeddingNamespace<'_>,
+        results: &[EmbeddingResult<'_>],
+        now: i64,
+    ) -> Result<()>;
+    fn embedding_progress(&self, namespace_id: &str) -> Result<EmbeddingProgress>;
+    fn switch_embedding(&self, namespace_id: &str) -> Result<EmbeddingProgress>;
+    fn active_embedding_namespace(&self) -> Result<Option<String>>;
 
     fn upsert_machine(&self, meta: MachineMeta<'_>) -> Result<()>;
     fn get_cursor(&self, machine_id: &str, stream: &str, scope_id: &str) -> Result<Option<u64>>;

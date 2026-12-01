@@ -21,7 +21,7 @@ impl EmbeddingNamespace<'_> {
         hex::encode(Sha256::digest(canonical.as_bytes()))
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         for name in [self.model.trim(), self.version.trim()] {
             if name.is_empty() {
                 return Err(IndexError::Invalid(

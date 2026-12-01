@@ -1,3 +1,5 @@
+mod embedding;
+
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -9,8 +11,9 @@ use asrv_index::{HYBRID_SCHEMA, HybridIndex};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    DeadLetter, EmbeddingNamespace, IndexItem, ItemVector, JobCounts, JobErrorClass, JobLease,
-    MachineMeta, NewJob, PutReport, Result, SearchFilter, SearchHit, Stats, StorageBackend,
+    DeadLetter, EmbeddingCandidate, EmbeddingNamespace, EmbeddingProgress, EmbeddingResult,
+    EmbeddingStage, IndexItem, ItemVector, JobCounts, JobErrorClass, JobLease, MachineMeta, NewJob,
+    PutReport, Result, SearchFilter, SearchHit, Stats, StorageBackend,
 };
 
 const MIGRATIONS: &[&str] = &[
@@ -42,6 +45,7 @@ CREATE INDEX jobs_available ON jobs (state, available_at, id);
 CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
 ",
     HYBRID_SCHEMA,
+    embedding::SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -159,6 +163,57 @@ impl StorageBackend for SqliteStorageBackend {
     ) -> Result<Vec<SearchHit>> {
         let mut connection = self.lock()?;
         Ok(HybridIndex::new(&mut connection).search_vector(namespace, query, filter, limit)?)
+    }
+
+    fn stage_embedding(&self, stage: &EmbeddingStage, now: i64) -> Result<i64> {
+        let mut connection = self.lock()?;
+        embedding::stage(&mut connection, stage, now)
+    }
+
+    fn embedding_stage(&self, job_id: i64) -> Result<Option<EmbeddingStage>> {
+        let connection = self.lock()?;
+        embedding::load(&connection, job_id)
+    }
+
+    fn embedding_candidates(
+        &self,
+        stage: &EmbeddingStage,
+        limit: u32,
+    ) -> Result<Vec<EmbeddingCandidate>> {
+        let connection = self.lock()?;
+        embedding::candidates(&connection, stage, limit)
+    }
+
+    fn finish_embedding_batch(
+        &self,
+        lease: &JobLease,
+        namespace: &EmbeddingNamespace<'_>,
+        results: &[EmbeddingResult<'_>],
+        now: i64,
+    ) -> Result<()> {
+        let mut connection = self.lock()?;
+        embedding::finish(&mut connection, lease, namespace, results, now)
+    }
+
+    fn embedding_progress(&self, namespace_id: &str) -> Result<EmbeddingProgress> {
+        let connection = self.lock()?;
+        embedding::progress(&connection, namespace_id)
+    }
+
+    fn switch_embedding(&self, namespace_id: &str) -> Result<EmbeddingProgress> {
+        let mut connection = self.lock()?;
+        embedding::switch(&mut connection, namespace_id)
+    }
+
+    fn active_embedding_namespace(&self) -> Result<Option<String>> {
+        let connection = self.lock()?;
+        Ok(connection
+            .query_row(
+                "SELECT namespace_id FROM active_embedding_namespace WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     fn upsert_machine(&self, meta: MachineMeta<'_>) -> Result<()> {
@@ -290,10 +345,17 @@ impl StorageBackend for SqliteStorageBackend {
         let retry_at = now.saturating_add(1_i64 << lease.attempt.min(8));
         Ok(self.lock()?.execute(
             "UPDATE jobs SET state = CASE
-                    WHEN attempts >= max_attempts THEN 'dead_letter' ELSE 'failed' END,
+                    WHEN ?6 OR attempts >= max_attempts THEN 'dead_letter' ELSE 'failed' END,
                 leased_until = NULL, error_class = ?4, available_at = ?5
              WHERE id = ?1 AND attempts = ?2 AND state = 'leased' AND leased_until > ?3",
-            params![lease.id, lease.attempt, now, error.as_str(), retry_at],
+            params![
+                lease.id,
+                lease.attempt,
+                now,
+                error.as_str(),
+                retry_at,
+                error.is_terminal()
+            ],
         )? == 1)
     }
 
@@ -309,6 +371,10 @@ impl StorageBackend for SqliteStorageBackend {
                 "unsupported_kind" => JobErrorClass::UnsupportedKind,
                 "lease_expired" => JobErrorClass::LeaseExpired,
                 "transient" => JobErrorClass::Transient,
+                "embedding_config" => JobErrorClass::EmbeddingConfig,
+                "embedding_client" => JobErrorClass::EmbeddingClient,
+                "embedding_response" => JobErrorClass::EmbeddingResponse,
+                "embedding_transient" => JobErrorClass::EmbeddingTransient,
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };
             Ok(DeadLetter {
@@ -323,11 +389,22 @@ impl StorageBackend for SqliteStorageBackend {
 }
 
 impl JobErrorClass {
+    fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::EmbeddingConfig | Self::EmbeddingClient | Self::EmbeddingResponse
+        )
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::UnsupportedKind => "unsupported_kind",
             Self::LeaseExpired => "lease_expired",
             Self::Transient => "transient",
+            Self::EmbeddingConfig => "embedding_config",
+            Self::EmbeddingClient => "embedding_client",
+            Self::EmbeddingResponse => "embedding_response",
+            Self::EmbeddingTransient => "embedding_transient",
         }
     }
 }
@@ -349,7 +426,7 @@ mod tests {
         }
         let storage = SqliteStorageBackend::open(data.path()).unwrap();
         let storage: &dyn StorageBackend = &storage;
-        assert_eq!(storage.ping().unwrap(), 2);
+        assert_eq!(storage.ping().unwrap(), 3);
         assert_eq!(storage.stats().unwrap().machine_count, 1);
 
         let key = ItemKey {

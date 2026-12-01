@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{
     EmbeddingNamespace, IndexError,
@@ -234,6 +234,20 @@ impl<'a> HybridIndex<'a> {
         namespace: &EmbeddingNamespace<'_>,
         vectors: &[ItemVector<'_>],
     ) -> Result<PutReport> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let report = Self::put_vectors_in_transaction(&tx, namespace, vectors)?;
+        tx.commit()?;
+        Ok(report)
+    }
+
+    /// Store revision-bound vectors in a consumer-owned SQLite transaction.
+    pub fn put_vectors_in_transaction(
+        tx: &Transaction<'_>,
+        namespace: &EmbeddingNamespace<'_>,
+        vectors: &[ItemVector<'_>],
+    ) -> Result<PutReport> {
         namespace.validate()?;
         let mut report = PutReport::default();
         if vectors.is_empty() {
@@ -242,9 +256,6 @@ impl<'a> HybridIndex<'a> {
         let id = namespace.id();
         let dimensions = i64::try_from(namespace.dimensions)
             .map_err(|_| IndexError::Invalid("embedding dimensions exceed SQLite integer range"))?;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO embedding_namespaces VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO NOTHING",
             params![id, namespace.model, namespace.version, dimensions],
@@ -286,7 +297,6 @@ impl<'a> HybridIndex<'a> {
             )?;
             report.written += 1;
         }
-        tx.commit()?;
         Ok(report)
     }
 
