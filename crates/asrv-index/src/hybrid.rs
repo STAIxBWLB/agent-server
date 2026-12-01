@@ -234,12 +234,10 @@ impl<'a> HybridIndex<'a> {
         namespace: &EmbeddingNamespace<'_>,
         vectors: &[ItemVector<'_>],
     ) -> Result<PutReport> {
+        namespace.validate()?;
         let mut report = PutReport::default();
         if vectors.is_empty() {
             return Ok(report);
-        }
-        if namespace.dimensions == 0 {
-            return Err(IndexError::Invalid("embedding dimensions must be positive"));
         }
         let id = namespace.id();
         let dimensions = i64::try_from(namespace.dimensions)
@@ -252,7 +250,7 @@ impl<'a> HybridIndex<'a> {
             params![id, namespace.model, namespace.version, dimensions],
         )?;
         for vector in vectors {
-            namespace.validate(vector.values)?;
+            namespace.validate_vector(vector.values)?;
             validate_sha(vector.expected_sha256)?;
             let key = vector.key;
             let current: bool = match key.scope {
@@ -340,7 +338,8 @@ impl<'a> HybridIndex<'a> {
         filter: SearchFilter<'_>,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        namespace.validate(query)?;
+        namespace.validate()?;
+        namespace.validate_vector(query)?;
         if limit == 0 {
             return Ok(Vec::new());
         }

@@ -221,3 +221,145 @@ fn conflicting_entry_id_and_invalid_input_are_distinct() {
         .unwrap();
     assert_eq!(tier, "private");
 }
+
+#[test]
+fn vector_operations_require_pinned_model_and_version() {
+    let mut db = Connection::open_in_memory().unwrap();
+    migrate(&mut db, &[HYBRID_SCHEMA]).unwrap();
+    let mut index = HybridIndex::new(&mut db);
+    let key = ItemKey {
+        scope: ItemScope::Amem,
+        scope_id: "project".into(),
+        item_id: "entry".into(),
+    };
+    index
+        .upsert_items(&[item(&key, FIRST_SHA, "body")])
+        .unwrap();
+    let values = &[1.0, 0.0];
+    let vectors = [ItemVector {
+        key: &key,
+        expected_sha256: FIRST_SHA,
+        values,
+    }];
+    let pinned = EmbeddingNamespace {
+        model: "latest-gen-2",
+        version: "release-latest-2",
+        dimensions: 2,
+    };
+    for alias in ["latest", "foo-latest", "LaTeSt", "foo-LATEST"] {
+        for namespace in [
+            EmbeddingNamespace {
+                model: alias,
+                ..pinned
+            },
+            EmbeddingNamespace {
+                version: alias,
+                ..pinned
+            },
+        ] {
+            let is_alias_error = |error| {
+                matches!(
+                    error,
+                    IndexError::Invalid(
+                        "embedding model and version must be pinned, not a moving alias"
+                    )
+                )
+            };
+            assert!(is_alias_error(
+                index.put_vectors(&namespace, &vectors).unwrap_err()
+            ));
+            assert!(is_alias_error(
+                index
+                    .search_vector(&namespace, values, SearchFilter::default(), 1)
+                    .unwrap_err()
+            ));
+        }
+    }
+    assert_eq!(index.put_vectors(&pinned, &vectors).unwrap().written, 1);
+    assert_eq!(
+        index
+            .search_vector(&pinned, values, SearchFilter::default(), 1)
+            .unwrap()[0]
+            .key,
+        key
+    );
+}
+
+#[test]
+fn search_filters_distinguish_projects_vaults_and_source_kinds() {
+    let mut db = Connection::open_in_memory().unwrap();
+    migrate(&mut db, &[HYBRID_SCHEMA]).unwrap();
+    let mut index = HybridIndex::new(&mut db);
+    let keys = [
+        (ItemScope::Amem, "project-a", "entry-a"),
+        (ItemScope::Amem, "project-b", "entry-b"),
+        (ItemScope::Vmem, "vault-a", "note"),
+        (ItemScope::Vmem, "vault-b", "note"),
+    ]
+    .map(|(scope, scope_id, item_id)| ItemKey {
+        scope,
+        scope_id: scope_id.into(),
+        item_id: item_id.into(),
+    });
+    let namespace = EmbeddingNamespace {
+        model: "example",
+        version: "1",
+        dimensions: 2,
+    };
+    for key in &keys {
+        index
+            .upsert_items(&[item(key, FIRST_SHA, "matching body")])
+            .unwrap();
+        index
+            .put_vectors(
+                &namespace,
+                &[ItemVector {
+                    key,
+                    expected_sha256: FIRST_SHA,
+                    values: &[1.0, 0.0],
+                }],
+            )
+            .unwrap();
+    }
+    for (filter, expected) in [
+        (SearchFilter::default(), &keys[..]),
+        (
+            SearchFilter {
+                project_id: Some("project-a"),
+                ..Default::default()
+            },
+            &keys[..1],
+        ),
+        (
+            SearchFilter {
+                vault_id: Some("vault-a"),
+                ..Default::default()
+            },
+            &keys[2..3],
+        ),
+        (
+            SearchFilter {
+                scope: Some(ItemScope::Amem),
+                ..Default::default()
+            },
+            &keys[..2],
+        ),
+        (
+            SearchFilter {
+                scope: Some(ItemScope::Vmem),
+                ..Default::default()
+            },
+            &keys[2..],
+        ),
+    ] {
+        for hits in [
+            index.search_lexical("matching", filter, 10).unwrap(),
+            index
+                .search_vector(&namespace, &[1.0, 0.0], filter, 10)
+                .unwrap(),
+        ] {
+            let actual: Vec<_> = hits.into_iter().map(|hit| hit.key).collect();
+            assert_eq!(actual, expected);
+        }
+    }
+}

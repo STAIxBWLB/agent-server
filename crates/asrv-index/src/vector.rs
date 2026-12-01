@@ -21,12 +21,27 @@ impl EmbeddingNamespace<'_> {
         hex::encode(Sha256::digest(canonical.as_bytes()))
     }
 
-    pub(crate) fn validate(&self, values: &[f32]) -> Result<()> {
-        if self.model.trim().is_empty() || self.version.trim().is_empty() {
-            return Err(IndexError::Invalid(
-                "embedding model and version are required",
-            ));
+    pub(crate) fn validate(&self) -> Result<()> {
+        for name in [self.model.trim(), self.version.trim()] {
+            if name.is_empty() {
+                return Err(IndexError::Invalid(
+                    "embedding model and version are required",
+                ));
+            }
+            let alias = name.to_ascii_lowercase();
+            if alias == "latest" || alias.ends_with("-latest") {
+                return Err(IndexError::Invalid(
+                    "embedding model and version must be pinned, not a moving alias",
+                ));
+            }
         }
+        if self.dimensions == 0 {
+            return Err(IndexError::Invalid("embedding dimensions must be positive"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_vector(&self, values: &[f32]) -> Result<()> {
         if values.is_empty() || values.len() != self.dimensions {
             return Err(IndexError::Invalid(
                 "vector dimensions do not match the namespace",
