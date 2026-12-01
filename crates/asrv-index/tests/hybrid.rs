@@ -246,7 +246,18 @@ fn vector_operations_require_pinned_model_and_version() {
         version: "release-latest-2",
         dimensions: 2,
     };
-    for alias in ["latest", "foo-latest", "LaTeSt", "foo-LATEST"] {
+    for alias in [
+        "latest",
+        "LaTeSt",
+        "foo-latest",
+        "foo-LATEST",
+        "foo:latest",
+        "foo:LaTeSt",
+        "foo@latest",
+        "foo@LaTeSt",
+        "foo/latest",
+        "foo/LaTeSt",
+    ] {
         for namespace in [
             EmbeddingNamespace {
                 model: alias,
@@ -275,14 +286,17 @@ fn vector_operations_require_pinned_model_and_version() {
             ));
         }
     }
-    assert_eq!(index.put_vectors(&pinned, &vectors).unwrap().written, 1);
-    assert_eq!(
-        index
-            .search_vector(&pinned, values, SearchFilter::default(), 1)
-            .unwrap()[0]
-            .key,
-        key
-    );
+    for model in [pinned.model, "nomic-embed-text:v1.5", "embedding-2"] {
+        let namespace = EmbeddingNamespace { model, ..pinned };
+        assert_eq!(index.put_vectors(&namespace, &vectors).unwrap().written, 1);
+        assert_eq!(
+            index
+                .search_vector(&namespace, values, SearchFilter::default(), 1)
+                .unwrap()[0]
+                .key,
+            key
+        );
+    }
 }
 
 #[test]

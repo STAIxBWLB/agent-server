@@ -29,7 +29,11 @@ impl EmbeddingNamespace<'_> {
                 ));
             }
             let alias = name.to_ascii_lowercase();
-            if alias == "latest" || alias.ends_with("-latest") {
+            if alias == "latest"
+                || ["-latest", ":latest", "@latest", "/latest"]
+                    .iter()
+                    .any(|suffix| alias.ends_with(suffix))
+            {
                 return Err(IndexError::Invalid(
                     "embedding model and version must be pinned, not a moving alias",
                 ));
