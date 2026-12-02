@@ -341,3 +341,49 @@ fn explicit_paths_are_screened_after_folding_and_normalization() {
         );
     }
 }
+
+#[test]
+fn screening_matches_ecmascript_whitespace_boundaries() {
+    let policy = ScreenPolicy::default();
+    let email = format!("{}@", "x".repeat(321));
+    for (index, (text, expected)) in [
+        (
+            "TOKEN﻿=﻿example8",
+            DropCounts {
+                secret: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            email.as_str(),
+            DropCounts {
+                pii: 1,
+                ..Default::default()
+            },
+        ),
+        (".npmrcsuffix", DropCounts::default()),
+        (
+            ".npmrc suffix",
+            DropCounts {
+                deny_path: 1,
+                ..Default::default()
+            },
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        check(
+            screen_item(
+                ScreenItem {
+                    text: &[text],
+                    paths: &[],
+                },
+                &policy,
+            ),
+            expected,
+            "ECMAScript whitespace",
+            index + 1,
+        );
+    }
+}
