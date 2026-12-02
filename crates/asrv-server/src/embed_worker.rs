@@ -29,6 +29,9 @@ fn stage_with_config(
     provider_name: &str,
     config: EmbeddingConfig,
 ) -> Result<(String, i64, EmbeddingProgress), ServerError> {
+    if !data_dir.join("server.db").is_file() {
+        return Err(ServerError::StorageMissing);
+    }
     let provider = config.provider(provider_name)?;
     let stage = EmbeddingStage::new(
         provider_name.to_owned(),
@@ -344,6 +347,9 @@ mod tests {
                             .into_response();
                     }
                     assert!(inputs.iter().all(|text| text != ""));
+                    if inputs.iter().any(|text| text == "server-error") {
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
                     if inputs.iter().any(|text| text == "rejected") {
                         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
                     }
@@ -378,7 +384,7 @@ mod tests {
         .unwrap();
         let storage: Arc<dyn StorageBackend> =
             Arc::new(SqliteStorageBackend::open(data.path()).unwrap());
-        let rows = ["rejected", "zero", "good", ""].map(|text| {
+        let rows = ["rejected", "server-error", "zero", "good", ""].map(|text| {
             (
                 ItemKey {
                     scope: ItemScope::Amem,
@@ -417,7 +423,7 @@ mod tests {
         let progress = storage.switch_embedding(&namespace).unwrap();
         assert_eq!(
             (progress.written, progress.failed, progress.skipped),
-            (1, 3, 0)
+            (1, 4, 0)
         );
 
         let provider = load_test_config(data.path())
@@ -468,7 +474,7 @@ mod tests {
                 error.progress.failed,
                 error.progress.skipped
             ),
-            (0, 4, 0)
+            (0, 5, 0)
         );
         assert_eq!(error.progress.upstream_model.as_deref(), Some("resolved-2"));
         assert_eq!(
@@ -494,7 +500,7 @@ mod tests {
         let progress = storage.switch_embedding(&retry_namespace).unwrap();
         assert_eq!(
             (progress.written, progress.failed, progress.skipped),
-            (3, 1, 0)
+            (4, 1, 0)
         );
         assert_eq!(
             storage.active_embedding_namespace().unwrap().as_deref(),

@@ -83,7 +83,7 @@ impl std::fmt::Display for EmbeddingStageError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::ActiveNamespace => {
-                "embedding rebuild requires a namespace other than the active namespace"
+                "embedding rebuild requires a namespace other than the active namespace; change model, version or dimensions"
             }
             Self::ProviderConflict => {
                 "embedding namespace already belongs to another provider configuration"

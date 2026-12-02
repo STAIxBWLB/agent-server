@@ -1,0 +1,322 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicU8, Ordering};
+use tower::ServiceExt;
+
+use super::*;
+use asrv_storage::{EmbeddingNamespace, EmbeddingOutcome, EmbeddingResult, EmbeddingStage};
+
+fn file_config(
+    dir: &std::path::Path,
+) -> Result<asrv_providers::EmbeddingConfig, asrv_providers::ProviderError> {
+    Ok(serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap())
+}
+
+async fn call(
+    app: &Router,
+    token: &str,
+    route: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    let request = axum::http::Request::builder()
+        .uri(route)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let request = match body {
+        Some(body) => request
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+        None => request.body(Body::empty()).unwrap(),
+    };
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn ingest_auth_attribution_screening_cursors_and_delta() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = crate::create_token(dir.path(), None)
+        .unwrap()
+        .token
+        .unwrap();
+    let storage: Arc<dyn StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    let app = router(AppState {
+        data_dir: dir.path().to_path_buf(),
+        load_embedding_config: file_config,
+        screen_policy: asrv_index::ScreenPolicy::default(),
+        storage: Arc::clone(&storage),
+        bearer: Principal::load(dir.path()).unwrap(),
+        access: None,
+        started: Instant::now(),
+    });
+    let body = "A searchable note";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let mut input = json!({"machineId":"fixture","vaultId":"example","streamRevision":1,
+            "items":[{"stem":"note","body":body,"contentSha256":hash,"privacyTier":"standard"}]});
+    assert_eq!(
+        call(&app, "wrong", "/v1/ingest/vmem", Some(input.clone()))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    for field in ["machineId", "vaultId"] {
+        let mut bad = input.clone();
+        bad.as_object_mut().unwrap().remove(field);
+        assert_eq!(
+            call(&app, &token, "/v1/ingest/vmem", Some(bad)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let mut bad = input.clone();
+    bad["items"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("contentSha256");
+    assert_eq!(
+        call(&app, &token, "/v1/ingest/vmem", Some(bad)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let secret = "TOKEN = sample-value";
+    input["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"stem":"blocked","body":secret,
+            "contentSha256":format!("{:x}",Sha256::digest(secret)), "privacyTier":"standard"}));
+    let (status, response) = call(&app, &token, "/v1/ingest/vmem", Some(input.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["uploaded"], 1);
+    assert_eq!(response["droppedSecret"], 1);
+    assert!(!response.to_string().contains(secret));
+    assert_eq!(
+        call(&app, &token, "/v1/ingest/vmem", Some(input)).await.1["uploaded"],
+        0
+    );
+    let concurrent =
+        json!({"machineId":"fixture","vaultId":"example","streamRevision":1,"items":[]});
+    assert_eq!(
+        call(&app, &token, "/v1/ingest/vmem", Some(concurrent))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let (_, progress) = call(
+        &app,
+        &token,
+        "/v1/ingest/cursors?machineId=fixture&vaultId=example",
+        None,
+    )
+    .await;
+    assert_eq!(progress["cursors"][0]["revision"], 1);
+    assert_eq!(progress["hashes"]["note"], hash);
+    assert!(progress["hashes"].get("blocked").is_none());
+
+    let namespace = EmbeddingNamespace {
+        model: "example-2",
+        version: "1",
+        dimensions: 2,
+    };
+    let stage = EmbeddingStage::new("fixture".into(), &namespace, true);
+    storage.stage_embedding(&stage, 100).unwrap();
+    let lease = storage
+        .lease_next_job(100, Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+    let candidates = storage.embedding_candidates(&stage, 16).unwrap();
+    assert_eq!(candidates.len(), 1);
+    storage
+        .finish_embedding_batch(
+            &lease,
+            &namespace,
+            &[EmbeddingResult {
+                item: &candidates[0],
+                outcome: EmbeddingOutcome::Written {
+                    values: &[1.0, 0.0],
+                    upstream_model: "resolved-2",
+                },
+            }],
+            101,
+        )
+        .unwrap();
+    storage.switch_embedding(&stage.namespace_id).unwrap();
+    let route = format!(
+        "/v1/vmem/example/enrichment-delta?namespace={}",
+        stage.namespace_id
+    );
+    let (_, delta) = call(&app, &token, &route, None).await;
+    let entry = &delta["items"][0];
+    assert_eq!(entry["expectedSha"], hash);
+    assert_eq!(entry["dimensions"], 2);
+    let bytes = STANDARD
+        .decode(entry["vectorFloat32Base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        bytes,
+        [1.0_f32.to_le_bytes(), 0.0_f32.to_le_bytes()].concat()
+    );
+    let cursor = delta["nextCursor"].as_i64().unwrap();
+    assert_eq!(
+        call(&app, &token, &format!("{route}&since={cursor}"), None)
+            .await
+            .1["items"],
+        json!([])
+    );
+
+    let changed = "Changed searchable note";
+    let expected = format!("{:x}", Sha256::digest(changed));
+    let next = json!({"machineId":"fixture","vaultId":"example","streamRevision":2,
+            "items":[{"stem":"note","body":changed,"contentSha256":expected,"privacyTier":"standard"}]});
+    assert_eq!(
+        call(&app, &token, "/v1/ingest/vmem", Some(next.clone()))
+            .await
+            .1["queuedEmbeddings"],
+        1
+    );
+    assert_eq!(
+        call(&app, &token, "/v1/ingest/vmem", Some(next)).await.1["queuedEmbeddings"],
+        0
+    );
+    assert_eq!(call(&app, &token, &route, None).await.1["items"], json!([]));
+    let queued = storage
+        .lease_next_job(crate::unix_seconds().unwrap(), Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.id, lease.id);
+    let candidates = storage.embedding_candidates(&stage, 16).unwrap();
+    assert_eq!(candidates[0].content_sha256, expected);
+
+    let manifest = json!({"machineId":"fixture","vaultId":"example","streamRevision":3,"fullManifest":true,"items":[]});
+    assert_eq!(
+        call(&app, &token, "/v1/ingest/vmem", Some(manifest))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, found) = call(
+        &app,
+        &token,
+        "/v1/search",
+        Some(json!({"query":"searchable","mode":"lexical"})),
+    )
+    .await;
+    assert_eq!(found["hits"], json!([]));
+}
+
+#[tokio::test]
+async fn hybrid_search_degrades_on_503_and_timeout_and_provider_rejects_alias() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let behavior = Arc::new(AtomicU8::new(0));
+    let server_behavior = Arc::clone(&behavior);
+    let provider_router = Router::new().route(
+        "/v1/embeddings",
+        post(move || {
+            let behavior = server_behavior.load(Ordering::Relaxed);
+            async move {
+                let model = match behavior {
+                    1 => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    2 => {
+                        sleep(Duration::from_secs(5)).await;
+                        "resolved-2"
+                    }
+                    3 => "example:latest",
+                    _ => "resolved-2",
+                };
+                Json(json!({"model":model,"data":[{"index":0,"embedding":[1.0,0.0]}]}))
+                    .into_response()
+            }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, provider_router).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.json"),json!({"embeddingProviders":{"fixture":{
+            "endpoint":format!("http://{address}/v1"),"model":"example-2","version":"1","dimensions":2,"onPrem":true
+        }}}).to_string()).unwrap();
+    let token = crate::create_token(dir.path(), None)
+        .unwrap()
+        .token
+        .unwrap();
+    let storage: Arc<dyn StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    let app = router(AppState {
+        data_dir: dir.path().to_path_buf(),
+        load_embedding_config: file_config,
+        screen_policy: asrv_index::ScreenPolicy::default(),
+        storage: Arc::clone(&storage),
+        bearer: Principal::load(dir.path()).unwrap(),
+        access: None,
+        started: Instant::now(),
+    });
+    let body = "useful semantic search";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let bundle = json!({"machineId":"fixture","vaultId":"example","streamRevision":1,
+            "items":[{"stem":"note","body":body,"contentSha256":hash,"privacyTier":"standard"}]});
+    assert_eq!(
+        call(&app, &token, "/v1/ingest/vmem", Some(bundle)).await.0,
+        StatusCode::OK
+    );
+    let provider = file_config(dir.path())
+        .unwrap()
+        .provider("fixture")
+        .unwrap();
+    let namespace = provider.namespace();
+    let stage = EmbeddingStage::new("fixture".into(), &namespace, true);
+    storage.stage_embedding(&stage, 100).unwrap();
+    let lease = storage
+        .lease_next_job(100, Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+    let candidates = storage.embedding_candidates(&stage, 16).unwrap();
+    storage
+        .finish_embedding_batch(
+            &lease,
+            &namespace,
+            &[EmbeddingResult {
+                item: &candidates[0],
+                outcome: EmbeddingOutcome::Written {
+                    values: &[1.0, 0.0],
+                    upstream_model: "resolved-2",
+                },
+            }],
+            101,
+        )
+        .unwrap();
+    storage.switch_embedding(&stage.namespace_id).unwrap();
+
+    for state in [0, 1, 2] {
+        behavior.store(state, Ordering::Relaxed);
+        let (status, response) = call(
+            &app,
+            &token,
+            "/v1/search",
+            Some(json!({"query":"useful","scope":"vmem"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["hits"][0]["stem"], "note");
+        if state == 0 {
+            assert!(response.get("degraded").is_none());
+            assert!(response["hits"][0]["scores"]["semantic"].is_f64());
+        } else {
+            assert_eq!(response["degraded"], "embedding_unavailable");
+            assert!(response["hits"][0]["scores"]["semantic"].is_null());
+        }
+    }
+    behavior.store(3, Ordering::Relaxed);
+    assert!(matches!(
+        provider
+            .embed(&[asrv_providers::EmbeddingInput {
+                text: "query",
+                privacy_tier: asrv_storage::PrivacyTier::Standard,
+            }])
+            .await,
+        Err(asrv_providers::ProviderError::Response)
+    ));
+    task.abort();
+    let _ = task.await;
+}

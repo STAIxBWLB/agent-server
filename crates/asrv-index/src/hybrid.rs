@@ -159,6 +159,14 @@ impl<'a> HybridIndex<'a> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::upsert_items_in_transaction(&tx, items)?;
+        Ok(tx.commit()?)
+    }
+
+    pub fn upsert_items_in_transaction(
+        tx: &Transaction<'_>,
+        items: &[IndexItem<'_>],
+    ) -> Result<()> {
         for item in items {
             let key = item.key;
             if key.scope_id.trim().is_empty()
@@ -225,7 +233,7 @@ impl<'a> HybridIndex<'a> {
                 params![fts_id, key.scope.sql(), key.scope_id, key.item_id, item.content_sha256, item.body],
             )?;
         }
-        Ok(tx.commit()?)
+        Ok(())
     }
 
     /// Write vectors only for the content revision that was embedded.

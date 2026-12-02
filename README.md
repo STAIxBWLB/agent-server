@@ -15,9 +15,17 @@ Status: S1 foundation (`0.1.0`). The plan of record, architecture contracts, and
 
 ## Embedding rebuilds
 
-Configure named OpenAI-compatible embedding providers in the data directory's `config.json`. Each `embeddingProviders` entry specifies a base `endpoint`, pinned `model` and `version`, `dimensions`, and explicit `onPrem`. Set `dimensions` to the vector size the configured endpoint actually returns. Set `keyFile` when the endpoint requires a bearer credential. A gateway marked on-prem must keep all embedding requests on-prem, including its routing and fallback policy. `ASRV_EMBEDDING_PROVIDERS` can override the provider map with a JSON object.
+Configure named OpenAI-compatible embedding providers in the data directory's `config.json`. Each `embeddingProviders` entry specifies a base `endpoint`, pinned `model` and `version`, `dimensions`, and explicit `onPrem`. Set `dimensions` to the vector size the configured endpoint actually returns. Set `keyFile` when the endpoint requires a bearer credential. Relative paths resolve from the server data directory. Choose a new `version` if the upstream model identifier changes. A gateway marked on-prem must keep all embedding requests on-prem, including its routing and fallback policy. `ASRV_EMBEDDING_PROVIDERS` can override the provider map with a JSON object.
 
 With the server worker running, use `asrv index rebuild --provider NAME` to queue a staging rebuild for a namespace other than the active one. Run `asrv index switch --namespace ID --confirm` once the worker has processed all current revisions and stored at least one current vector. Rebuild and switch reports include written, failed and skipped counts and the observed upstream model. Individual inputs the provider rejects are recorded as failed and omitted from vector coverage. Queue another rebuild after correcting a provider issue to retry those failed inputs. The worker records off-prem skips for private and PII content without reading credentials for those items.
+
+## Vault ingest and search
+
+Use `asrv push --machine-id MACHINE --vmem-vault VAULT:DIR --token-file FILE` to screen the physical Markdown files in `DIR/notes` and send changed snapshots. `--dry-run` previews screening without network access. `--fail-open` reports a deferred push when the server cannot be reached. Run pushes explicitly or from a background scheduler. The command reads the vault and sends notes as private by default. Use `--policy-file` for local deny and PII literals. The ingest body carries the original Markdown bytes as a UTF-8 string, and its digest must match `contentSha256`. A concurrent push that reuses the current revision with a different bundle receives HTTP 409 and can be retried. The server independently applies its default rules and the `denyPaths` and `piiPatterns` arrays in its data directory's `config.json`.
+
+`asrv search QUERY --vault VAULT --mode hybrid` uses the active namespace when its configured embedding provider is available. Queries default to private. Use `--standard` to permit screened queries to use an off-prem provider. If the query cannot be embedded, the server returns lexical hits with `degraded: "embedding_unavailable"`.
+
+`asrv vmem-sync VAULT --namespace ID --since CURSOR` prints a JSON page with `nextCursor` and each stem, expected note SHA-256 and base64-encoded little-endian Float32 vector. Decode the vector and verify the note SHA before passing it to vmem enrichment intake. The command leaves the vault files untouched.
 
 ## CLI reference
 
@@ -28,6 +36,9 @@ With the server worker running, use `asrv index rebuild --provider NAME` to queu
 - `asrv status` reports storage and queue counts using an owner token supplied by `--token-file FILE`.
 - `asrv index rebuild` queues a background embedding rebuild.
 - `asrv index switch` activates a fully covered namespace.
+- `asrv push` screens and uploads changed vmem notes.
+- `asrv search` queries the index with lexical, semantic or hybrid ranking.
+- `asrv vmem-sync` exports revision-bound vector deltas as JSON.
 - `asrv version` prints the version. `asrv --version` is also available.
 - `asrv help` lists commands and flags.
 

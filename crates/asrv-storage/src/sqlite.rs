@@ -1,4 +1,5 @@
 mod embedding;
+mod ingest;
 
 use std::{
     fs, io,
@@ -6,6 +7,8 @@ use std::{
     sync::{Mutex, MutexGuard},
     time::Duration,
 };
+
+use crate::{IngestCursor, IngestReport, ItemKey, SearchDetails, VectorDelta, VmemIngest};
 
 use asrv_index::{HYBRID_SCHEMA, HybridIndex};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -46,6 +49,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
 ",
     HYBRID_SCHEMA,
     embedding::SCHEMA,
+    ingest::SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -128,6 +132,54 @@ impl StorageBackend for SqliteStorageBackend {
         // A separate connection lets this backend continue serving while SQLite makes the snapshot.
         let connection = asrv_index::open(&self.path)?;
         asrv_index::backup(&connection, destination)
+    }
+
+    fn ingest_vmem(&self, batch: VmemIngest<'_>, now: i64) -> Result<IngestReport> {
+        let mut db = self.lock()?;
+        ingest::ingest(&mut db, batch, now)
+    }
+
+    fn ingest_cursors(&self, machine_id: &str) -> Result<Vec<IngestCursor>> {
+        let db = self.lock()?;
+        ingest::cursors(&db, machine_id)
+    }
+
+    fn vmem_hashes(&self, vault_id: &str) -> Result<Vec<(String, String)>> {
+        let db = self.lock()?;
+        let mut stmt = db.prepare(
+            "SELECT stem,content_sha256 FROM vmem_notes WHERE vault_id=?1 ORDER BY stem",
+        )?;
+        Ok(stmt
+            .query_map([vault_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn enrichment_delta(
+        &self,
+        vault: &str,
+        namespace: &str,
+        since: i64,
+        limit: u32,
+    ) -> Result<Vec<VectorDelta>> {
+        let db = self.lock()?;
+        ingest::delta(&db, vault, namespace, since, limit)
+    }
+
+    fn search_details(&self, key: &ItemKey, hash: &str) -> Result<Option<SearchDetails>> {
+        let db = self.lock()?;
+        ingest::details(&db, key, hash)
+    }
+
+    fn active_embedding_stage(&self) -> Result<Option<EmbeddingStage>> {
+        let db = self.lock()?;
+        let job_id: Option<i64> = db.query_row(
+            "SELECT s.job_id FROM active_embedding_namespace a JOIN embedding_stages s ON s.namespace_id=a.namespace_id",
+            [], |row| row.get(0),
+        ).optional()?;
+        match job_id {
+            Some(id) => embedding::load(&db, id),
+            None => Ok(None),
+        }
     }
 
     fn upsert_items(&self, items: &[IndexItem<'_>]) -> Result<()> {
@@ -426,7 +478,7 @@ mod tests {
         }
         let storage = SqliteStorageBackend::open(data.path()).unwrap();
         let storage: &dyn StorageBackend = &storage;
-        assert_eq!(storage.ping().unwrap(), 3);
+        assert_eq!(storage.ping().unwrap(), 4);
         assert_eq!(storage.stats().unwrap().machine_count, 1);
 
         let key = ItemKey {

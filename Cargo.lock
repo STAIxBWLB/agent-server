@@ -65,12 +65,14 @@ dependencies = [
 name = "asrv-cli"
 version = "0.1.0"
 dependencies = [
+ "asrv-index",
  "asrv-server",
  "asrv-storage",
  "clap",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "staix-cli-output",
  "tempfile",
  "tokio",
@@ -107,6 +109,7 @@ dependencies = [
 name = "asrv-server"
 version = "0.1.0"
 dependencies = [
+ "asrv-index",
  "asrv-providers",
  "asrv-storage",
  "axum",

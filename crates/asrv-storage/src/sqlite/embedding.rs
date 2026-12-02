@@ -108,6 +108,12 @@ pub(super) fn stage(db: &mut Connection, stage: &EmbeddingStage, now: i64) -> Re
         "DELETE FROM embedding_outcomes WHERE namespace_id = ?1 AND status GLOB 'failed_*'",
         [&stage.namespace_id],
     )?;
+    tx.execute(&format!(
+        "INSERT OR IGNORE INTO embedding_pending SELECT ?1, s.kind,
+            CASE WHEN s.kind='amem' THEN (SELECT a.id FROM amem_entries a WHERE a.entry_id=s.item_id)
+                 ELSE (SELECT n.id FROM vmem_notes n WHERE n.vault_id=s.scope_id AND n.stem=s.item_id) END
+         {UNCOVERED}"
+    ), params![stage.namespace_id,stage.on_prem])?;
     tx.commit()?;
     Ok(job_id)
 }
@@ -135,11 +141,18 @@ pub(super) fn candidates(
     stage: &EmbeddingStage,
     limit: u32,
 ) -> Result<Vec<EmbeddingCandidate>> {
-    let mut statement = db.prepare(&format!(
-        "SELECT s.kind, s.scope_id, s.item_id, s.content_sha256, s.privacy_tier,
-                CASE WHEN ?2 OR s.privacy_tier = 'standard' THEN s.body ELSE '' END
-         {UNCOVERED} LIMIT ?3"
-    ))?;
+    let mut statement = db.prepare(
+        "SELECT 'amem', n.project_id, n.entry_id, n.content_sha256, n.privacy_tier,
+                  CASE WHEN ?2 OR n.privacy_tier='standard' THEN f.body ELSE '' END
+         FROM embedding_pending p CROSS JOIN amem_entries n ON n.id=p.source_id
+         JOIN fts_items f ON f.rowid=-n.id WHERE p.namespace_id=?1 AND p.kind='amem'
+         UNION ALL
+         SELECT 'vmem', n.vault_id, n.stem, n.content_sha256, n.privacy_tier,
+                  CASE WHEN ?2 OR n.privacy_tier='standard' THEN f.body ELSE '' END
+         FROM embedding_pending p CROSS JOIN vmem_notes n ON n.id=p.source_id
+         JOIN fts_items f ON f.rowid=n.id WHERE p.namespace_id=?1 AND p.kind='vmem'
+         LIMIT ?3",
+    )?;
     let rows = statement.query_map(params![stage.namespace_id, stage.on_prem, limit], |row| {
         let scope = match row.get_ref(0)?.as_str()? {
             "amem" => ItemScope::Amem,
@@ -189,9 +202,8 @@ pub(super) fn finish(
     if id != namespace.id() {
         return Err(io::Error::other("embedding provider namespace changed").into());
     }
-    // ponytail: each of the worker's at most 16 results uses a keyed lookup.
-    // Candidate discovery and the final coverage check can still scan O(N)
-    // source rows per batch.
+    // Each result and the remaining-work check use indexed lookups. Full
+    // coverage is scanned only when explicitly staging or switching.
     let mut vectors = Vec::new();
     for result in results {
         let item = result.item;
@@ -222,23 +234,30 @@ pub(super) fn finish(
             }
         };
         let source_lookup = match item.key.scope {
-            ItemScope::Amem => "SELECT EXISTS(SELECT 1 FROM amem_entries
-                WHERE entry_id = ?1 AND project_id = ?2 AND content_sha256 = ?3 AND privacy_tier = ?4)",
-            ItemScope::Vmem => "SELECT EXISTS(SELECT 1 FROM vmem_notes
-                WHERE stem = ?1 AND vault_id = ?2 AND content_sha256 = ?3 AND privacy_tier = ?4)",
+            ItemScope::Amem => "SELECT id FROM amem_entries
+                WHERE entry_id = ?1 AND project_id = ?2 AND content_sha256 = ?3 AND privacy_tier = ?4",
+            ItemScope::Vmem => "SELECT id FROM vmem_notes
+                WHERE stem = ?1 AND vault_id = ?2 AND content_sha256 = ?3 AND privacy_tier = ?4",
         };
-        let current: bool = tx.prepare_cached(source_lookup)?.query_row(
-            params![
-                item.key.item_id,
-                item.key.scope_id,
-                item.content_sha256,
-                tier
-            ],
-            |row| row.get(0),
-        )?;
-        if !current {
+        let current: Option<i64> = tx
+            .prepare_cached(source_lookup)?
+            .query_row(
+                params![
+                    item.key.item_id,
+                    item.key.scope_id,
+                    item.content_sha256,
+                    tier
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(source_id) = current else {
             continue;
-        }
+        };
+        tx.execute(
+            "DELETE FROM embedding_pending WHERE namespace_id=?1 AND kind=?2 AND source_id=?3",
+            params![id, kind, source_id],
+        )?;
         tx.prepare_cached(
             "INSERT INTO embedding_outcomes VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(namespace_id, kind, scope_id, item_id) DO UPDATE SET
@@ -281,12 +300,31 @@ pub(super) fn finish(
         }
     }
     HybridIndex::put_vectors_in_transaction(&tx, namespace, &vectors)?;
+    for vector in vectors
+        .iter()
+        .filter(|vector| vector.key.scope == ItemScope::Vmem)
+    {
+        tx.execute(
+            "INSERT OR REPLACE INTO vector_deltas(namespace_id,vault_id,stem,content_sha256)
+                     VALUES (?1,?2,?3,?4)",
+            params![
+                id,
+                vector.key.scope_id,
+                vector.key.item_id,
+                vector.expected_sha256
+            ],
+        )?;
+    }
     tx.execute(
         "UPDATE embedding_stages SET upstream_model = ?2 WHERE namespace_id = ?1",
         params![id, pinned_upstream],
     )?;
 
-    let remaining = has_uncovered(&tx, &id, on_prem)?;
+    let remaining: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM embedding_pending WHERE namespace_id=?1)",
+        [&id],
+        |row| row.get(0),
+    )?;
     tx.execute(
         "UPDATE jobs SET state = ?2, available_at = ?3, leased_until = NULL, error_class = NULL,
              max_attempts = attempts + 3 WHERE id = ?1",
@@ -353,7 +391,7 @@ pub(super) fn switch(db: &mut Connection, id: &str) -> Result<EmbeddingProgress>
         )
         .optional()?;
     let rebuild = "Run asrv index rebuild --provider NAME, then try the switch again.";
-    let repair = "Check the provider configuration and model output, then run asrv index rebuild --provider NAME.";
+    let repair = "Check the provider configuration and model output. If the upstream model ID changed, choose a new version, then run asrv index rebuild --provider NAME.";
     let refusal = match job.as_ref() {
         None => Some(("embedding namespace has no queued rebuild".into(), rebuild)),
         Some((_, state, class)) if state == "dead_letter" => Some((

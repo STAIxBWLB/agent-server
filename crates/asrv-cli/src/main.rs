@@ -1,7 +1,15 @@
+#[path = "cmd/client.rs"]
+mod api_client;
 mod cli;
 #[path = "cmd/index_admin.rs"]
 mod index_admin;
 mod probe;
+#[path = "cmd/push.rs"]
+mod push;
+#[path = "cmd/search.rs"]
+mod search;
+#[path = "cmd/vmem_sync.rs"]
+mod vmem_sync;
 
 use std::{
     io::{self, IsTerminal, Write},
@@ -75,6 +83,9 @@ async fn main() -> ExitCode {
 
 async fn run(cli: &Cli) -> Result<(), Failure> {
     match &cli.command {
+        Command::Push(command) => push::run(cli, command).await,
+        Command::Search(command) => search::run(cli, command).await,
+        Command::VmemSync(command) => vmem_sync::run(command).await,
         Command::Index { command, data_dir } => index_admin::run(cli, command, data_dir),
         Command::Serve {
             host,
