@@ -39,7 +39,7 @@ fn endpoint_failure(why: impl Into<String>) -> Failure {
     Failure::new("probe failed", why, "Check the server and --endpoint.")
 }
 
-fn endpoint_url(endpoint: &str, route: &str) -> Result<Url, Failure> {
+pub(crate) fn endpoint_url(endpoint: &str, route: &str) -> Result<Url, Failure> {
     let mut url = Url::parse(endpoint).map_err(|_| endpoint_failure("invalid endpoint URL"))?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host().is_none()

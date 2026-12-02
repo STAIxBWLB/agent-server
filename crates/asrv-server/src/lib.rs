@@ -2,6 +2,8 @@ mod access_jwt;
 mod auth;
 mod embed_worker;
 mod http;
+pub mod ingest;
+mod search;
 
 use std::{
     net::SocketAddr,
@@ -12,6 +14,7 @@ use std::{
 pub use auth::{CreatedToken, create_token, read_token};
 pub use embed_worker::stage_embedding;
 pub use http::serve;
+pub use search::{DeltaResponse, SearchMode, SearchRequest, SearchScope};
 
 #[derive(Debug)]
 pub struct ServerConfig {
@@ -63,19 +66,27 @@ pub enum ServerError {
     AccessKeys,
     #[error("Cannot open or query storage. Check the data directory and available disk space.")]
     Storage,
+    #[error(
+        "The data directory has no server database. Check --data-dir or start asrv serve first."
+    )]
+    StorageMissing,
     #[error("Cannot bind or run the HTTP server. Check the requested address and port.")]
     Listen,
+    #[error("Cannot load screening policy: {0}. Check denyPaths and piiPatterns in config.json.")]
+    ScreenPolicy(&'static str),
     #[error("Cannot read the current time. Check the system clock.")]
     Clock,
     #[error(transparent)]
     EmbeddingProvider(#[from] asrv_providers::ProviderError),
     #[error(
-        "Embedding rebuild cannot proceed. Check provider configuration and namespace coverage."
+        "Embedding rebuild cannot proceed. Check the queued namespace and provider response, then rebuild."
     )]
     EmbeddingStage,
     #[error(transparent)]
     EmbeddingStageCause(#[from] asrv_storage::EmbeddingStageError),
-    #[error("Embedding provider configuration changed after the rebuild was queued")]
+    #[error(
+        "Embedding provider configuration changed after the rebuild was queued. Restore it or choose a new namespace and rebuild."
+    )]
     EmbeddingStageConfigMismatch,
 }
 

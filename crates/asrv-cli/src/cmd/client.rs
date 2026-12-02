@@ -1,0 +1,134 @@
+use std::{path::PathBuf, time::Duration};
+
+use clap::Args;
+use reqwest::{Client, Response, Url, redirect::Policy};
+use serde::de::DeserializeOwned;
+
+use crate::{Failure, probe::endpoint_url};
+
+#[derive(Args)]
+pub struct ConnectionArgs {
+    #[arg(long, env = "ASRV_ENDPOINT", default_value = "http://127.0.0.1:8790")]
+    pub endpoint: String,
+    #[arg(long, env = "ASRV_TOKEN_FILE")]
+    pub token_file: Option<PathBuf>,
+}
+
+pub struct ApiClient {
+    endpoint: String,
+    client: Client,
+    token: Option<String>,
+}
+
+pub enum ApiError {
+    Unreachable,
+    Response(u16),
+    InvalidBody,
+}
+
+impl ApiError {
+    pub fn failure(self) -> Failure {
+        let why = match self {
+            Self::Unreachable => "the server did not respond".into(),
+            Self::Response(status) => format!("server returned HTTP {status}"),
+            Self::InvalidBody => "server returned an invalid or oversized response".into(),
+        };
+        Failure::new(
+            "agent-server request failed",
+            why,
+            "Check the endpoint, authentication and server status.",
+        )
+    }
+}
+
+impl ApiClient {
+    pub fn new(args: &ConnectionArgs) -> Result<Self, Failure> {
+        let token = args
+            .token_file
+            .as_deref()
+            .map(asrv_server::read_token)
+            .transpose()
+            .map_err(|error| {
+                Failure::new(
+                    "could not read authentication",
+                    error.to_string(),
+                    "Supply a readable --token-file.",
+                )
+            })?;
+        let client = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .no_proxy()
+            .redirect(Policy::none())
+            .build()
+            .map_err(|_| {
+                Failure::new(
+                    "could not create HTTP client",
+                    "HTTP configuration failed",
+                    "Check system TLS configuration.",
+                )
+            })?;
+        Ok(Self {
+            endpoint: args.endpoint.clone(),
+            client,
+            token,
+        })
+    }
+
+    pub fn url(&self, route: &str) -> Result<Url, Failure> {
+        let url = endpoint_url(&self.endpoint, route)?;
+        let loopback = url.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        if url.scheme() == "http" && !loopback {
+            return Err(Failure::new(
+                "invalid server endpoint",
+                "plain HTTP is limited to loopback",
+                "Use an HTTPS endpoint.",
+            ));
+        }
+        Ok(url)
+    }
+
+    pub async fn get<T: DeserializeOwned>(&self, url: Url) -> Result<T, ApiError> {
+        self.send(self.client.get(url)).await
+    }
+
+    pub async fn post<T: DeserializeOwned>(&self, url: Url, body: Vec<u8>) -> Result<T, ApiError> {
+        self.send(
+            self.client
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body),
+        )
+        .await
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        mut request: reqwest::RequestBuilder,
+    ) -> Result<T, ApiError> {
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.map_err(|_| ApiError::Unreachable)?;
+        if !response.status().is_success() {
+            return Err(ApiError::Response(response.status().as_u16()));
+        }
+        read_body(response).await
+    }
+}
+
+async fn read_body<T: DeserializeOwned>(mut response: Response) -> Result<T, ApiError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ApiError::Unreachable)? {
+        if body.len() + chunk.len() > 16 * 1024 * 1024 {
+            return Err(ApiError::InvalidBody);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| ApiError::InvalidBody)
+}

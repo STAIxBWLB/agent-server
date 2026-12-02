@@ -78,6 +78,12 @@ pub enum Command {
         #[command(subcommand)]
         command: crate::index_admin::IndexCommand,
     },
+    /// Push screened vmem Markdown snapshots.
+    Push(crate::push::PushCommand),
+    /// Search indexed content.
+    Search(crate::search::SearchCommand),
+    /// Export a page of vmem enrichment vectors as JSON.
+    VmemSync(crate::vmem_sync::VmemSyncCommand),
     /// Print the binary version.
     Version,
 }

@@ -103,6 +103,10 @@ fn index_rebuild_queues_configured_provider_and_switch_requires_confirmation() {
         dir.path().join("config.json"),
         r#"{"embeddingProviders":{"local":{"endpoint":"http://127.0.0.1:1/v1","model":"embedding-2","version":"1","dimensions":2,"onPrem":true}}}"#,
     ).unwrap();
+    let missing = run(dir.path(), &["index", "rebuild", "--provider", "local"]);
+    assert!(!missing.status.success());
+    assert!(!dir.path().join("server.db").exists());
+    SqliteStorageBackend::open(dir.path()).unwrap();
     let queued = run(
         dir.path(),
         &["index", "rebuild", "--provider", "local", "--json"],
@@ -132,4 +136,41 @@ fn index_rebuild_queues_configured_provider_and_switch_requires_confirmation() {
     let refusal = String::from_utf8(incomplete.stderr).unwrap();
     assert!(refusal.contains("no completed rebuild"));
     assert!(refusal.contains("written 0, failed 0, skipped 0, upstream model unavailable"));
+}
+
+#[test]
+fn vault_push_dry_run_screens_without_network_and_fail_open_defers() {
+    let dir = tempdir().unwrap();
+    let notes = dir.path().join("notes");
+    fs::create_dir(&notes).unwrap();
+    fs::write(notes.join("clean.md"), "A searchable record").unwrap();
+    fs::write(notes.join("blocked.md"), "TOKEN = sample-value").unwrap();
+    let vault = format!("vault:{}", dir.path().display());
+    let args = [
+        "push",
+        "--machine-id",
+        "fixture",
+        "--vmem-vault",
+        &vault,
+        "--endpoint",
+        "http://127.0.0.1:0",
+        "--json",
+    ];
+    let preview = run(dir.path(), &[args.as_slice(), &["--dry-run"]].concat());
+    assert!(preview.status.success(), "{:?}", preview.stderr);
+    let report: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(report["candidates"], 1);
+    assert_eq!(report["droppedSecret"], 1);
+    assert_eq!(report["uploaded"], 0);
+    assert_eq!(report["dryRun"], true);
+    let deferred = run(dir.path(), &[args.as_slice(), &["--fail-open"]].concat());
+    assert!(deferred.status.success(), "{:?}", deferred.stderr);
+    let report: Value = serde_json::from_slice(&deferred.stdout).unwrap();
+    assert_eq!(report["deferred"], true);
+    assert_eq!(report["uploaded"], 0);
+    assert_eq!(
+        fs::read_to_string(notes.join("clean.md")).unwrap(),
+        "A searchable record"
+    );
+    assert!(!dir.path().join("server.db").exists());
 }

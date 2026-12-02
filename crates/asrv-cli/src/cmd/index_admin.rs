@@ -43,6 +43,13 @@ pub fn run(cli: &Cli, command: &IndexCommand, data_dir: &Path) -> Result<(), Fai
             )
         }
         IndexCommand::Switch { namespace, .. } => {
+            if !data_dir.join("server.db").is_file() {
+                return Err(Failure::new(
+                    "could not switch the embedding namespace",
+                    "the data directory has no server database",
+                    "Check --data-dir or start asrv serve first.",
+                ));
+            }
             let progress = SqliteStorageBackend::open(data_dir)
                 .and_then(|storage| storage.switch_embedding(namespace))
                 .map_err(|error| {

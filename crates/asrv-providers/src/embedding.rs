@@ -24,6 +24,8 @@ pub enum ProviderError {
     Credential,
     #[error("embedding provider request failed")]
     Request,
+    #[error("embedding provider returned HTTP {0}")]
+    Upstream(StatusCode),
     #[error("embedding provider returned an invalid response")]
     Response,
 }
@@ -51,6 +53,13 @@ impl EmbeddingConfig {
                 .ok_or(ProviderError::Config(
                     "invalid JSON or provider fields in ASRV_EMBEDDING_PROVIDERS",
                 ))?;
+        }
+        for provider in config.embedding_providers.values_mut() {
+            if let Some(key_file) = &mut provider.key_file
+                && key_file.is_relative()
+            {
+                *key_file = data_dir.join(&*key_file);
+            }
         }
         Ok(config)
     }
@@ -216,15 +225,22 @@ impl EmbeddingProvider {
 
         let credential = self.credential().await?;
         let mut batches = vec![eligible.as_slice()];
+        let mut server_error = None;
         while let Some(batch) = batches.pop() {
             let response = match self.request(batch, credential.as_ref()).await {
                 Ok(response) => response,
-                Err(ProviderError::InputRejected(_)) if batch.len() > 1 => {
+                Err(ProviderError::InputRejected(_) | ProviderError::Upstream(_))
+                    if batch.len() > 1 =>
+                {
                     let (left, right) = batch.split_at(batch.len() / 2);
                     batches.extend([right, left]);
                     continue;
                 }
                 Err(ProviderError::InputRejected(_)) => continue,
+                Err(ProviderError::Upstream(status)) => {
+                    server_error = Some(status);
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             if outcome
@@ -246,6 +262,11 @@ impl EmbeddingProvider {
                 };
             }
             outcome.upstream_model = Some(response.model);
+        }
+        if let Some(status) = server_error
+            && outcome.upstream_model.is_none()
+        {
+            return Err(ProviderError::Upstream(status));
         }
         Ok(outcome)
     }
@@ -291,7 +312,7 @@ impl EmbeddingProvider {
                 StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => {
                     ProviderError::Request
                 }
-                status if status.is_server_error() => ProviderError::Request,
+                status if status.is_server_error() => ProviderError::Upstream(status),
                 status => ProviderError::Client(status),
             });
         }

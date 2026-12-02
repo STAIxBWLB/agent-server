@@ -13,11 +13,11 @@ use asrv_storage::{EMBED_BATCH, JobErrorClass, SqliteStorageBackend, StorageBack
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Request, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     serve::Listener,
 };
 use serde_json::json;
@@ -35,8 +35,14 @@ const CONNECTION_LIFETIME: Duration = Duration::from_secs(30);
 const MAX_REQUESTS: usize = 16;
 const JOB_LEASE: Duration = Duration::from_secs(30);
 
-struct AppState {
-    storage: Arc<dyn StorageBackend>,
+pub(crate) struct AppState {
+    pub(crate) data_dir: PathBuf,
+    pub(crate) load_embedding_config:
+        fn(
+            &std::path::Path,
+        ) -> Result<asrv_providers::EmbeddingConfig, asrv_providers::ProviderError>,
+    pub(crate) screen_policy: asrv_index::ScreenPolicy,
+    pub(crate) storage: Arc<dyn StorageBackend>,
     bearer: Option<Principal>,
     access: Option<AccessVerifier>,
     started: Instant,
@@ -52,6 +58,8 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         }
     }
     let access = AccessVerifier::from_env().await?;
+    let screen_policy = crate::ingest::load_screen_policy(&config.data_dir.join("config.json"))
+        .map_err(ServerError::ScreenPolicy)?;
     if !config.address.ip().is_loopback() && bearer.is_none() && access.is_none() {
         return Err(ServerError::AuthenticationRequired);
     }
@@ -65,11 +73,14 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         lifetime: CONNECTION_LIFETIME,
     };
-    let worker =
-        (!config.no_worker).then(|| tokio::spawn(work_loop(Arc::clone(&storage), config.data_dir)));
+    let worker = (!config.no_worker)
+        .then(|| tokio::spawn(work_loop(Arc::clone(&storage), config.data_dir.clone())));
     let result = axum::serve(
         listener,
         router(AppState {
+            data_dir: config.data_dir,
+            load_embedding_config: asrv_providers::EmbeddingConfig::load,
+            screen_policy,
             storage,
             bearer,
             access,
@@ -101,14 +112,51 @@ async fn shutdown_signal() {
 }
 
 fn router(state: AppState) -> Router {
+    let state = Arc::new(state);
+    let protected = Router::new()
+        .route(
+            "/v1/ingest/vmem",
+            post(crate::ingest::ingest_vmem)
+                .layer(DefaultBodyLimit::max(crate::ingest::MAX_INGEST_BYTES)),
+        )
+        .route("/v1/ingest/cursors", get(crate::ingest::cursors))
+        .route(
+            "/v1/search",
+            post(crate::search::search).layer(DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/v1/vmem/{vault}/enrichment-delta",
+            get(crate::search::delta),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_auth,
+        ));
     Router::new()
+        .merge(protected)
         .route("/v1/health", get(health))
         .route("/v1/status", get(status))
         .layer(middleware::from_fn_with_state(
             Arc::new(Semaphore::new(MAX_REQUESTS)),
             bound_requests,
         ))
-        .with_state(Arc::new(state))
+        .with_state(state)
+}
+
+async fn require_auth(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if authenticated(&state, request.headers()).await {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"unauthorized"})),
+        )
+            .into_response()
+    }
 }
 
 async fn bound_requests(
@@ -383,6 +431,9 @@ mod tests {
             .token
             .unwrap();
         let app = router(AppState {
+            data_dir: dir.path().to_path_buf(),
+            load_embedding_config: asrv_providers::EmbeddingConfig::load,
+            screen_policy: asrv_index::ScreenPolicy::default(),
             storage: Arc::new(SqliteStorageBackend::open(dir.path()).unwrap()),
             bearer: Principal::load(dir.path()).unwrap(),
             access: None,
@@ -434,3 +485,7 @@ mod tests {
         assert_eq!(payload.as_object().unwrap().len(), 4);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/s2/routes.rs"]
+mod s2_tests;

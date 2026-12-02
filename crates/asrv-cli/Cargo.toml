@@ -10,6 +10,8 @@ name = "asrv"
 path = "src/main.rs"
 
 [dependencies]
+asrv-index.workspace = true
+sha2 = "0.10"
 asrv-server = { path = "../asrv-server" }
 asrv-storage = { path = "../asrv-storage" }
 clap.workspace = true

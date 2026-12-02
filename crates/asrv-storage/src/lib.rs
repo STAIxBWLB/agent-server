@@ -1,6 +1,7 @@
 //! Storage contract shared by the server and CLI.
 
 mod embedding;
+mod ingest;
 mod sqlite;
 
 pub use asrv_index::{
@@ -10,6 +11,9 @@ pub use asrv_index::{
 pub use embedding::{
     EMBED_BATCH, EmbeddingCandidate, EmbeddingItemFailure, EmbeddingOutcome, EmbeddingProgress,
     EmbeddingResult, EmbeddingStage, EmbeddingStageError, EmbeddingSwitchError,
+};
+pub use ingest::{
+    IngestCursor, IngestReport, IngestRevisionConflict, SearchDetails, VectorDelta, VmemIngest,
 };
 pub use sqlite::SqliteStorageBackend;
 
@@ -80,6 +84,19 @@ pub trait StorageBackend: Send + Sync {
     fn ping(&self) -> Result<u32>;
     fn stats(&self) -> Result<Stats>;
     fn backup(&self, destination: &Path) -> Result<()>;
+
+    fn ingest_vmem(&self, batch: VmemIngest<'_>, now: i64) -> Result<IngestReport>;
+    fn ingest_cursors(&self, machine_id: &str) -> Result<Vec<IngestCursor>>;
+    fn vmem_hashes(&self, vault_id: &str) -> Result<Vec<(String, String)>>;
+    fn enrichment_delta(
+        &self,
+        vault: &str,
+        namespace: &str,
+        since: i64,
+        limit: u32,
+    ) -> Result<Vec<VectorDelta>>;
+    fn search_details(&self, key: &ItemKey, hash: &str) -> Result<Option<SearchDetails>>;
+    fn active_embedding_stage(&self) -> Result<Option<EmbeddingStage>>;
 
     fn upsert_items(&self, items: &[IndexItem<'_>]) -> Result<()>;
     fn put_vectors(
