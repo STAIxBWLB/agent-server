@@ -1,6 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use tower::ServiceExt;
 
 use super::*;
@@ -46,10 +46,12 @@ async fn ingest_auth_attribution_screening_cursors_and_delta() {
         .unwrap();
     let storage: Arc<dyn StorageBackend> =
         Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    let config_path = dir.path().join("config.json");
+    std::fs::write(&config_path, r#"{"denyPaths":["notes/restricted.md"]}"#).unwrap();
     let app = router(AppState {
         data_dir: dir.path().to_path_buf(),
         load_embedding_config: file_config,
-        screen_policy: asrv_index::ScreenPolicy::default(),
+        screen_policy: crate::ingest::load_screen_policy(&config_path).unwrap(),
         storage: Arc::clone(&storage),
         bearer: Principal::load(dir.path()).unwrap(),
         access: None,
@@ -88,10 +90,15 @@ async fn ingest_auth_attribution_screening_cursors_and_delta() {
         .unwrap()
         .push(json!({"stem":"blocked","body":secret,
             "contentSha256":format!("{:x}",Sha256::digest(secret)), "privacyTier":"standard"}));
+    input["items"].as_array_mut().unwrap().push(json!({
+        "stem":"restricted", "body":"A screened note",
+        "contentSha256":format!("{:x}", Sha256::digest("A screened note")), "privacyTier":"standard"
+    }));
     let (status, response) = call(&app, &token, "/v1/ingest/vmem", Some(input.clone())).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(response["uploaded"], 1);
     assert_eq!(response["droppedSecret"], 1);
+    assert_eq!(response["droppedDenyPath"], 1);
     assert!(!response.to_string().contains(secret));
     assert_eq!(
         call(&app, &token, "/v1/ingest/vmem", Some(input)).await.1["uploaded"],
@@ -115,6 +122,7 @@ async fn ingest_auth_attribution_screening_cursors_and_delta() {
     assert_eq!(progress["cursors"][0]["revision"], 1);
     assert_eq!(progress["hashes"]["note"], hash);
     assert!(progress["hashes"].get("blocked").is_none());
+    assert!(progress["hashes"].get("restricted").is_none());
 
     let namespace = EmbeddingNamespace {
         model: "example-2",
@@ -219,9 +227,12 @@ async fn hybrid_search_degrades_on_503_and_timeout_and_provider_rejects_alias() 
     let address = listener.local_addr().unwrap();
     let behavior = Arc::new(AtomicU8::new(0));
     let server_behavior = Arc::clone(&behavior);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let server_requests = Arc::clone(&requests);
     let provider_router = Router::new().route(
         "/v1/embeddings",
         post(move || {
+            server_requests.fetch_add(1, Ordering::Relaxed);
             let behavior = server_behavior.load(Ordering::Relaxed);
             async move {
                 let model = match behavior {
@@ -294,18 +305,28 @@ async fn hybrid_search_degrades_on_503_and_timeout_and_provider_rejects_alias() 
         .unwrap();
     storage.switch_embedding(&stage.namespace_id).unwrap();
 
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap()).unwrap();
+    config["embeddingProviders"]["fixture"]["version"] = json!("2");
+    std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+    let query = json!({"query":"useful","scope":"vmem","mode":"hybrid"});
+    let (status, mismatched) = call(&app, &token, "/v1/search", Some(query.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mismatched["degraded"], "embedding_unavailable");
+    assert_eq!(mismatched["hits"][0]["stem"], "note");
+    assert!(mismatched["hits"][0]["scores"]["lexical"].is_number());
+    assert!(mismatched["hits"][0]["scores"]["semantic"].is_null());
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    config["embeddingProviders"]["fixture"]["version"] = json!("1");
+    std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+
     for state in [0, 1, 2] {
         behavior.store(state, Ordering::Relaxed);
-        let (status, response) = call(
-            &app,
-            &token,
-            "/v1/search",
-            Some(json!({"query":"useful","scope":"vmem"})),
-        )
-        .await;
+        let (status, response) = call(&app, &token, "/v1/search", Some(query.clone())).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(response["hits"][0]["stem"], "note");
         if state == 0 {
+            assert_eq!(requests.load(Ordering::Relaxed), 1);
             assert!(response.get("degraded").is_none());
             assert!(response["hits"][0]["scores"]["semantic"].is_f64());
         } else {
@@ -495,7 +516,8 @@ async fn amem_ingest_requires_authored_attribution_and_queues_each_entry_once() 
         .unwrap()
         .push(wrap(row.clone(), hash));
     row["about"] = json!([]);
-    row["text"] = json!("TOKEN = sample-value");
+    let secret = "TOKEN = sample-value";
+    row["text"] = json!(secret);
     let hash = format!("{:x}", Sha256::digest(row.to_string()));
     bundle["items"]
         .as_array_mut()
@@ -507,11 +529,13 @@ async fn amem_ingest_requires_authored_attribution_and_queues_each_entry_once() 
     assert_eq!(first["queuedEmbeddings"], 1);
     assert_eq!(first["droppedDenyPath"], 1);
     assert_eq!(first["droppedSecret"], 1);
+    assert!(!first.to_string().contains(secret));
     let (status, replay) = call(&app, &token, route, Some(bundle.clone())).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replay["uploaded"], 0);
     assert_eq!(replay["deduped"], 1);
     assert_eq!(replay["queuedEmbeddings"], 0);
+    assert!(!replay.to_string().contains(secret));
     let candidates = storage.embedding_candidates(&stage, 16).unwrap();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].key.item_id, item["entryId"].as_str().unwrap());

@@ -144,7 +144,11 @@ fn vault_push_dry_run_screens_without_network_and_fail_open_defers() {
     let notes = dir.path().join("notes");
     fs::create_dir(&notes).unwrap();
     fs::write(notes.join("clean.md"), "A searchable record").unwrap();
-    fs::write(notes.join("blocked.md"), "TOKEN = sample-value").unwrap();
+    let secret = "TOKEN = sample-value";
+    fs::write(notes.join("blocked.md"), secret).unwrap();
+    fs::write(notes.join("restricted.md"), "A screened note").unwrap();
+    let policy = dir.path().join("screening.json");
+    fs::write(&policy, r#"{"denyPaths":["notes/restricted.md"]}"#).unwrap();
     let vault = format!("vault:{}", dir.path().display());
     let args = [
         "push",
@@ -152,6 +156,8 @@ fn vault_push_dry_run_screens_without_network_and_fail_open_defers() {
         "fixture",
         "--vmem-vault",
         &vault,
+        "--policy-file",
+        policy.to_str().unwrap(),
         "--endpoint",
         "http://127.0.0.1:0",
         "--json",
@@ -161,13 +167,30 @@ fn vault_push_dry_run_screens_without_network_and_fail_open_defers() {
     let report: Value = serde_json::from_slice(&preview.stdout).unwrap();
     assert_eq!(report["candidates"], 1);
     assert_eq!(report["droppedSecret"], 1);
+    assert_eq!(report["droppedDenyPath"], 1);
     assert_eq!(report["uploaded"], 0);
+    for stream in [&preview.stdout, &preview.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains(secret));
+    }
     assert_eq!(report["dryRun"], true);
     let deferred = run(dir.path(), &[args.as_slice(), &["--fail-open"]].concat());
     assert!(deferred.status.success(), "{:?}", deferred.stderr);
     let report: Value = serde_json::from_slice(&deferred.stdout).unwrap();
     assert_eq!(report["deferred"], true);
     assert_eq!(report["uploaded"], 0);
+    let unreachable = run(dir.path(), &args);
+    assert!(!unreachable.status.success());
+    let error = String::from_utf8_lossy(&unreachable.stderr);
+    assert!(error.contains("the server did not respond"), "{error}");
+    assert!(error.contains("re-run asrv push"), "{error}");
+    for stream in [
+        &unreachable.stdout,
+        &unreachable.stderr,
+        &deferred.stdout,
+        &deferred.stderr,
+    ] {
+        assert!(!String::from_utf8_lossy(stream).contains(secret));
+    }
     assert_eq!(
         fs::read_to_string(notes.join("clean.md")).unwrap(),
         "A searchable record"
@@ -265,30 +288,51 @@ fi
     let output: Value = serde_json::from_slice(&deferred.stdout).unwrap();
     assert!(output["deferred"].as_bool().unwrap());
 
-    let mut secret: serde_json::Map<String, Value> = serde_json::from_str(fixture).unwrap();
-    for key in ["entryId", "contentHash", "machineId", "id"] {
-        secret.remove(key);
-    }
-    secret.insert(
-        "text".into(),
-        serde_json::json!("TOKEN = fixture-secret-value"),
-    );
-    let id = asrv_server::ingest::amem_hash(&secret, false)[..32].to_owned();
-    secret.insert("id".into(), serde_json::json!(id));
-    let hash = asrv_server::ingest::amem_hash(&secret, true);
-    secret.insert("entryId".into(), serde_json::json!(id));
-    secret.insert("contentHash".into(), serde_json::json!(hash));
-    secret.insert("machineId".into(), secret["machine"].clone());
-    fs::write(
-        home.path().join("export"),
-        format!("{}\n{}\n", Value::Object(secret), trailer(false, 1)),
-    )
-    .unwrap();
+    let write_export = |key: &str, value: Value| {
+        let mut row: serde_json::Map<String, Value> = serde_json::from_str(fixture).unwrap();
+        for metadata in ["entryId", "contentHash", "machineId", "id"] {
+            row.remove(metadata);
+        }
+        row.insert(key.into(), value);
+        let id = asrv_server::ingest::amem_hash(&row, false)[..32].to_owned();
+        row.insert("id".into(), serde_json::json!(id));
+        let hash = asrv_server::ingest::amem_hash(&row, true);
+        row.insert("entryId".into(), serde_json::json!(id));
+        row.insert("contentHash".into(), serde_json::json!(hash));
+        row.insert("machineId".into(), row["machine"].clone());
+        fs::write(
+            home.path().join("export"),
+            format!("{}\n{}\n", Value::Object(row), trailer(false, 1)),
+        )
+        .unwrap();
+    };
+    let secret = "TOKEN = fixture-secret-value";
+    write_export("text", serde_json::json!(secret));
     let screened = invoke(home.path(), &["--endpoint", "http://127.0.0.1:1"]);
     assert!(screened.status.success(), "{:?}", screened.stderr);
     let output: Value = serde_json::from_slice(&screened.stdout).unwrap();
     assert_eq!(output["candidates"], 0);
     assert_eq!(output["uploaded"], 0);
     assert_eq!(output["droppedSecret"], 1);
-    assert!(!String::from_utf8_lossy(&screened.stdout).contains("fixture-secret-value"));
+    for stream in [&screened.stdout, &screened.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains(secret));
+    }
+
+    write_export("about", serde_json::json!(["path:restricted/fixture.md"]));
+    let policy = data.path().join("screening.json");
+    fs::write(&policy, r#"{"denyPaths":["restricted/fixture.md"]}"#).unwrap();
+    let denied = invoke(
+        home.path(),
+        &[
+            "--endpoint",
+            "http://127.0.0.1:1",
+            "--policy-file",
+            policy.to_str().unwrap(),
+        ],
+    );
+    assert!(denied.status.success(), "{:?}", denied.stderr);
+    let output: Value = serde_json::from_slice(&denied.stdout).unwrap();
+    assert_eq!(output["candidates"], 0);
+    assert_eq!(output["uploaded"], 0);
+    assert_eq!(output["droppedDenyPath"], 1);
 }
