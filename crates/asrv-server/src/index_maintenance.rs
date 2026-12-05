@@ -4,7 +4,7 @@ use asrv_storage::{
     AmemReconcile, AmemReconcileScope, IndexDelete, ProposalTarget, ReconcileConflict,
 };
 use axum::{
-    Json,
+    Extension, Json,
     extract::{State, rejection::JsonRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::{
+    auth::Authenticated,
     http::AppState,
     ingest::{MAX_INGEST_BYTES, load_screen_policy, valid_id, valid_project_id},
 };
@@ -50,8 +51,12 @@ fn valid_amem_scope(machine: &str, project: &str) -> bool {
 
 pub(crate) async fn delete_indexed(
     State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Authenticated>,
     input: Result<Json<IndexDelete>, JsonRejection>,
 ) -> Response {
+    if identity != Authenticated::Owner {
+        return error(StatusCode::FORBIDDEN, "owner_required");
+    }
     let request = match decode(input) {
         Ok(request) => request,
         Err(error) => return error.into_response(),
@@ -79,7 +84,13 @@ pub(crate) async fn delete_indexed(
     }
 }
 
-pub(crate) async fn rescreen(State(state): State<Arc<AppState>>) -> Response {
+pub(crate) async fn rescreen(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Authenticated>,
+) -> Response {
+    if identity != Authenticated::Owner {
+        return error(StatusCode::FORBIDDEN, "owner_required");
+    }
     let mut current_policy = Arc::clone(&state.screen_policy).write_owned().await;
     let result = tokio::task::spawn_blocking(move || {
         let policy = load_policy(&state.data_dir)?;
@@ -108,12 +119,16 @@ fn load_policy(data_dir: &Path) -> Result<asrv_index::ScreenPolicy, &'static str
 
 pub(crate) async fn begin(
     State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Authenticated>,
     input: Result<Json<AmemReconcileScope>, JsonRejection>,
 ) -> Response {
     let request = match decode(input) {
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
+    if !identity.can_reconcile(&request.machine_id) {
+        return error(StatusCode::FORBIDDEN, "reconcile_machine_forbidden");
+    }
     if !valid_amem_scope(&request.machine_id, &request.project_id) {
         return error(StatusCode::BAD_REQUEST, "invalid_amem_scope");
     }
@@ -131,12 +146,16 @@ pub(crate) async fn begin(
 
 pub(crate) async fn reconcile(
     State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Authenticated>,
     input: Result<Json<AmemReconcile>, JsonRejection>,
 ) -> Response {
     let request = match decode(input) {
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
+    if !identity.can_reconcile(&request.machine_id) {
+        return error(StatusCode::FORBIDDEN, "reconcile_machine_forbidden");
+    }
     if !valid_amem_scope(&request.machine_id, &request.project_id)
         || request.barrier < 1
         || request.entry_ids.len() > MAX_INGEST_BYTES / 32

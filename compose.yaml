@@ -6,6 +6,7 @@ x-asrv: &asrv
   environment:
     - ASRV_ACCESS_TEAM
     - ASRV_ACCESS_AUD
+    - ASRV_ACCESS_SUBJECTS
   volumes:
     - ${ASRV_DATA_DIR:-./data}:/data
   secrets:

@@ -62,8 +62,10 @@ fn token_create_keeps_the_raw_credential_in_the_requested_file() {
     let principal_text = fs::read_to_string(&principal_file).unwrap();
     let principal: Value = serde_json::from_str(&principal_text).unwrap();
     let token = fs::read_to_string(&token_file).unwrap();
-    assert_eq!(principal["keyId"], report["keyId"]);
-    assert_eq!(principal["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(principal["version"], 1);
+    assert_eq!(principal["keys"][0]["keyId"], report["keyId"]);
+    assert_eq!(principal["keys"][0]["label"], "owner");
+    assert_eq!(principal["keys"][0]["sha256"].as_str().unwrap().len(), 64);
     assert!(!principal_text.contains(token.trim()));
 
     #[cfg(unix)]
@@ -733,4 +735,155 @@ fn amem_reconciliation_requires_an_explicit_project() {
     );
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("--amem-project"));
+}
+
+#[test]
+fn access_service_token_uses_the_two_file_backed_headers() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    let data = tempdir().unwrap();
+    let id = data.path().join("service-id");
+    let secret = data.path().join("service-secret");
+    fs::write(&id, "fixture-client.access\n").unwrap();
+    fs::write(&secret, "fixture-header-secret\r\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (expected_request, body) in [
+            (
+                "GET /v1/health HTTP/1.1",
+                r#"{"ok":true,"version":"0.1.0","storage":"sqlite","schemaVersion":9}"#,
+            ),
+            (
+                "GET /v1/proposals?target=vmem&scope=vault&status=pending&limit=20 HTTP/1.1",
+                r#"{"items":[],"nextAfterId":null}"#,
+            ),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), expected_request);
+            let mut seen_id = false;
+            let mut seen_secret = false;
+            loop {
+                line.clear();
+                request.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("cf-access-client-id") {
+                    assert_eq!(value.trim(), "fixture-client.access");
+                    seen_id = true;
+                }
+                if name.eq_ignore_ascii_case("cf-access-client-secret") {
+                    assert_eq!(value.trim(), "fixture-header-secret");
+                    seen_secret = true;
+                }
+            }
+            assert!(seen_id && seen_secret);
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    let args = [
+        "--access-client-id-file",
+        id.to_str().unwrap(),
+        "--access-client-secret-file",
+        secret.to_str().unwrap(),
+    ];
+    let result = run(
+        data.path(),
+        &[&["health", "--endpoint", &endpoint, "--json"][..], &args].concat(),
+    );
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let list = run(
+        data.path(),
+        &[
+            &[
+                "proposals",
+                "list",
+                "--target",
+                "vmem",
+                "--scope",
+                "vault",
+                "--endpoint",
+                &endpoint,
+                "--json",
+            ][..],
+            &args,
+        ]
+        .concat(),
+    );
+    assert!(list.status.success(), "{:?}", list.stderr);
+    server.join().unwrap();
+    let cleartext = run(
+        data.path(),
+        &[&["status", "--endpoint", "http://example.test"][..], &args].concat(),
+    );
+    assert!(!cleartext.status.success());
+    assert!(
+        String::from_utf8_lossy(&cleartext.stderr).contains("plain HTTP is limited to loopback")
+    );
+    for output in [
+        &result.stdout,
+        &result.stderr,
+        &list.stdout,
+        &list.stderr,
+        &cleartext.stdout,
+        &cleartext.stderr,
+    ] {
+        assert!(!String::from_utf8_lossy(output).contains("fixture-header-secret"));
+    }
+}
+
+#[test]
+fn token_rotate_and_revoke_commands_keep_separate_keys() {
+    let dir = tempdir().unwrap();
+    let owner = dir.path().join("owner.token");
+    let machine = dir.path().join("machine.token");
+    let output = run(
+        dir.path(),
+        &[
+            "token",
+            "create",
+            "--out",
+            owner.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let output = run(
+        dir.path(),
+        &[
+            "token",
+            "rotate",
+            "--label",
+            "machine",
+            "--machine-id",
+            "fixture",
+            "--out",
+            machine.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let key: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(key.get("token").is_none());
+    let machine_before = fs::read(&machine).unwrap();
+    let key_id = key["keyId"].as_str().unwrap();
+    let output = run(
+        dir.path(),
+        &["token", "revoke", "--key-id", key_id, "--json"],
+    );
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(fs::read(&machine).unwrap(), machine_before);
+    assert!(owner.is_file());
 }

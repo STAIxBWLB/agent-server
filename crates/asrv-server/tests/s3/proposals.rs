@@ -70,7 +70,7 @@ async fn enrichment_proposals_page_and_ack_without_polluting_search() {
         load_embedding_config: asrv_providers::EmbeddingConfig::load,
         screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
         storage: Arc::clone(&storage),
-        bearer: Principal::load(dir.path()).unwrap(),
+
         access: None,
         started: Instant::now(),
     });

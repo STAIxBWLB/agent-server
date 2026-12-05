@@ -14,7 +14,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub use auth::{CreatedToken, create_token, read_token};
+pub use auth::{CreatedToken, create_token, read_token, revoke_token, rotate_token};
 pub use embed_worker::stage_embedding;
 pub use http::serve;
 pub use search::{DeltaResponse, SearchMode, SearchRequest, SearchScope};
@@ -42,9 +42,21 @@ pub enum ServerError {
     )]
     PrincipalMissing,
     #[error(
-        "A bearer principal already exists in this data directory. Choose a fresh data directory to create a new principal."
+        "A bearer principal already exists in this data directory. Use asrv token rotate to create a successor key."
     )]
     PrincipalExists,
+    #[error(
+        "Invalid key ID, label or machine ID. Use a 32-digit hex key ID, a nonempty label and a valid machine ID."
+    )]
+    PrincipalKeyInvalid,
+    #[error(
+        "The key ID is not registered. Check the ID returned when creating or rotating the key."
+    )]
+    PrincipalKeyMissing,
+    #[error(
+        "The bearer registry reached its key or byte limit. Revoke retired keys before rotating again."
+    )]
+    PrincipalKeyLimit,
     #[error("Cannot create the bearer principal. Check that the data directory is writable.")]
     PrincipalWrite,
     #[error(

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env::{self, VarError},
     time::{Duration, Instant},
 };
@@ -23,6 +23,7 @@ pub(crate) struct AccessVerifier {
     client: Client,
     endpoint: Url,
     validation: Validation,
+    subjects: Option<HashSet<String>>,
     cache: Mutex<Cache>,
 }
 
@@ -52,8 +53,15 @@ type Claims = serde_json::Map<String, serde_json::Value>;
 
 impl AccessVerifier {
     pub(crate) async fn from_env() -> Result<Option<Self>, ServerError> {
+        let subjects = match env::var("ASRV_ACCESS_SUBJECTS") {
+            Ok(raw) => Some(parse_subjects(&raw)?),
+            Err(VarError::NotPresent) => None,
+            Err(_) => return Err(ServerError::AccessConfiguration),
+        };
         let (team, audience) = match (env::var("ASRV_ACCESS_TEAM"), env::var("ASRV_ACCESS_AUD")) {
-            (Err(VarError::NotPresent), Err(VarError::NotPresent)) => return Ok(None),
+            (Err(VarError::NotPresent), Err(VarError::NotPresent)) if subjects.is_none() => {
+                return Ok(None);
+            }
             (Ok(team), Ok(audience)) => (team, audience),
             _ => return Err(ServerError::AccessConfiguration),
         };
@@ -73,7 +81,7 @@ impl AccessVerifier {
             .timeout(FETCH_TIMEOUT)
             .build()
             .map_err(|_| ServerError::AccessConfiguration)?;
-        Self::new(client, endpoint, &issuer, &audience)
+        Self::new(client, endpoint, &issuer, &audience, subjects)
             .await
             .map(Some)
     }
@@ -83,6 +91,7 @@ impl AccessVerifier {
         endpoint: Url,
         issuer: &str,
         audience: &str,
+        subjects: Option<HashSet<String>>,
     ) -> Result<Self, ServerError> {
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[issuer]);
@@ -97,6 +106,7 @@ impl AccessVerifier {
             client,
             endpoint,
             validation,
+            subjects,
             cache: Mutex::new(Cache {
                 keys,
                 expires: now + CACHE_TTL,
@@ -123,7 +133,7 @@ impl AccessVerifier {
         if now < cache.expires
             && let Some(key) = cache.keys.get(&kid)
         {
-            return decode::<Claims>(token, key, &self.validation).is_ok();
+            return self.verifies_claims(token, key);
         }
         if now < cache.next_refresh {
             return false;
@@ -137,8 +147,42 @@ impl AccessVerifier {
         cache
             .keys
             .get(&kid)
-            .is_some_and(|key| decode::<Claims>(token, key, &self.validation).is_ok())
+            .is_some_and(|key| self.verifies_claims(token, key))
     }
+    fn verifies_claims(&self, token: &str, key: &DecodingKey) -> bool {
+        let Ok(decoded) = decode::<Claims>(token, key, &self.validation) else {
+            return false;
+        };
+        let Some(subjects) = &self.subjects else {
+            return true;
+        };
+        // Cloudflare service tokens use an empty sub and sign the client ID in common_name.
+        // Never use a client-provided header, or fall back to a second identity claim.
+        let claim = match decoded.claims.get("sub").and_then(|value| value.as_str()) {
+            Some("") => decoded.claims.get("common_name"),
+            Some(_) => decoded.claims.get("email"),
+            None => return false,
+        };
+        claim
+            .and_then(|value| value.as_str())
+            .is_some_and(|value| subjects.contains(value))
+    }
+}
+
+fn parse_subjects(raw: &str) -> Result<HashSet<String>, ServerError> {
+    let mut subjects = HashSet::new();
+    for subject in raw.split(',').map(str::trim) {
+        if subject.is_empty()
+            || subject.len() > 256
+            || !subject.bytes().all(|byte| byte.is_ascii_graphic())
+            || !(subject.contains('@') || subject.ends_with(".access"))
+            || subjects.len() >= 128
+        {
+            return Err(ServerError::AccessConfiguration);
+        }
+        subjects.insert(subject.to_owned());
+    }
+    Ok(subjects)
 }
 
 fn team_issuer(team: &str) -> Option<String> {
@@ -260,6 +304,7 @@ mod tests {
             Url::parse(&endpoint).unwrap(),
             "https://fixture-team.cloudflareaccess.com",
             "fixture-audience",
+            None,
         )
         .await
         .unwrap();
@@ -268,6 +313,46 @@ mod tests {
         for name in ["wrong_audience", "wrong_issuer", "expired", "unknown_key"] {
             assert!(
                 !verifier.verifies(tokens[name].as_str().unwrap()).await,
+                "{name}"
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn access_allowlist_uses_only_the_verified_identity_claim() {
+        use axum::{Json, Router, routing::get};
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/access-subjects.json")).unwrap();
+        let jwks = fixture["jwks"].clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/certs", listener.local_addr().unwrap());
+        let app = Router::new().route("/certs", get(move || async { Json(jwks) }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let verifier = AccessVerifier::new(
+            Client::builder()
+                .no_proxy()
+                .timeout(FETCH_TIMEOUT)
+                .build()
+                .unwrap(),
+            Url::parse(&endpoint).unwrap(),
+            "https://fixture-team.cloudflareaccess.com",
+            "fixture-audience",
+            Some(parse_subjects("allowed@example.test,fixture-client.access").unwrap()),
+        )
+        .await
+        .unwrap();
+        for (name, accepted) in [
+            ("allowed_email", true),
+            ("other_email", false),
+            ("allowed_service", true),
+            ("other_service", false),
+        ] {
+            assert_eq!(
+                verifier
+                    .verifies(fixture["tokens"][name].as_str().unwrap())
+                    .await,
+                accepted,
                 "{name}"
             );
         }
