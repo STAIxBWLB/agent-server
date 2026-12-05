@@ -70,6 +70,9 @@ pub(super) async fn run(command: &ExportCommand) -> Result<(), Failure> {
     if !ProposalTarget::Vmem.valid_scope(&command.vault) {
         return Err(invalid("invalid --vault ID"));
     }
+    if command.out.as_os_str() != "-" {
+        require_empty_output(&command.out)?;
+    }
     let client = ApiClient::new(&command.connection)?;
     let mut url = client.url("/v1/proposals")?;
     url.query_pairs_mut()
@@ -207,6 +210,26 @@ impl Export {
     }
 }
 
+fn require_empty_output(path: &std::path::Path) -> Result<(), Failure> {
+    let refusal = |cause| {
+        Failure::new(
+            "could not export vmem proposals",
+            cause,
+            "Choose a new or empty --out directory.",
+        )
+    };
+    match fs::read_dir(path) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                return Err(refusal("the --out directory is not empty"));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(refusal("the --out directory could not be read")),
+    }
+}
+
 fn write(
     command: &ExportCommand,
     export: &Export,
@@ -225,6 +248,7 @@ fn write(
     directory
         .create(&command.out)
         .map_err(|_| invalid("could not create the export directory"))?;
+    require_empty_output(&command.out)?;
     for (name, value) in files {
         let mut file = tempfile::NamedTempFile::new_in(&command.out)
             .map_err(|_| invalid("could not create an export file"))?;

@@ -179,7 +179,16 @@ pub trait StorageBackend: Send + Sync {
     /// Return the durable job ID, including on repeated submissions of the same key.
     fn enqueue_job(&self, job: NewJob<'_>, now: i64) -> Result<i64>;
     /// Lease the next eligible job using Unix-second timestamps.
-    fn lease_next_job(&self, now: i64, lease_for: Duration) -> Result<Option<JobLease>>;
+    fn lease_next_job(&self, now: i64, lease_for: Duration) -> Result<Option<JobLease>> {
+        self.lease_worker_job(now, lease_for, true)
+    }
+    /// Prefer ready embedding work. Skip enrichment while its provider is unavailable.
+    fn lease_worker_job(
+        &self,
+        now: i64,
+        lease_for: Duration,
+        allow_vmem: bool,
+    ) -> Result<Option<JobLease>>;
     /// Return false if this lease has expired or been superseded.
     fn complete_job(&self, lease: &JobLease, now: i64) -> Result<bool>;
     /// Return false if this lease has expired or been superseded.

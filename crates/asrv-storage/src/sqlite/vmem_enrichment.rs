@@ -19,36 +19,81 @@ ALTER TABLE vector_deltas ADD COLUMN created_at INTEGER;
 ALTER TABLE vector_deltas ADD COLUMN upstream_model TEXT;
 ";
 
+const DEAD_JOB_COOLDOWN_SECONDS: i64 = 300;
+
+struct Candidate {
+    vault: String,
+    stem: String,
+    sha: String,
+    privacy: String,
+    predecessor: Option<i64>,
+}
+
+fn has_backlog(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM vmem_enrichment_jobs e JOIN jobs j ON j.id=e.job_id
+            WHERE j.state IN ('queued', 'leased', 'failed'))",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn candidates(
+    db: &Connection,
+    recipe: &VmemEnrichmentRecipe<'_>,
+    now: i64,
+) -> Result<Vec<Candidate>> {
+    let mut statement = db.prepare(
+        "SELECT n.vault_id, n.stem, n.content_sha256, n.privacy_tier, e.job_id
+         FROM vmem_notes n
+         LEFT JOIN vmem_enrichment_jobs e ON e.recipe=?1 AND e.vault_id=n.vault_id
+           AND e.stem=n.stem AND e.content_sha256=n.content_sha256 AND e.privacy_tier=n.privacy_tier
+         LEFT JOIN jobs j ON j.id=e.job_id
+         WHERE e.job_id IS NULL OR (j.state='dead_letter' AND j.available_at<=?2)
+         ORDER BY n.id LIMIT 32",
+    )?;
+    Ok(statement
+        .query_map(
+            params![
+                recipe.fingerprint,
+                now.saturating_sub(DEAD_JOB_COOLDOWN_SECONDS)
+            ],
+            |row| {
+                Ok(Candidate {
+                    vault: row.get(0)?,
+                    stem: row.get(1)?,
+                    sha: row.get(2)?,
+                    privacy: row.get(3)?,
+                    predecessor: row.get(4)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 pub(super) fn queue(
     db: &mut Connection,
     recipe: &VmemEnrichmentRecipe<'_>,
     now: i64,
 ) -> Result<()> {
+    if has_backlog(db)? || candidates(db, recipe, now)?.is_empty() {
+        return Ok(());
+    }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let candidates = {
-        let mut statement = tx.prepare(
-            "SELECT n.vault_id, n.stem, n.content_sha256, n.privacy_tier
-             FROM vmem_notes n
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM vmem_enrichment_jobs e WHERE e.recipe=?1 AND e.vault_id=n.vault_id
-                 AND e.stem=n.stem AND e.content_sha256=n.content_sha256 AND e.privacy_tier=n.privacy_tier
-             )
-             ORDER BY n.id LIMIT 32",
-        )?;
-        statement
-            .query_map([recipe.fingerprint], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for (vault, stem, sha, privacy) in candidates {
-        // A serialized tuple distinguishes every scope and identity without delimiter ambiguity.
-        let key = serde_json::to_string(&(
+    if has_backlog(&tx)? {
+        return Ok(());
+    }
+    for Candidate {
+        vault,
+        stem,
+        sha,
+        privacy,
+        predecessor,
+    } in candidates(&tx, recipe, now)?
+    {
+        // A retry has a new job and lease identity; historical usage remains attached
+        // to its original job. Preserve the original dedupe key for first attempts.
+        let mut key = serde_json::to_string(&(
             VMEM_ENRICH,
             recipe.fingerprint,
             &vault,
@@ -56,6 +101,9 @@ pub(super) fn queue(
             &sha,
             &privacy,
         ))?;
+        if let Some(predecessor) = predecessor {
+            key.push_str(&format!(":{predecessor}"));
+        }
         let id: i64 = tx.query_row(
             "INSERT INTO jobs(dedupe_key,kind,state,available_at,max_attempts)
              VALUES (?1,?2,'queued',?3,3) RETURNING id",
@@ -63,7 +111,9 @@ pub(super) fn queue(
             |row| row.get(0),
         )?;
         tx.execute(
-            "INSERT INTO vmem_enrichment_jobs VALUES (?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO vmem_enrichment_jobs VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(recipe, vault_id, stem, content_sha256, privacy_tier)
+             DO UPDATE SET job_id=excluded.job_id",
             params![id, recipe.fingerprint, vault, stem, sha, privacy],
         )?;
     }
@@ -157,4 +207,130 @@ pub(super) fn finish(
     }
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        EMBED_BATCH, IndexItem, ItemKey, ItemScope, JobErrorClass, NewJob, SqliteStorageBackend,
+        StorageBackend,
+    };
+    use std::time::Duration;
+
+    const LEASE: Duration = Duration::from_secs(30);
+
+    fn seed(storage: &SqliteStorageBackend, stem: &str) {
+        storage
+            .upsert_items(&[IndexItem {
+                key: &ItemKey {
+                    scope: ItemScope::Vmem,
+                    scope_id: "vault".into(),
+                    item_id: stem.into(),
+                },
+                machine_id: "fixture",
+                session_id: None,
+                content_sha256: &"a".repeat(64),
+                body: "fixture",
+                privacy_tier: PrivacyTier::Standard,
+            }])
+            .unwrap();
+    }
+
+    #[test]
+    fn dead_revision_requeues_after_cooldown_with_a_new_lease_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = SqliteStorageBackend::open(dir.path()).unwrap();
+        let recipe = VmemEnrichmentRecipe {
+            fingerprint: "fixture",
+        };
+        seed(&storage, "source");
+        storage.queue_vmem_enrichment(&recipe, 100).unwrap();
+        let mut previous = None;
+        for (attempt, time) in [(1, 100), (2, 102), (3, 106)] {
+            let lease = storage.lease_next_job(time, LEASE).unwrap().unwrap();
+            assert_eq!(lease.attempt, attempt);
+            if let Some(id) = previous {
+                assert_eq!(lease.id, id);
+            }
+            previous = Some(lease.id);
+            assert!(
+                storage
+                    .fail_job(&lease, time, JobErrorClass::Transient)
+                    .unwrap()
+            );
+        }
+        assert_eq!(storage.list_dead_letter_jobs(10).unwrap().len(), 1);
+        let ready_at = 114 + DEAD_JOB_COOLDOWN_SECONDS;
+        storage
+            .queue_vmem_enrichment(&recipe, ready_at - 1)
+            .unwrap();
+        assert!(
+            storage
+                .lease_next_job(ready_at - 1, LEASE)
+                .unwrap()
+                .is_none()
+        );
+        storage.queue_vmem_enrichment(&recipe, ready_at).unwrap();
+        let retry = storage.lease_next_job(ready_at, LEASE).unwrap().unwrap();
+        assert_ne!(Some(retry.id), previous);
+        assert_eq!(retry.attempt, 1);
+        assert_eq!(
+            storage
+                .vmem_enrichment_input(&retry, ready_at)
+                .unwrap()
+                .unwrap()
+                .stem,
+            "source"
+        );
+        assert_eq!(
+            storage.list_dead_letter_jobs(10).unwrap()[0].id,
+            previous.unwrap()
+        );
+    }
+
+    #[test]
+    fn worker_skips_enrichment_without_a_provider_and_prefers_later_embedding_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = SqliteStorageBackend::open(dir.path()).unwrap();
+        let recipe = VmemEnrichmentRecipe {
+            fingerprint: "fixture",
+        };
+        seed(&storage, "first");
+        storage.queue_vmem_enrichment(&recipe, 100).unwrap();
+        seed(&storage, "second");
+        storage.queue_vmem_enrichment(&recipe, 101).unwrap();
+        assert_eq!(storage.stats().unwrap().jobs.queued, 1);
+
+        for time in 101..105 {
+            assert!(
+                storage
+                    .lease_worker_job(time, LEASE, false)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let embedding_id = storage
+            .enqueue_job(
+                NewJob {
+                    dedupe_key: "embedding",
+                    kind: EMBED_BATCH,
+                    max_attempts: 3,
+                },
+                105,
+            )
+            .unwrap();
+        let embedding = storage.lease_worker_job(105, LEASE, true).unwrap().unwrap();
+        assert_eq!(embedding.id, embedding_id);
+        assert!(storage.complete_job(&embedding, 105).unwrap());
+
+        let enrichment = storage.lease_worker_job(106, LEASE, true).unwrap().unwrap();
+        assert_eq!(enrichment.kind, VMEM_ENRICH);
+        assert_eq!(enrichment.attempt, 1);
+        storage
+            .finish_vmem_enrichment(&enrichment, &[], 106)
+            .unwrap();
+        storage.queue_vmem_enrichment(&recipe, 107).unwrap();
+        assert_eq!(storage.stats().unwrap().jobs.queued, 1);
+    }
 }

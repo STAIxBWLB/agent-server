@@ -418,7 +418,12 @@ impl StorageBackend for SqliteStorageBackend {
         Ok(id)
     }
 
-    fn lease_next_job(&self, now: i64, lease_for: Duration) -> Result<Option<JobLease>> {
+    fn lease_worker_job(
+        &self,
+        now: i64,
+        lease_for: Duration,
+        allow_vmem: bool,
+    ) -> Result<Option<JobLease>> {
         let seconds = i64::try_from(lease_for.as_secs())?;
         if seconds == 0 || lease_for.subsec_nanos() != 0 {
             return Err(io::Error::new(
@@ -448,9 +453,16 @@ impl StorageBackend for SqliteStorageBackend {
                 "UPDATE jobs SET state = 'leased', attempts = attempts + 1, leased_until = ?2
                  WHERE id = (
                     SELECT id FROM jobs WHERE state IN ('queued', 'failed') AND available_at <= ?1
-                    ORDER BY available_at, id LIMIT 1
+                    AND (?3 OR kind <> ?4)
+                    ORDER BY (kind = ?5) DESC, available_at, id LIMIT 1
                  ) RETURNING id, kind, attempts",
-                params![now, expires],
+                params![
+                    now,
+                    expires,
+                    allow_vmem,
+                    crate::VMEM_ENRICH,
+                    crate::EMBED_BATCH
+                ],
                 |row| {
                     Ok(JobLease {
                         id: row.get(0)?,

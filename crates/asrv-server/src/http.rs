@@ -267,15 +267,16 @@ async fn work_loop(storage: Arc<dyn StorageBackend>, data_dir: PathBuf) {
         let worker_storage = Arc::clone(&storage);
         let enricher = tokio::task::spawn_blocking(move || {
             let worker = crate::enrichment::vmem_enrich::VmemEnricher::load(&worker_dir).ok()??;
-            worker.queue(worker_storage.as_ref()).ok()?;
+            let _ = worker.queue(worker_storage.as_ref());
             Some(worker)
         })
         .await
         .ok()
         .flatten();
+        let allow_vmem = enricher.is_some();
         let Ok(Some(job)) = tokio::task::spawn_blocking(move || {
             read_storage
-                .lease_next_job(crate::unix_seconds().ok()?, JOB_LEASE)
+                .lease_worker_job(crate::unix_seconds().ok()?, JOB_LEASE, allow_vmem)
                 .ok()
                 .flatten()
         })
@@ -295,12 +296,10 @@ async fn work_loop(storage: Arc<dyn StorageBackend>, data_dir: PathBuf) {
                 Err(error) => crate::embed_worker::failure_class(&error),
             }
         } else if job.kind == asrv_storage::VMEM_ENRICH {
-            match enricher {
-                Some(worker) => match worker.run(&storage, job.clone()).await {
-                    Ok(()) => continue,
-                    Err(_) => JobErrorClass::Transient,
-                },
-                None => JobErrorClass::Transient,
+            let worker = enricher.expect("enrichment leases require a loaded enricher");
+            match worker.run(&storage, job.clone()).await {
+                Ok(()) => continue,
+                Err(_) => JobErrorClass::Transient,
             }
         } else {
             JobErrorClass::UnsupportedKind

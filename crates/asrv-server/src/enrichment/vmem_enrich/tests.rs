@@ -148,6 +148,11 @@ async fn quote_verification_and_same_vault_links_precede_proposal_creation() {
         .await
         .unwrap();
     assert!(fixture.pending().is_empty());
+    let unrelated = fixture.next().unwrap();
+    fixture
+        .storage
+        .finish_vmem_enrichment(&unrelated, &[], now().unwrap())
+        .unwrap();
 
     let target_sha = fixture.seed("vault", "target", "Related note.", PrivacyTier::Standard);
     let worker = fixture.config(true, "2");
