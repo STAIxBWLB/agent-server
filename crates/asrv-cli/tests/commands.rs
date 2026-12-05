@@ -470,3 +470,248 @@ fn proposals_export_refuses_nonempty_destination_before_connecting() {
     assert_eq!(fs::read_to_string(existing).unwrap(), "existing export");
     assert_eq!(fs::read_dir(out).unwrap().count(), 1);
 }
+
+#[test]
+fn reviewed_assertion_export_refuses_whole_batch_and_ack_leaves_pending() {
+    use asrv_storage::{
+        IndexItem, ItemKey, ItemScope, NewProposal, PrivacyTier, ProposalQuery, ProposalStatus,
+        ProposalTarget,
+    };
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        sync::Arc,
+        time::Duration,
+    };
+
+    let data = tempdir().unwrap();
+    let out = tempdir().unwrap();
+    let storage = Arc::new(asrv_storage::SqliteStorageBackend::open(data.path()).unwrap());
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/vault-mem-v0.22.1-fact.json")).unwrap();
+    let hash = fixture["fact"]["contentHash"].as_str().unwrap();
+    let key = ItemKey {
+        scope: ItemScope::Vmem,
+        scope_id: "fixture".into(),
+        item_id: "alpha".into(),
+    };
+    storage
+        .upsert_items(&[IndexItem {
+            key: &key,
+            machine_id: "fixture",
+            session_id: None,
+            content_sha256: hash,
+            body: fixture["note"].as_str().unwrap(),
+            privacy_tier: PrivacyTier::Private,
+        }])
+        .unwrap();
+    let draft = |vault, hash| {
+        serde_json::from_value::<NewProposal>(json!({
+            "target":"vmem","scope":vault,"kind":"assertion","expectedSha":hash,
+            "producer":{"provider":"fixture","model":"served-model","version":"1",
+                "promptSha256":"a".repeat(64),"createdAt":"2026-01-02T03:04:05.000Z"},
+            "sourceRefs":[{"kind":"vmem","id":"alpha","sha256":hash}],
+            "payload":{"subject":"s:alpha","relation":"status","value":"active",
+                "validFrom":"2026-01","evidenceQuote":"The project is active.","expectedSha":hash},
+        }))
+        .unwrap()
+    };
+    let id = storage.insert_proposal(&draft("fixture", hash)).unwrap();
+    let wrong = storage.insert_proposal(&draft("other", hash)).unwrap();
+    let stale = storage
+        .insert_proposal(&draft("fixture", &"b".repeat(64)))
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server_storage = Arc::clone(&storage);
+    let server = std::thread::spawn(move || {
+        for _ in 0..6 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            let first_line = std::mem::take(&mut line);
+            let mut length = 0;
+            loop {
+                line.clear();
+                request.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line.is_empty());
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; length];
+            request.read_exact(&mut bytes).unwrap();
+            let value = if first_line.starts_with("POST ") {
+                assert_eq!(
+                    first_line.trim_end(),
+                    format!("POST /v1/proposals/{id}/ack HTTP/1.1")
+                );
+                let input: asrv_storage::ProposalAck = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(input.status, ProposalStatus::Applied);
+                assert_eq!(input.local_receipt_id.as_deref(), Some("receipt-1"));
+                serde_json::to_value(server_storage.ack_proposal(id, &input).unwrap()).unwrap()
+            } else {
+                assert!(
+                    first_line
+                        .starts_with("GET /v1/proposals?target=vmem&scope=fixture&status=pending&")
+                );
+                let page = server_storage
+                    .list_proposals(&ProposalQuery {
+                        target: ProposalTarget::Vmem,
+                        scope: "fixture".into(),
+                        status: ProposalStatus::Pending,
+                        after_id: 0,
+                        limit: 50,
+                    })
+                    .unwrap();
+                serde_json::to_value(page).unwrap()
+            };
+            let body = value.to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+
+    let id_arg = id.to_string();
+    let wrong_arg = wrong.to_string();
+    let stale_arg = stale.to_string();
+    let export = |destination, extra: &[&str]| {
+        let mut args = vec![
+            "proposals",
+            "export",
+            "--target",
+            "vmem",
+            "--vault",
+            "fixture",
+            "--out",
+            destination,
+            "--endpoint",
+            &endpoint,
+        ];
+        args.extend_from_slice(extra);
+        run(data.path(), &args)
+    };
+
+    let invalid_prefix = run(
+        data.path(),
+        &[
+            "proposals",
+            "export",
+            "--target",
+            "vmem",
+            "--vault",
+            "fixture",
+            "--out",
+            out.path().to_str().unwrap(),
+            "--assertion",
+            &id_arg,
+            "--evidence-prefix",
+            "../vault",
+            "--endpoint",
+            "invalid",
+        ],
+    );
+    assert!(!invalid_prefix.status.success());
+    assert!(String::from_utf8_lossy(&invalid_prefix.stderr).contains("invalid --evidence-prefix"));
+    let unnamed = export("-", &[]);
+    assert!(unnamed.status.success(), "{:?}", unnamed.stderr);
+    let bundle: Value = serde_json::from_slice(&unnamed.stdout).unwrap();
+    assert_eq!(bundle["skippedAssertions"], 1);
+    assert_eq!(bundle["intake"], json!([]));
+
+    let wrong_vault = export(
+        out.path().to_str().unwrap(),
+        &[
+            "--assertion",
+            &id_arg,
+            "--assertion",
+            &wrong_arg,
+            "--evidence-prefix",
+            "vault",
+        ],
+    );
+    assert!(!wrong_vault.status.success());
+    assert!(
+        String::from_utf8_lossy(&wrong_vault.stderr).contains("not pending in the requested vault")
+    );
+    assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+
+    let stale_run = export(
+        out.path().to_str().unwrap(),
+        &["--assertion", &stale_arg, "--evidence-prefix", "vault"],
+    );
+    assert!(!stale_run.status.success());
+    assert!(String::from_utf8_lossy(&stale_run.stderr).contains("assertion is stale"));
+    assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+
+    let selected = export(
+        out.path().to_str().unwrap(),
+        &[
+            "--assertion",
+            &id_arg,
+            "--declare",
+            "s:alpha",
+            "--evidence-prefix",
+            "vault",
+        ],
+    );
+    assert!(selected.status.success(), "{:?}", selected.stderr);
+    let fact: Value = serde_json::from_slice(
+        &fs::read(out.path().join(format!("proposal-{id}-fact.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fact, fixture["fact"]);
+
+    let ack = run(
+        data.path(),
+        &[
+            "proposals",
+            "ack",
+            &id_arg,
+            "--status",
+            "applied",
+            "--receipt",
+            "receipt-1",
+            "--endpoint",
+            &endpoint,
+            "--json",
+        ],
+    );
+    assert!(ack.status.success(), "{:?}", ack.stderr);
+    let ack: Value = serde_json::from_slice(&ack.stdout).unwrap();
+    assert_eq!(ack["status"], "applied");
+    let list = run(
+        data.path(),
+        &[
+            "proposals",
+            "list",
+            "--target",
+            "vmem",
+            "--scope",
+            "fixture",
+            "--endpoint",
+            &endpoint,
+            "--json",
+        ],
+    );
+    assert!(list.status.success(), "{:?}", list.stderr);
+    let page: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert!(
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["id"] != id)
+    );
+    server.join().unwrap();
+}

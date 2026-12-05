@@ -1,7 +1,8 @@
-use std::{fs, io::Write, path::PathBuf};
+use std::{collections::BTreeSet, fs, io::Write, path::PathBuf};
 
 use asrv_storage::{
     ProposalKind, ProposalProducer, ProposalSourceRef, ProposalStatus, ProposalTarget,
+    VmemAssertion,
 };
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,15 @@ pub struct ExportCommand {
     vault: String,
     #[arg(long)]
     out: PathBuf,
+    /// Export a reviewed pending assertion by proposal ID. Repeat for each selected assertion.
+    #[arg(long, requires = "evidence_prefix", value_parser = clap::value_parser!(i64).range(1..))]
+    assertion: Vec<i64>,
+    /// Workspace-relative vault directory for evidence paths.
+    #[arg(long, requires = "assertion")]
+    evidence_prefix: Option<String>,
+    /// Declare a subject that does not exist in the vault journal. Repeat for each new subject.
+    #[arg(long, requires = "assertion")]
+    declare: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +80,27 @@ pub(super) async fn run(command: &ExportCommand) -> Result<(), Failure> {
     if !ProposalTarget::Vmem.valid_scope(&command.vault) {
         return Err(invalid("invalid --vault ID"));
     }
+    let prefix = command.evidence_prefix.as_deref().unwrap_or_default();
+    if !command.assertion.is_empty() && !valid_evidence_prefix(prefix) {
+        return Err(Failure::new(
+            "could not export vmem proposals",
+            "invalid --evidence-prefix",
+            "Pass a workspace-relative vault directory without absolute paths, dot segments or the reserved leading work/ alias.",
+        ));
+    }
+    if command
+        .declare
+        .iter()
+        .any(|subject| !VmemAssertion::valid_subject(subject))
+    {
+        return Err(Failure::new(
+            "could not export vmem proposals",
+            "invalid --declare subject",
+            "Use a subject such as s:example with the lowercase assertion ID syntax.",
+        ));
+    }
+    let mut assertions: BTreeSet<_> = command.assertion.iter().copied().collect();
+    let mut declarations: BTreeSet<_> = command.declare.iter().cloned().collect();
     if command.out.as_os_str() != "-" {
         require_empty_output(&command.out)?;
     }
@@ -98,13 +129,25 @@ pub(super) async fn run(command: &ExportCommand) -> Result<(), Failure> {
                 return Err(invalid("proposal page is out of order"));
             }
             after_id = proposal.id;
-            let Some((suffix, value)) = export.add(&command.vault, proposal)? else {
+            let (suffix, value) = if assertions.remove(&after_id) {
+                (
+                    "fact",
+                    export.add_fact(&command.vault, proposal, prefix, &mut declarations)?,
+                )
+            } else if let Some(result) = export.add(&command.vault, proposal)? {
+                result
+            } else {
                 continue;
             };
             files.push((format!("proposal-{after_id}-{suffix}.json"), value));
         }
         match page.next_after_id {
-            None => return write(command, &export, files),
+            None if assertions.is_empty() => return write(command, &export, files),
+            None => {
+                return Err(invalid(
+                    "a named assertion is not pending in the requested vault",
+                ));
+            }
             Some(next) if next == after_id && next > previous => {}
             _ => return Err(invalid("proposal pagination cursor is invalid")),
         }
@@ -115,6 +158,87 @@ pub(super) async fn run(command: &ExportCommand) -> Result<(), Failure> {
 }
 
 impl Export {
+    fn add_fact(
+        &mut self,
+        vault: &str,
+        proposal: Proposal,
+        prefix: &str,
+        declarations: &mut BTreeSet<String>,
+    ) -> Result<Value, Failure> {
+        if proposal.scope != vault
+            || proposal.target != ProposalTarget::Vmem
+            || proposal.origin != "model-derived"
+            || proposal.kind != ProposalKind::Assertion
+        {
+            return Err(invalid(
+                "a named proposal is not an assertion of the requested vault",
+            ));
+        }
+        if proposal.status != ProposalStatus::Pending {
+            return Err(invalid("a named assertion is stale or no longer pending"));
+        }
+        let sha = proposal
+            .expected_sha
+            .as_deref()
+            .filter(|sha| valid_sha(sha))
+            .ok_or_else(|| invalid("assertion has no valid expectedSha"))?;
+        let source = proposal
+            .source_refs
+            .first()
+            .filter(|source| source.kind == ProposalTarget::Vmem && source.sha256 == sha)
+            .ok_or_else(|| invalid("assertion has no bound vault source"))?;
+        let path =
+            intake_path(&source.id).ok_or_else(|| invalid("assertion source path is invalid"))?;
+        let evidence_source = format!("{prefix}/{path}");
+        if evidence_source.len() > 512 {
+            return Err(invalid(
+                "assertion evidence source exceeds the vault-mem limit",
+            ));
+        }
+        let assertion: VmemAssertion = serde_json::from_value(proposal.payload)
+            .map_err(|_| invalid("assertion payload fields are invalid"))?;
+        if assertion.expected_sha != sha {
+            return Err(invalid(
+                "assertion payload hash does not match its source binding",
+            ));
+        }
+        if !assertion.validate() {
+            return Err(invalid(
+                "assertion subject, relation, value, date or quote is invalid",
+            ));
+        }
+        let from = assertion
+            .valid_from
+            .as_deref()
+            .ok_or_else(|| invalid("assertion is missing validFrom"))?;
+        let producer = proposal.producer;
+        if !valid_producer(&producer.model, &producer.version)
+            || producer.model.len() > 200
+            || !valid_timestamp(&producer.created_at)
+        {
+            return Err(invalid(
+                "assertion provenance cannot be used for vmem intake",
+            ));
+        }
+        let mut ops = Vec::new();
+        if declarations.remove(&assertion.subject) {
+            ops.push(json!({"op":"declare","subject":assertion.subject}));
+        }
+        // The pinned consumer resolves this workspace-relative path and rechecks the quote.
+        ops.push(json!({
+            "op":"assert","subject":assertion.subject,"relation":assertion.relation,
+            "value":assertion.value,"kind":"state","from":from,"to":"open",
+            "evidence":[{"source":evidence_source,"sha256":sha,"quote":assertion.evidence_quote}],
+        }));
+        let fact = json!({
+            "vault":vault,"path":path,"contentHash":sha,"kind":"fact",
+            "producer":{"skill":"asrv-vmem-enrich","version":producer.version,"model":producer.model},
+            "createdAt":producer.created_at,"value":ops,
+        });
+        self.intake.push(fact.clone());
+        Ok(fact)
+    }
+
     fn add(
         &mut self,
         vault: &str,
@@ -208,6 +332,21 @@ impl Export {
         output.push(value.clone());
         Ok(Some((suffix, value)))
     }
+}
+
+fn valid_evidence_prefix(value: &str) -> bool {
+    // v0.22.1 strips a leading "work/" alias and interprets a leading scheme
+    // as an external reference. Accept only paths the evidence parser preserves.
+    let Some(first) = value.split('/').next() else {
+        return false;
+    };
+    value.len() <= 512
+        && first != "work"
+        && !first.contains(':')
+        && value == value.trim()
+        && !value.contains('\\')
+        && !value.chars().any(char::is_control)
+        && !value.split('/').any(|part| matches!(part, "" | "." | ".."))
 }
 
 fn require_empty_output(path: &std::path::Path) -> Result<(), Failure> {
@@ -354,5 +493,123 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(operation, fixture["operation"]);
+    }
+}
+
+#[cfg(test)]
+mod fact_tests {
+    use super::*;
+
+    fn fixture() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../tests/fixtures/vault-mem-v0.22.1-fact.json"
+        ))
+        .unwrap()
+    }
+
+    fn candidate(fact: &Value) -> Value {
+        let sha = &fact["contentHash"];
+        json!({
+            "id":7,"target":"vmem","scope":"fixture","kind":"assertion","status":"pending",
+            "origin":"model-derived","expectedSha":sha,
+            "producer":{"provider":"fixture","model":fact["producer"]["model"],"version":"1",
+                "promptSha256":"a".repeat(64),"createdAt":fact["createdAt"]},
+            "sourceRefs":[{"kind":"vmem","id":"alpha","sha256":sha}],
+            "payload":{"subject":"s:alpha","relation":"status","value":"active",
+                "validFrom":"2026-01","evidenceQuote":"The project is active.","expectedSha":sha},
+        })
+    }
+
+    #[test]
+    fn reviewed_fact_matches_pinned_vmem_intake_fixture() {
+        let fixture = fixture();
+        let fact = &fixture["fact"];
+        let mut export = Export::default();
+        let proposal = || serde_json::from_value(candidate(fact)).unwrap();
+        assert!(
+            export
+                .add("fixture", proposal())
+                .unwrap_or_else(|e| panic!("{}", e.why))
+                .is_none()
+        );
+        assert_eq!(export.skipped_assertions, 1);
+        assert!(export.intake.is_empty());
+
+        let mut declare = BTreeSet::from(["s:alpha".into()]);
+        let selected = export
+            .add_fact("fixture", proposal(), "vault", &mut declare)
+            .unwrap_or_else(|e| panic!("{}", e.why));
+        assert_eq!(&selected, fact);
+        assert_eq!(fixture["evidenceStatus"], "verified");
+        assert_eq!(export.intake.as_slice(), std::slice::from_ref(fact));
+        assert!(declare.is_empty());
+        let without_declare = export
+            .add_fact("fixture", proposal(), "vault", &mut declare)
+            .unwrap_or_else(|e| panic!("{}", e.why));
+        assert_eq!(without_declare["value"], json!([fact["value"][1]]));
+    }
+
+    #[test]
+    fn reviewed_fact_rejects_wrong_vault_stale_and_legacy_invalid_fields() {
+        let fixture = fixture();
+        let base = candidate(&fixture["fact"]);
+        for (field, value) in [
+            ("subject", json!("alpha")),
+            ("relation", json!("status.invalid")),
+            ("validFrom", json!("2026-02-29")),
+            ("validFrom", Value::Null),
+            ("evidenceQuote", json!("")),
+            ("evidenceQuote", json!("x".repeat(2049))),
+            ("expectedSha", json!("d".repeat(64))),
+        ] {
+            let mut proposal = base.clone();
+            proposal["payload"][field] = value;
+            let mut export = Export::default();
+            assert!(
+                export
+                    .add_fact(
+                        "fixture",
+                        serde_json::from_value(proposal).unwrap(),
+                        "vault",
+                        &mut BTreeSet::new()
+                    )
+                    .is_err(),
+                "{field}"
+            );
+            assert!(export.intake.is_empty());
+        }
+        for (field, value) in [("scope", "wrong"), ("status", "stale"), ("kind", "summary")] {
+            let mut proposal = base.clone();
+            proposal[field] = json!(value);
+            assert!(
+                Export::default()
+                    .add_fact(
+                        "fixture",
+                        serde_json::from_value(proposal).unwrap(),
+                        "vault",
+                        &mut BTreeSet::new()
+                    )
+                    .is_err(),
+                "{field}"
+            );
+        }
+        for prefix in [
+            "",
+            "/vault",
+            "vault/",
+            "a//b",
+            ".",
+            "..",
+            "a/../b",
+            "a/./b",
+            "C:\\vault",
+            "C:/vault",
+            "https://example.test/vault",
+            "work/vault",
+            " vault",
+        ] {
+            assert!(!valid_evidence_prefix(prefix), "{prefix}");
+        }
+        assert!(valid_evidence_prefix("vaults/연구 노트"));
     }
 }

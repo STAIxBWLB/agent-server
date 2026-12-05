@@ -6,7 +6,8 @@ use asrv_providers::{
 };
 use asrv_storage::{
     JobErrorClass, JobLease, LlmTaskClass, NewProposal, ProposalKind, ProposalProducer,
-    ProposalSourceRef, ProposalTarget, StorageBackend, VmemEnrichmentInput, VmemEnrichmentRecipe,
+    ProposalSourceRef, ProposalTarget, StorageBackend, VmemAssertion, VmemEnrichmentInput,
+    VmemEnrichmentRecipe,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -198,14 +199,19 @@ fn draft(
             value,
             valid_from,
             evidence_quote,
-        } if note.body.contains(&evidence_quote) => {
-            let mut payload = json!({
-                "subject":subject,"relation":relation,"value":value,
-                "evidenceQuote":evidence_quote,"expectedSha":note.sha256,
-            });
-            if let Some(valid_from) = valid_from {
-                payload["validFrom"] = json!(valid_from);
+        } => {
+            let assertion = VmemAssertion {
+                subject,
+                relation,
+                value,
+                valid_from,
+                evidence_quote,
+                expected_sha: note.sha256.clone(),
+            };
+            if !assertion.validate() || !assertion.evidence_occurs_once(&note.body) {
+                return Ok(None);
             }
+            let payload = serde_json::to_value(assertion).map_err(|_| EnrichmentError::Storage)?;
             (ProposalKind::Assertion, payload)
         }
         _ => return Ok(None),

@@ -18,6 +18,8 @@ pub enum ProposalsCommand {
     List(ListCommand),
     /// Export pending vmem proposals as portable JSON.
     Export(export::ExportCommand),
+    /// Acknowledge a reviewed proposal after local action.
+    Ack(AckCommand),
 }
 
 #[derive(Args)]
@@ -36,10 +38,45 @@ pub struct ListCommand {
     after_id: Option<i64>,
 }
 
+#[derive(Args)]
+pub struct AckCommand {
+    #[command(flatten)]
+    connection: ConnectionArgs,
+    #[arg(value_parser = clap::value_parser!(i64).range(1..))]
+    id: i64,
+    #[arg(long, value_parser = ["applied", "rejected", "pulled", "stale"])]
+    status: String,
+    #[arg(long)]
+    receipt: Option<String>,
+}
+
+async fn ack(cli: &Cli, command: &AckCommand) -> Result<(), Failure> {
+    let client = ApiClient::new(&command.connection)?;
+    let url = client.url(&format!("/v1/proposals/{}/ack", command.id))?;
+    let body = serde_json::json!({"status":command.status,"localReceiptId":command.receipt});
+    let proposal: Value = client
+        .post(url, body.to_string().into_bytes())
+        .await
+        .map_err(|error| error.failure())?;
+    if proposal["id"] != command.id || proposal["status"] != command.status {
+        return Err(crate::api_client::ApiError::InvalidBody.failure());
+    }
+    output(
+        cli,
+        "Proposal acknowledged",
+        &proposal,
+        &[
+            ("Proposal", command.id.to_string()),
+            ("Status", command.status.clone()),
+        ],
+    )
+}
+
 pub async fn run(cli: &Cli, command: &ProposalsCommand) -> Result<(), Failure> {
     let command = match command {
         ProposalsCommand::List(command) => command,
         ProposalsCommand::Export(command) => return export::run(command).await,
+        ProposalsCommand::Ack(command) => return ack(cli, command).await,
     };
     let target = match command.target.as_str() {
         "amem" => ProposalTarget::Amem,
