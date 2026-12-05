@@ -288,9 +288,15 @@ async fn rescreen_reloads_policy_and_removes_disallowed_indexed_notes() {
         )
     );
     assert_eq!(
-        call(&app, &token, "POST", action, bundle(2, vec![blocked]))
-            .await
-            .1["droppedPii"],
+        call(
+            &app,
+            &token,
+            "POST",
+            action,
+            bundle(2, vec![blocked.clone()])
+        )
+        .await
+        .1["droppedPii"],
         1
     );
     let (_, search) = call(
@@ -302,4 +308,14 @@ async fn rescreen_reloads_policy_and_removes_disallowed_indexed_notes() {
     )
     .await;
     assert_eq!(search["hits"].as_array().unwrap().len(), 1);
+    std::fs::write(dir.path().join("config.json"), "{}").unwrap();
+    assert_eq!(
+        call(&app, &token, "POST", "/v1/index/rescreen", json!({}))
+            .await
+            .1["removed"],
+        0
+    );
+    let (_, reply) = call(&app, &token, "POST", action, bundle(3, vec![blocked])).await;
+    assert_eq!(reply["uploaded"], 1);
+    assert!(reply.get("blockedPurged").is_none());
 }

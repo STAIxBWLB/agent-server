@@ -40,7 +40,7 @@ pub struct PushCommand {
     #[arg(long, value_name = "KEY", requires = "amem_home")]
     amem_project: Option<String>,
     /// Withdraw entries absent from this machine's complete amem project export.
-    #[arg(long, requires_all = ["amem_home", "machine_id"])]
+    #[arg(long, requires_all = ["amem_home", "amem_project", "machine_id"])]
     amem_reconcile: bool,
     #[arg(long)]
     dry_run: bool,

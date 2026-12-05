@@ -63,7 +63,7 @@ Use authenticated `DELETE /v1/index/items` with JSON fields `target` (`amem` or 
 
 After an amem forget or purge, run `asrv push --amem-home DIR --amem-project KEY --machine-id MACHINE --amem-reconcile --token-file FILE`. Reconciliation requires a complete read-only export and the selected home's own machine ID. It withdraws absent entries for that authored machine and exact project key. Other machines and alias keys require their own complete reconciliation. If the upstream export refuses coverage, use authenticated index deletion for the affected scope.
 
-After editing the server's `denyPaths` or `piiPatterns`, run `asrv rescreen --token-file FILE`. The server checks stored text and recoverable note paths, removes matching rows and their derivatives, and activates the updated policy for future ingest. A successful removal waits for already dispatched provider work to finish.
+After editing the server's `denyPaths` or `piiPatterns`, run `asrv rescreen --token-file FILE`. The server checks stored text and recoverable note paths, removes matching rows and their derivatives, and activates the updated policy for future ingest. A removed revision can be pushed again if a later policy permits it. amem `about` paths are discarded at ingest, so use authenticated index deletion for an affected project when a policy change concerns those paths. A successful removal waits for already dispatched provider work to finish.
 
 ## CLI reference
 

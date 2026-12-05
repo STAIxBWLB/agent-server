@@ -144,9 +144,9 @@ pub(super) fn rescreen(db: &mut Connection, policy: &ScreenPolicy) -> Result<Res
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut report = RescreenReport::default();
     for (target, sql) in [
-        (ProposalTarget::Amem, "SELECT a.id,a.project_id,a.entry_id,a.content_sha256,f.body
+        (ProposalTarget::Amem, "SELECT a.id,a.project_id,a.entry_id,f.body
          FROM amem_entries a JOIN fts_items f ON f.rowid=-a.id WHERE a.id>?1 ORDER BY a.id LIMIT 32"),
-        (ProposalTarget::Vmem, "SELECT n.id,n.vault_id,n.stem,n.content_sha256,f.body
+        (ProposalTarget::Vmem, "SELECT n.id,n.vault_id,n.stem,f.body
          FROM vmem_notes n JOIN fts_items f ON f.rowid=n.id WHERE n.id>?1 ORDER BY n.id LIMIT 32"),
     ] {
         let mut after = 0;
@@ -154,20 +154,20 @@ pub(super) fn rescreen(db: &mut Connection, policy: &ScreenPolicy) -> Result<Res
             let batch = {
                 let mut statement = tx.prepare_cached(sql)?;
                 statement.query_map([after], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?)))?
+                    row.get::<_, String>(2)?, row.get::<_, String>(3)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             };
             if batch.is_empty() {
                 break;
             }
-            for (id, scope, item, sha, body) in batch {
+            for (id, scope, item, body) in batch {
                 after = id;
                 let path = format!("notes/{item}.md");
                 let paths: &[&str] = if target == ProposalTarget::Vmem { &[&path] } else { &[] };
                 if let ScreenOutcome::Dropped(drops) = screen_item(ScreenItem {
                     text: &[&body, &scope, &item], paths,
                 }, policy) {
-                    remove(&tx, target, &scope, id, &item, Some(&sha))?;
+                    remove(&tx, target, &scope, id, &item, None)?;
                     report.removed += 1;
                     report.drops.secret += drops.secret;
                     report.drops.pii += drops.pii;

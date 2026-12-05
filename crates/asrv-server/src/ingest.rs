@@ -445,6 +445,8 @@ pub(crate) async fn ingest_vmem(
     };
     let fingerprint = Sha256::digest(encoded).into();
     let storage = Arc::clone(&state.storage);
+    // ponytail: a vmem manifest may remove notes, so wait for in-flight dispatch.
+    // The write-preferring guard can also briefly park search and amem ingest.
     let policy = Arc::clone(&state.screen_policy).write_owned().await;
     let response = tokio::task::spawn_blocking(move || {
         let mut counts = IngestCounts::default();
