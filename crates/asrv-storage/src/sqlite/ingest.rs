@@ -55,31 +55,41 @@ pub(super) fn ingest_amem(
             asrv_index::PrivacyTier::Private => "private",
             asrv_index::PrivacyTier::Pii => "pii",
         };
-        let existing: Option<bool> = tx
+        let existing: Option<(bool, String)> = tx
             .query_row(
                 "SELECT machine_id=?2 AND session_id=?3 AND project_id=?4
-                    AND content_sha256=?5 AND privacy_tier=?6
-             FROM amem_entries WHERE entry_id=?1",
+                    AND content_sha256=?5, privacy_tier
+                 FROM amem_entries WHERE entry_id=?1",
                 params![
                     item.key.item_id,
                     item.machine_id,
                     item.session_id.unwrap_or_default(),
                     item.key.scope_id,
                     item.content_sha256,
-                    tier
                 ],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        match existing {
-            Some(true) => {
+        match existing.as_ref() {
+            Some((true, previous)) if previous == tier => {
                 report.deduped += 1;
                 continue;
             }
-            Some(false) => return Err(IndexError::Conflict(item.key.clone()).into()),
-            None => {}
+            Some((true, previous))
+                if matches!(
+                    (previous.as_str(), tier),
+                    ("standard", "private" | "pii") | ("private", "pii")
+                ) =>
+            {
+                tx.execute(
+                    "UPDATE amem_entries SET privacy_tier=?2 WHERE entry_id=?1",
+                    params![item.key.item_id, tier],
+                )?;
+                invalidate_embeddings(&tx, "amem", &item.key.scope_id, &item.key.item_id)?;
+            }
+            Some(_) => return Err(IndexError::Conflict(item.key.clone()).into()),
+            None => HybridIndex::upsert_items_in_transaction(&tx, std::slice::from_ref(item))?,
         }
-        HybridIndex::upsert_items_in_transaction(&tx, std::slice::from_ref(item))?;
         tx.execute(
             "INSERT INTO machines VALUES (?1, ?2) ON CONFLICT(machine_id) DO UPDATE SET
              last_seen_at=max(last_seen_at, excluded.last_seen_at)",
@@ -101,6 +111,21 @@ pub(super) fn ingest_amem(
     }
     tx.commit()?;
     Ok(report)
+}
+
+fn invalidate_embeddings(
+    tx: &Transaction<'_>,
+    kind: &str,
+    scope_id: &str,
+    item_id: &str,
+) -> Result<()> {
+    for table in ["item_vectors", "embedding_outcomes"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE kind=?1 AND scope_id=?2 AND item_id=?3"),
+            params![kind, scope_id, item_id],
+        )?;
+    }
+    Ok(())
 }
 
 fn wake_embedding_jobs(tx: &Transaction<'_>, now: i64) -> Result<()> {
@@ -178,13 +203,7 @@ pub(super) fn ingest(db: &mut Connection, batch: VmemIngest<'_>, now: i64) -> Re
             continue;
         }
         HybridIndex::upsert_items_in_transaction(&tx, std::slice::from_ref(item))?;
-        // A change in privacy invalidates even a vector with the same content hash.
-        for table in ["item_vectors", "embedding_outcomes"] {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE kind='vmem' AND scope_id=?1 AND item_id=?2"),
-                params![batch.vault_id, item.key.item_id],
-            )?;
-        }
+        invalidate_embeddings(&tx, "vmem", batch.vault_id, &item.key.item_id)?;
         tx.execute(
             "DELETE FROM vector_deltas WHERE vault_id=?1 AND stem=?2",
             params![batch.vault_id, item.key.item_id],
@@ -227,14 +246,7 @@ pub(super) fn ingest(db: &mut Connection, batch: VmemIngest<'_>, now: i64) -> Re
                 "DELETE FROM embedding_pending WHERE kind='vmem' AND source_id=?1",
                 [id],
             )?;
-            for table in ["item_vectors", "embedding_outcomes"] {
-                tx.execute(
-                    &format!(
-                        "DELETE FROM {table} WHERE kind='vmem' AND scope_id=?1 AND item_id=?2"
-                    ),
-                    params![batch.vault_id, stem],
-                )?;
-            }
+            invalidate_embeddings(&tx, "vmem", batch.vault_id, &stem)?;
             tx.execute(
                 "DELETE FROM vector_deltas WHERE vault_id=?1 AND stem=?2",
                 params![batch.vault_id, stem],
