@@ -354,3 +354,129 @@ async fn deterministic_enrichment_errors_dead_letter_once_per_revision() {
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn credential_failure_requeues_all_affected_revisions_after_key_repair() {
+    let fixture = Fixture::new().await;
+    for stem in ["one", "two", "three"] {
+        fixture.seed("vault", stem, "A note", PrivacyTier::Standard);
+    }
+    let unkeyed = fixture.config(false, "1");
+    let config_path = fixture.dir.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["llmProviders"]["fixture"]["keyFile"] = json!("fixture.key");
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    let worker = VmemEnricher::load(fixture.dir.path()).unwrap().unwrap();
+    assert_eq!(worker.recipe, unkeyed.recipe);
+
+    worker.queue(fixture.storage.as_ref()).unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let lease = fixture.next().unwrap();
+        ids.push(lease.id);
+        let error = worker
+            .run(&fixture.storage, lease.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EnrichmentError::Provider(ProviderError::Credential)
+        ));
+        assert_eq!(error.job_class(), JobErrorClass::EnrichmentAuth);
+        assert!(
+            fixture
+                .storage
+                .fail_job(&lease, now().unwrap(), error.job_class())
+                .unwrap()
+        );
+    }
+    assert_eq!(fixture.requests.load(Ordering::Relaxed), 0);
+    assert_eq!(fixture.storage.list_dead_letter_jobs(10).unwrap().len(), 3);
+    assert!(fixture.next().is_none());
+
+    std::fs::write(fixture.dir.path().join("fixture.key"), "fixed-fixture-key").unwrap();
+    let eligible_at = now().unwrap() + 600;
+    fixture
+        .storage
+        .queue_vmem_enrichment(
+            &VmemEnrichmentRecipe {
+                fingerprint: &worker.recipe,
+            },
+            eligible_at,
+        )
+        .unwrap();
+    for id in ids {
+        let lease = fixture
+            .storage
+            .lease_next_job(eligible_at, Duration::from_secs(45))
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.id, id);
+        assert_eq!(lease.attempt, 2);
+        worker.run(&fixture.storage, lease).await.unwrap();
+        let usage = fixture.storage.llm_usage_for_job(id).unwrap();
+        assert_eq!(usage[0].status, LlmUsageStatus::ProviderError);
+        assert_eq!(usage[1].status, LlmUsageStatus::Generated);
+    }
+    assert_eq!(fixture.requests.load(Ordering::Relaxed), 3);
+    assert!(
+        fixture
+            .storage
+            .list_dead_letter_jobs(10)
+            .unwrap()
+            .is_empty()
+    );
+    for status in [
+        reqwest::StatusCode::UNAUTHORIZED,
+        reqwest::StatusCode::FORBIDDEN,
+    ] {
+        assert_eq!(
+            EnrichmentError::from(ProviderError::Client(status)).job_class(),
+            JobErrorClass::EnrichmentAuth
+        );
+    }
+}
+
+#[tokio::test]
+async fn superseded_recipe_finishes_without_a_provider_call_or_retry() {
+    let fixture = Fixture::new().await;
+    fixture.seed("vault", "source", "A note", PrivacyTier::Standard);
+    let old = fixture.config(false, "1");
+    old.queue(fixture.storage.as_ref()).unwrap();
+    let old_lease = fixture.next().unwrap();
+    let current = fixture.config(false, "2");
+    current
+        .run(&fixture.storage, old_lease.clone())
+        .await
+        .unwrap();
+    assert_eq!(fixture.requests.load(Ordering::Relaxed), 0);
+    assert!(fixture.pending().is_empty());
+    assert!(
+        fixture
+            .storage
+            .llm_usage_for_job(old_lease.id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !fixture
+            .storage
+            .complete_job(&old_lease, now().unwrap())
+            .unwrap()
+    );
+    assert!(fixture.next().is_none());
+    assert!(
+        fixture
+            .storage
+            .list_dead_letter_jobs(10)
+            .unwrap()
+            .is_empty()
+    );
+
+    current.queue(fixture.storage.as_ref()).unwrap();
+    let current_lease = fixture.next().unwrap();
+    assert_ne!(current_lease.id, old_lease.id);
+    assert_eq!(current_lease.attempt, 1);
+    current.run(&fixture.storage, current_lease).await.unwrap();
+    assert_eq!(fixture.requests.load(Ordering::Relaxed), 1);
+}

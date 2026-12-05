@@ -18,11 +18,12 @@ CREATE TABLE vmem_enrichment_jobs (
 ALTER TABLE vector_deltas ADD COLUMN created_at INTEGER;
 ALTER TABLE vector_deltas ADD COLUMN upstream_model TEXT;
 ALTER TABLE jobs ADD COLUMN enrichment_error_class TEXT CHECK (
-    enrichment_error_class IN ('provider_model_mismatch', 'enrichment_input', 'enrichment_response', 'enrichment_config')
+    enrichment_error_class IN ('provider_model_mismatch', 'enrichment_input', 'enrichment_response', 'enrichment_config', 'enrichment_auth')
 );
 ";
 
 const DEAD_JOB_COOLDOWN_SECONDS: i64 = 300;
+const ATTEMPTS_PER_ROUND: u32 = 3;
 
 struct Candidate {
     vault: String,
@@ -53,14 +54,17 @@ fn candidates(
            AND e.stem=n.stem AND e.content_sha256=n.content_sha256 AND e.privacy_tier=n.privacy_tier
          LEFT JOIN jobs j ON j.id=e.job_id
          WHERE e.job_id IS NULL OR (j.state='dead_letter' AND j.available_at<=?2
-           AND j.enrichment_error_class IS NULL AND j.error_class IN ('transient','lease_expired'))
-         ORDER BY n.id LIMIT 32",
+           AND ((j.enrichment_error_class IS NULL AND j.error_class IN ('transient','lease_expired'))
+             OR j.enrichment_error_class='enrichment_auth')
+           AND j.attempts <= ?3)
+         ORDER BY (e.job_id IS NOT NULL), n.id LIMIT 32",
     )?;
     Ok(statement
         .query_map(
             params![
                 recipe.fingerprint,
-                now.saturating_sub(DEAD_JOB_COOLDOWN_SECONDS)
+                now.saturating_sub(DEAD_JOB_COOLDOWN_SECONDS),
+                u32::MAX - ATTEMPTS_PER_ROUND
             ],
             |row| {
                 Ok(Candidate {
@@ -95,9 +99,17 @@ pub(super) fn queue(
         predecessor,
     } in candidates(&tx, recipe, now)?
     {
-        // A retry has a new job and lease identity; historical usage remains attached
-        // to its original job. Preserve the original dedupe key for first attempts.
-        let mut key = serde_json::to_string(&(
+        if let Some(job_id) = predecessor {
+            // Extend the attempt budget without resetting the lease fence or duplicating the job.
+            tx.execute(
+                "UPDATE jobs SET state='queued', available_at=?2, max_attempts=attempts+?3,
+                    error_class=NULL, enrichment_error_class=NULL
+                 WHERE id=?1 AND state='dead_letter'",
+                params![job_id, now, ATTEMPTS_PER_ROUND],
+            )?;
+            continue;
+        }
+        let key = serde_json::to_string(&(
             VMEM_ENRICH,
             recipe.fingerprint,
             &vault,
@@ -105,19 +117,14 @@ pub(super) fn queue(
             &sha,
             &privacy,
         ))?;
-        if let Some(predecessor) = predecessor {
-            key.push_str(&format!(":{predecessor}"));
-        }
         let id: i64 = tx.query_row(
             "INSERT INTO jobs(dedupe_key,kind,state,available_at,max_attempts)
-             VALUES (?1,?2,'queued',?3,3) RETURNING id",
-            params![key, VMEM_ENRICH, now],
+             VALUES (?1,?2,'queued',?3,?4) RETURNING id",
+            params![key, VMEM_ENRICH, now, ATTEMPTS_PER_ROUND],
             |row| row.get(0),
         )?;
         tx.execute(
-            "INSERT INTO vmem_enrichment_jobs VALUES (?1,?2,?3,?4,?5,?6)
-             ON CONFLICT(recipe, vault_id, stem, content_sha256, privacy_tier)
-             DO UPDATE SET job_id=excluded.job_id",
+            "INSERT INTO vmem_enrichment_jobs VALUES (?1,?2,?3,?4,?5,?6)",
             params![id, recipe.fingerprint, vault, stem, sha, privacy],
         )?;
     }
@@ -242,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn dead_revision_requeues_after_cooldown_with_a_new_lease_identity() {
+    fn dead_revision_reuses_the_job_and_preserves_the_lease_fence() {
         let dir = tempfile::tempdir().unwrap();
         let storage = SqliteStorageBackend::open(dir.path()).unwrap();
         let recipe = VmemEnrichmentRecipe {
@@ -250,14 +257,14 @@ mod tests {
         };
         seed(&storage, "source");
         storage.queue_vmem_enrichment(&recipe, 100).unwrap();
-        let mut previous = None;
+        let mut previous: Option<JobLease> = None;
         for (attempt, time) in [(1, 100), (2, 102), (3, 106)] {
             let lease = storage.lease_next_job(time, LEASE).unwrap().unwrap();
             assert_eq!(lease.attempt, attempt);
-            if let Some(id) = previous {
-                assert_eq!(lease.id, id);
+            if let Some(previous) = &previous {
+                assert_eq!(lease.id, previous.id);
             }
-            previous = Some(lease.id);
+            previous = Some(lease.clone());
             assert!(
                 storage
                     .fail_job(&lease, time, JobErrorClass::Transient)
@@ -275,10 +282,26 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        seed(&storage, "never-attempted");
         storage.queue_vmem_enrichment(&recipe, ready_at).unwrap();
+        let fresh = storage.lease_next_job(ready_at, LEASE).unwrap().unwrap();
+        assert_eq!(fresh.attempt, 1);
+        assert_eq!(
+            storage
+                .vmem_enrichment_input(&fresh, ready_at)
+                .unwrap()
+                .unwrap()
+                .stem,
+            "never-attempted"
+        );
+        storage
+            .finish_vmem_enrichment(&fresh, &[], ready_at)
+            .unwrap();
         let retry = storage.lease_next_job(ready_at, LEASE).unwrap().unwrap();
-        assert_ne!(Some(retry.id), previous);
-        assert_eq!(retry.attempt, 1);
+        let previous = previous.unwrap();
+        assert_eq!(retry.id, previous.id);
+        assert_eq!(retry.attempt, 4);
+        assert!(!storage.complete_job(&previous, ready_at).unwrap());
         assert_eq!(
             storage
                 .vmem_enrichment_input(&retry, ready_at)
@@ -287,10 +310,7 @@ mod tests {
                 .stem,
             "source"
         );
-        assert_eq!(
-            storage.list_dead_letter_jobs(10).unwrap()[0].id,
-            previous.unwrap()
-        );
+        assert!(storage.list_dead_letter_jobs(10).unwrap().is_empty());
     }
 
     #[test]

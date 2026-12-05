@@ -272,6 +272,8 @@ async fn work_loop(storage: Arc<dyn StorageBackend>, data_dir: PathBuf) {
     loop {
         tick.tick().await;
         let read_storage = Arc::clone(&storage);
+        // ponytail: reload the provider each tick so edits take effect without a restart.
+        // Cache by config file stamp and provider environment override if this becomes hot.
         let worker_dir = data_dir.clone();
         let worker_storage = Arc::clone(&storage);
         let loaded = tokio::task::spawn_blocking(move || {

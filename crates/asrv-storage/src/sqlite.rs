@@ -454,7 +454,11 @@ impl StorageBackend for SqliteStorageBackend {
                  WHERE id = (
                     SELECT id FROM jobs WHERE state IN ('queued', 'failed') AND available_at <= ?1
                     AND (?3 OR kind <> ?4)
-                    ORDER BY (kind = ?5) DESC, available_at, id LIMIT 1
+                    ORDER BY CASE
+                        WHEN kind = ?5 THEN 0
+                        WHEN kind = ?4 AND attempts > 0 THEN 2
+                        ELSE 1
+                    END, available_at, id LIMIT 1
                  ) RETURNING id, kind, attempts",
                 params![
                     now,
@@ -524,6 +528,7 @@ impl StorageBackend for SqliteStorageBackend {
                 "enrichment_input" => JobErrorClass::EnrichmentInput,
                 "enrichment_response" => JobErrorClass::EnrichmentResponse,
                 "enrichment_config" => JobErrorClass::EnrichmentConfig,
+                "enrichment_auth" => JobErrorClass::EnrichmentAuth,
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };
             Ok(DeadLetter {
@@ -548,6 +553,7 @@ impl JobErrorClass {
                 | Self::EnrichmentInput
                 | Self::EnrichmentResponse
                 | Self::EnrichmentConfig
+                | Self::EnrichmentAuth
         )
     }
 
@@ -557,7 +563,8 @@ impl JobErrorClass {
             Self::ProviderModelMismatch
             | Self::EnrichmentInput
             | Self::EnrichmentResponse
-            | Self::EnrichmentConfig => (None, Some(class)),
+            | Self::EnrichmentConfig
+            | Self::EnrichmentAuth => (None, Some(class)),
             _ => (Some(class), None),
         }
     }
@@ -575,6 +582,7 @@ impl JobErrorClass {
             Self::EnrichmentInput => "enrichment_input",
             Self::EnrichmentResponse => "enrichment_response",
             Self::EnrichmentConfig => "enrichment_config",
+            Self::EnrichmentAuth => "enrichment_auth",
         }
     }
 }

@@ -23,8 +23,6 @@ pub(crate) struct VmemEnricher {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum EnrichmentError {
-    #[error("vmem enrichment configuration changed")]
-    RecipeChanged,
     #[error(transparent)]
     Provider(#[from] ProviderError),
     #[error("vmem enrichment storage failed")]
@@ -43,8 +41,14 @@ impl EnrichmentError {
             }
             Self::Provider(ProviderError::Response) => JobErrorClass::EnrichmentResponse,
             Self::Provider(
-                ProviderError::Config(_) | ProviderError::Credential | ProviderError::Client(_),
-            ) => JobErrorClass::EnrichmentConfig,
+                ProviderError::Credential
+                | ProviderError::Client(
+                    reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN,
+                ),
+            ) => JobErrorClass::EnrichmentAuth,
+            Self::Provider(ProviderError::Config(_) | ProviderError::Client(_)) => {
+                JobErrorClass::EnrichmentConfig
+            }
             _ => JobErrorClass::Transient,
         }
     }
@@ -98,10 +102,7 @@ impl VmemEnricher {
         .await
         .map_err(|_| EnrichmentError::Storage)??;
         let mut drafts = Vec::new();
-        if let Some(input) = input {
-            if input.recipe != self.recipe {
-                return Err(EnrichmentError::RecipeChanged);
-            }
+        if let Some(input) = input.filter(|input| input.recipe == self.recipe) {
             if format!("{:x}", Sha256::digest(input.body.as_bytes())) != input.sha256 {
                 return Err(EnrichmentError::Storage);
             }

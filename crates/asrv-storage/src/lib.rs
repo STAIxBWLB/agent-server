@@ -83,6 +83,7 @@ pub enum JobErrorClass {
     EnrichmentInput,
     EnrichmentResponse,
     EnrichmentConfig,
+    EnrichmentAuth,
 }
 
 pub trait StorageBackend: Send + Sync {
