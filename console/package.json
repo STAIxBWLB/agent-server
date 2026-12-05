@@ -1,0 +1,8 @@
+{
+  "name": "asrv-console",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@staix/agent-console": "0.4.1"
+  }
+}

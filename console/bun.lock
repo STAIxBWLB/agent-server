@@ -1,0 +1,17 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "asrv-console",
+      "devDependencies": {
+        "@staix/agent-console": "0.4.1",
+      },
+    },
+  },
+  "packages": {
+    "@staix/agent-console": ["@staix/agent-console@0.4.1", "", { "dependencies": { "@staix/cli-output": "0.1.6" }, "bin": { "acon": "bin/acon.js" } }, "sha512-vwT8sUAzblMJDt74lt6Hr07O7Q2M6GBB61H5jaZeDQpPdsYHtqdDXA7DhRMKrSOMwuFfolUQ3B40gj7Jcx90Fg=="],
+
+    "@staix/cli-output": ["@staix/cli-output@0.1.6", "", {}, "sha512-K6A1plpFQIeZigtCTevbOJwWYJpn4UjP6XhDFqbrXwK3DMejZA3s5skxLDzorkqDv5t45KpbwkLoznK8HiKuUA=="],
+  }
+}
