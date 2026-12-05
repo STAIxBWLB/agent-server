@@ -86,6 +86,8 @@ pub enum Command {
     Push(crate::push::PushCommand),
     /// Re-screen stored entries with the current server policy.
     Rescreen(crate::api_client::ConnectionArgs),
+    /// Trace attested relationships between indexed references.
+    Lineage(crate::lineage::LineageCommand),
     /// Search indexed content.
     Search(crate::search::SearchCommand),
     /// Read model-derived proposals.

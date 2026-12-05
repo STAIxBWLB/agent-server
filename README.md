@@ -33,6 +33,10 @@ Use `asrv push --amem-home DIR --amem-project KEY --token-file FILE` to push cur
 
 Use `asrv push --machine-id MACHINE --vmem-vault VAULT:DIR --token-file FILE` to screen the physical Markdown files in `DIR/notes` and send changed snapshots. `--dry-run` previews screening without network access. `--fail-open` reports a deferred push when the server cannot be reached. Run pushes explicitly or from a background scheduler. The command reads the vault and sends notes as private by default. Use `--policy-file` for local deny and PII literals. The ingest body carries the original Markdown bytes as a UTF-8 string, and its digest must match `contentSha256`. A push that sends an older revision or reuses the current revision with a different bundle receives HTTP 409 and can be retried. The server independently applies its default rules and the `denyPaths` and `piiPatterns` arrays in its data directory's `config.json`.
 
+`asrv lineage 'vault:example:note'` uses the authenticated `GET /v1/lineage?ref=...` route. The graph follows attested edges in either direction, up to four hops and 200 nodes. JSON edges are pairs of zero-based indexes into the node list. It reports `truncated` when a traversal limit cuts off the graph and `boundary` when an edge leaves the allowed scopes.
+
+The start node's scope is always allowed. To include related scopes, set `"insightGroups": [["project:example/repo", "vault:example", "study:example"]]` in the server's `config.json`. Only groups containing the start scope contribute to the traversal. Owner bearer keys can add scopes for one lookup with repeated `--scope` flags (the route accepts a `scopes` parameter containing a JSON array). Note nodes are indexed during ingest. Proposal nodes use `proposal:<id>` and link to their hash-bound sources.
+
 `asrv search QUERY --vault VAULT --mode hybrid` uses the active namespace when its configured embedding provider is available. Queries default to private. Use `--standard` to permit screened queries to use an off-prem provider. If the query cannot be embedded, the server returns lexical hits with `degraded: "embedding_unavailable"`.
 
 `asrv vmem-sync VAULT --namespace ID --since CURSOR` prints a JSON page with `nextCursor` and each stem, expected note SHA-256 and base64-encoded little-endian Float32 vector. Decode the vector and verify the note SHA before passing it to vmem enrichment intake. The command leaves the vault files untouched.
@@ -118,6 +122,7 @@ When a companion was absent at capture, omit its corresponding restore copy. Sto
 - `asrv proposals list` lists a page of model-derived proposals.
 - `asrv push` screens and uploads curated amem entries and changed vmem notes.
 - `asrv rescreen` re-screens stored rows and activates the current server policy.
+- `asrv lineage` traces attested relationships in the server index. Use `--json` for the graph.
 - `asrv search` queries the index with lexical, semantic or hybrid ranking.
 - `asrv vmem-sync` exports revision-bound vector deltas as JSON.
 - `asrv version` prints the version. `asrv --version` is also available.

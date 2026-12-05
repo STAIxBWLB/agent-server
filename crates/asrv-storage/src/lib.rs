@@ -8,6 +8,8 @@ mod proposals;
 mod sqlite;
 mod vmem_enrichment;
 
+pub use asrv_index::lineage::{LineageEdge, LineageGraph, LineageNode, LineageScope, ScopeKind};
+
 pub use asrv_index::{
     EmbeddingNamespace, IndexError, IndexItem, ItemKey, ItemScope, ItemVector, PrivacyTier,
     PutReport, SchemaTooNew, SearchFilter, SearchHit,
@@ -90,6 +92,13 @@ pub enum JobErrorClass {
     EnrichmentAuth,
 }
 
+#[derive(Debug)]
+pub enum LineageLookup {
+    Found(LineageGraph),
+    Missing,
+    Ambiguous,
+}
+
 pub trait StorageBackend: Send + Sync {
     fn open(data_dir: &Path) -> Result<Self>
     where
@@ -100,6 +109,15 @@ pub trait StorageBackend: Send + Sync {
     fn ping(&self) -> Result<u32>;
     fn stats(&self) -> Result<Stats>;
     fn backup(&self, destination: &Path) -> Result<()>;
+
+    fn upsert_lineage_edge(&self, edge: &LineageEdge) -> Result<()>;
+    fn delete_lineage_edge(&self, edge: &LineageEdge) -> Result<()>;
+    fn lineage(
+        &self,
+        reference: &str,
+        groups: &[std::collections::BTreeSet<LineageScope>],
+        extra: &[LineageScope],
+    ) -> Result<LineageLookup>;
 
     fn record_llm_usage(&self, entry: &LlmUsage) -> Result<()>;
     fn llm_usage_for_job(&self, job_id: i64) -> Result<Vec<LlmUsage>>;

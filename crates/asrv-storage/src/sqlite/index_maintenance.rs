@@ -305,6 +305,19 @@ mod tests {
         ingest(&storage, "project", "screened", "local");
         ingest(&storage, "project", "other-machine", "remote");
         ingest(&storage, "other", "other-project", "local");
+        let scope = crate::LineageScope::parse("project:project").unwrap();
+        let node = |reference: &str| crate::LineageNode {
+            reference: reference.into(),
+            scope: scope.clone(),
+        };
+        for id in ["mem:old", "mem:screened", "mem:retain"] {
+            storage
+                .upsert_lineage_edge(&crate::LineageEdge {
+                    from: node("review:fixture"),
+                    to: node(id),
+                })
+                .unwrap();
+        }
         let stale = storage.begin_amem_reconcile("local", "project").unwrap();
         let barrier = storage.begin_amem_reconcile("local", "project").unwrap();
         ingest(&storage, "project", "newer-upload", "local");
@@ -328,6 +341,19 @@ mod tests {
         manifest.barrier = barrier;
         assert_eq!(storage.reconcile_amem(&manifest).unwrap(), 2);
         assert_eq!(storage.reconcile_amem(&manifest).unwrap(), 0);
+        let crate::LineageLookup::Found(graph) =
+            storage.lineage("review:fixture", &[], &[]).unwrap()
+        else {
+            panic!("review node missing");
+        };
+        assert_eq!(graph.nodes, [node("review:fixture"), node("mem:retain")]);
+        assert_eq!(graph.edges.len(), 1);
+        for id in ["mem:old", "mem:screened"] {
+            assert!(matches!(
+                storage.lineage(id, &[], &[]).unwrap(),
+                crate::LineageLookup::Missing
+            ));
+        }
         let filter = SearchFilter::default();
         let remaining = storage.lexical_search("searchable", filter, 10).unwrap();
         assert!(

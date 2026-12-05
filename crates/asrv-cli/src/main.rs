@@ -3,6 +3,8 @@ mod api_client;
 mod cli;
 #[path = "cmd/index_admin.rs"]
 mod index_admin;
+#[path = "cmd/lineage.rs"]
+mod lineage;
 mod probe;
 #[path = "cmd/proposals.rs"]
 mod proposals;
@@ -106,6 +108,7 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
                 ],
             )
         }
+        Command::Lineage(command) => lineage::run(cli, command).await,
         Command::Search(command) => search::run(cli, command).await,
         Command::VmemSync(command) => vmem_sync::run(command).await,
         Command::Index { command, data_dir } => index_admin::run(cli, command, data_dir),
