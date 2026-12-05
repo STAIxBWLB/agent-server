@@ -22,7 +22,7 @@ pub struct ApiClient {
 
 pub enum ApiError {
     Unreachable,
-    Response(u16),
+    Response { status: u16, code: Option<String> },
     InvalidBody,
 }
 
@@ -30,7 +30,13 @@ impl ApiError {
     pub fn failure(self) -> Failure {
         let why = match self {
             Self::Unreachable => "the server did not respond".into(),
-            Self::Response(status) => format!("server returned HTTP {status}"),
+            Self::Response {
+                status,
+                code: Some(code),
+            } => {
+                format!("server returned HTTP {status} ({code})")
+            }
+            Self::Response { status, code: None } => format!("server returned HTTP {status}"),
             Self::InvalidBody => "server returned an invalid or oversized response".into(),
         };
         Failure::new(
@@ -116,16 +122,36 @@ impl ApiClient {
         }
         let response = request.send().await.map_err(|_| ApiError::Unreachable)?;
         if !response.status().is_success() {
-            return Err(ApiError::Response(response.status().as_u16()));
+            let status = response.status().as_u16();
+            let code = read_body::<ErrorBody>(response, 4096)
+                .await
+                .ok()
+                .map(|body| body.error)
+                .filter(|code| {
+                    !code.is_empty()
+                        && code.len() <= 64
+                        && code
+                            .bytes()
+                            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+                });
+            return Err(ApiError::Response { status, code });
         }
-        read_body(response).await
+        read_body(response, 16 * 1024 * 1024).await
     }
 }
 
-async fn read_body<T: DeserializeOwned>(mut response: Response) -> Result<T, ApiError> {
+#[derive(serde::Deserialize)]
+struct ErrorBody {
+    error: String,
+}
+
+async fn read_body<T: DeserializeOwned>(
+    mut response: Response,
+    limit: usize,
+) -> Result<T, ApiError> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| ApiError::Unreachable)? {
-        if body.len() + chunk.len() > 16 * 1024 * 1024 {
+        if body.len() + chunk.len() > limit {
             return Err(ApiError::InvalidBody);
         }
         body.extend_from_slice(&chunk);

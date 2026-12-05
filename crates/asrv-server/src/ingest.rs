@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use asrv_index::{DropCounts, ScreenItem, ScreenOutcome, ScreenPolicy, screen_item};
+use asrv_index::{DropCounts, IndexError, ScreenItem, ScreenOutcome, ScreenPolicy, screen_item};
 use asrv_storage::{
     IndexItem, IngestRevisionConflict, ItemKey, ItemScope, PrivacyTier, VmemIngest,
 };
@@ -36,6 +36,25 @@ impl From<WirePrivacy> for PrivacyTier {
             WirePrivacy::Pii => Self::Pii,
         }
     }
+}
+
+/// The authored row uses the agent-mem v0.46.0 NoteEntry shape.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AmemBundle {
+    pub machine_id: String,
+    pub project_id: String,
+    pub session_id: String,
+    pub items: Vec<AmemSnapshot>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AmemSnapshot {
+    pub entry_id: String,
+    pub content_sha256: String,
+    pub entry: Value,
+    pub privacy_tier: WirePrivacy,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -137,6 +156,12 @@ pub fn valid_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
+pub(crate) fn valid_project_id(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.encode_utf16().count() <= 400
+        && !value.chars().any(char::is_control)
+}
+
 fn valid_stem(stem: &str) -> bool {
     !stem.is_empty()
         && stem.len() <= 1024
@@ -146,10 +171,13 @@ fn valid_stem(stem: &str) -> bool {
 }
 
 fn valid_sha(hash: &str) -> bool {
-    hash.len() == 64
-        && hash
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    hash.len() == 64 && is_lower_hex(hash)
+}
+
+fn is_lower_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 pub fn screen_snapshot(snapshot: &VmemSnapshot, policy: &ScreenPolicy) -> Result<(), DropCounts> {
@@ -186,6 +214,165 @@ pub fn screen_snapshot(snapshot: &VmemSnapshot, policy: &ScreenPolicy) -> Result
 
 fn error(status: StatusCode, code: &'static str) -> Response {
     (status, Json(json!({"error":code}))).into_response()
+}
+
+pub(crate) async fn ingest_amem(
+    State(state): State<Arc<AppState>>,
+    input: Result<Json<AmemBundle>, JsonRejection>,
+) -> Response {
+    let Json(bundle) = match input {
+        Ok(bundle) => bundle,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return error(StatusCode::PAYLOAD_TOO_LARGE, "bundle_too_large");
+        }
+        Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_amem_bundle"),
+    };
+    let response = tokio::task::spawn_blocking(move || {
+        let mut counts = IngestCounts::default();
+        let Some(accepted) = prepare_amem(&bundle, &state.screen_policy, &mut counts) else {
+            return Ok(None);
+        };
+        let items: Vec<_> = accepted
+            .iter()
+            .map(|(key, body, item)| IndexItem {
+                key,
+                machine_id: &bundle.machine_id,
+                session_id: Some(&bundle.session_id),
+                content_sha256: &item.content_sha256,
+                body,
+                privacy_tier: item.privacy_tier.into(),
+            })
+            .collect();
+        let report = state.storage.ingest_amem(&items, unix_seconds()?)?;
+        counts.uploaded = report.uploaded;
+        counts.deduped = report.deduped;
+        counts.queued_embeddings = report.queued_embeddings;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some(counts))
+    })
+    .await;
+    match response {
+        Ok(Ok(Some(counts))) => Json(counts).into_response(),
+        Ok(Ok(None)) => error(StatusCode::BAD_REQUEST, "invalid_amem_bundle"),
+        Ok(Err(failure))
+            if matches!(
+                failure.downcast_ref::<IndexError>(),
+                Some(IndexError::Conflict(_))
+            ) =>
+        {
+            error(StatusCode::CONFLICT, "entry_conflict")
+        }
+        _ => error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
+    }
+}
+
+fn prepare_amem<'a>(
+    bundle: &'a AmemBundle,
+    policy: &ScreenPolicy,
+    counts: &mut IngestCounts,
+) -> Option<Vec<(ItemKey, String, &'a AmemSnapshot)>> {
+    if !valid_id(&bundle.machine_id)
+        || !valid_project_id(&bundle.project_id)
+        || bundle.session_id.len() != 16
+        || !is_lower_hex(&bundle.session_id)
+        || bundle.items.len() > MAX_INGEST_ITEMS
+    {
+        return None;
+    }
+    let mut accepted = Vec::new();
+    for item in &bundle.items {
+        let body = amem_body(bundle, item)?;
+        match screen_amem(item, policy) {
+            Ok(()) => accepted.push((
+                ItemKey {
+                    scope: ItemScope::Amem,
+                    scope_id: bundle.project_id.clone(),
+                    item_id: item.entry_id.clone(),
+                },
+                body,
+                item,
+            )),
+            Err(dropped) => counts.add_drop(dropped),
+        }
+    }
+    Some(accepted)
+}
+
+fn amem_body(bundle: &AmemBundle, item: &AmemSnapshot) -> Option<String> {
+    let row = item.entry.as_object()?;
+    let string = |key: &str| row.get(key).and_then(Value::as_str);
+    if string("schema") != Some("agent-hub.memory/v1")
+        || string("op") != Some("note")
+        || string("id") != Some(&item.entry_id)
+        || string("machine") != Some(&bundle.machine_id)
+        || string("project") != Some(&bundle.project_id)
+        || string("session") != Some(&bundle.session_id)
+        || !matches!(string("scope"), Some("project" | "shared"))
+        || !matches!(string("tier"), Some("short" | "long"))
+        || !matches!(
+            string("kind"),
+            Some("decision" | "finding" | "contract" | "fail" | "preference")
+        )
+        || !string("at").is_some_and(|at| !at.is_empty() && at.len() <= 64)
+        || !string("peer")
+            .is_some_and(|peer| !peer.trim().is_empty() && peer.encode_utf16().count() <= 64)
+        || !row
+            .get("about")
+            .and_then(Value::as_array)
+            .is_some_and(|about| about.iter().all(Value::is_string))
+        || row.iter().any(|(key, value)| match key.as_str() {
+            "about" => false,
+            "title" | "task" | "supersedes" | "promotedFrom" | "expires" => {
+                !value.is_null() && !value.is_string()
+            }
+            "schema" | "op" | "id" | "at" | "machine" | "project" | "scope" | "tier" | "kind"
+            | "peer" | "session" | "text" => !value.is_string(),
+            "source" => {
+                !value.is_null() && !matches!(value.as_str(), Some("hub" | "person" | "claude-mem"))
+            }
+            _ => true,
+        })
+    {
+        return None;
+    }
+    // NoteEntry identity is the SHA-256 of the sorted, compact payload without id.
+    // Preserve absent vs null fields, which have distinct authored identities.
+    let payload: BTreeMap<_, _> = row.iter().filter(|(key, _)| key.as_str() != "id").collect();
+    let sha = format!("{:x}", Sha256::digest(serde_json::to_vec(&payload).ok()?));
+    if sha != item.content_sha256 || sha[..32] != item.entry_id {
+        return None;
+    }
+    let text = string("text")?;
+    Some(match string("title").filter(|title| !title.is_empty()) {
+        Some(title) => format!("{title}\n{text}"),
+        None => text.to_owned(),
+    })
+}
+
+fn screen_amem(item: &AmemSnapshot, policy: &ScreenPolicy) -> Result<(), DropCounts> {
+    let row = item.entry.as_object().expect("validated authored note");
+    let mut fields: Vec<_> = row.values().filter_map(Value::as_str).collect();
+    let about = row["about"].as_array().expect("validated about nodes");
+    fields.extend(about.iter().filter_map(Value::as_str));
+    let paths: Vec<_> = about
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|node| {
+            node.strip_prefix("path:").or_else(|| {
+                node.strip_prefix("symbol:")
+                    .and_then(|symbol| symbol.split_once('@').map(|(_, path)| path))
+            })
+        })
+        .collect();
+    match screen_item(
+        ScreenItem {
+            text: &fields,
+            paths: &paths,
+        },
+        policy,
+    ) {
+        ScreenOutcome::Accepted(_) => Ok(()),
+        ScreenOutcome::Dropped(counts) => Err(counts),
+    }
 }
 
 pub(crate) async fn ingest_vmem(

@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::{
     http::AppState,
-    ingest::{WirePrivacy, valid_id},
+    ingest::{WirePrivacy, valid_id, valid_project_id},
 };
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -110,7 +110,7 @@ pub(crate) async fn search(
         || input
             .project_id
             .as_deref()
-            .is_some_and(|value| !valid_id(value))
+            .is_some_and(|value| !valid_project_id(value))
         || input
             .vault_id
             .as_deref()
