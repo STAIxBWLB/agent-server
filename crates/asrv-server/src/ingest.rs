@@ -6,7 +6,7 @@ use asrv_storage::{
     IndexItem, IngestRevisionConflict, ItemKey, ItemScope, PrivacyTier, VmemIngest,
 };
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Query, State, rejection::JsonRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{http::AppState, unix_seconds};
+use crate::{auth::Authenticated, http::AppState, unix_seconds};
 
 pub const MAX_INGEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_INGEST_ITEMS: usize = 500;
@@ -214,8 +214,21 @@ fn error(status: StatusCode, code: &'static str) -> Response {
     (status, Json(json!({"error":code}))).into_response()
 }
 
+fn machine_forbidden() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error":"machine_forbidden",
+            "cause":"the ingest machine ID differs from the bearer key's bound machine",
+            "next":"Use a key for the attributed machine or an owner bearer key.",
+        })),
+    )
+        .into_response()
+}
+
 pub(crate) async fn ingest_amem(
     State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Authenticated>,
     input: Result<Json<AmemBundle>, JsonRejection>,
 ) -> Response {
     let Json(bundle) = match input {
@@ -225,6 +238,15 @@ pub(crate) async fn ingest_amem(
         }
         Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_amem_bundle"),
     };
+    if !identity.can_write_machine(&bundle.machine_id)
+        || bundle.items.iter().any(|item| {
+            item.entry["machine"]
+                .as_str()
+                .is_some_and(|machine| !identity.can_write_machine(machine))
+        })
+    {
+        return machine_forbidden();
+    }
     let policy = Arc::clone(&state.screen_policy).read_owned().await;
     let response = tokio::task::spawn_blocking(move || {
         let mut counts = IngestCounts::default();
@@ -411,6 +433,7 @@ pub fn screen_amem(item: &AmemSnapshot, policy: &ScreenPolicy) -> Result<(), Dro
 
 pub(crate) async fn ingest_vmem(
     State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Authenticated>,
     input: Result<Json<VmemBundle>, JsonRejection>,
 ) -> Response {
     let Json(bundle) = match input {
@@ -420,6 +443,9 @@ pub(crate) async fn ingest_vmem(
         }
         Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_vmem_bundle"),
     };
+    if !identity.can_write_machine(&bundle.machine_id) {
+        return machine_forbidden();
+    }
     let mut stems = HashSet::new();
     if !valid_id(&bundle.machine_id)
         || !valid_id(&bundle.vault_id)

@@ -69,7 +69,7 @@ After editing the server's `denyPaths` or `piiPatterns`, run `asrv rescreen --to
 
 Run `asrv token rotate --label LABEL --machine-id MACHINE --out NEW_TOKEN` against the server data directory to add a machine key. Omit `--machine-id` to add an owner key. Deploy the new token, then run `asrv token revoke --key-id OLD_ID` to revoke the old key. The server reads the bearer registry on each request, so rotation and revocation take effect without restarting it. The existing single-token file is read as an owner credential and moves to the multi-key format on the first rotation or revocation.
 
-Index deletion and rescreen require an owner bearer key. A machine bearer key may reconcile only its own machine ID. An owner bearer key can reconcile any machine. An Access identity alone can authenticate ordinary requests.
+Index deletion and rescreen require an owner bearer key. A machine bearer key can ingest and reconcile only data attributed to its own machine ID. Use an owner key for an amem export containing entries from multiple machines. An owner bearer key can reconcile any machine. An Access identity alone can authenticate ordinary requests.
 
 Set `ASRV_ACCESS_SUBJECTS` on the server to an optional comma-separated list of exact email addresses or Access service-token Client IDs. The server checks the identity in the signed Access JWT. Supply `--access-client-id-file` and `--access-client-secret-file` together on the client, or set `ASRV_ACCESS_CLIENT_ID_FILE` and `ASRV_ACCESS_CLIENT_SECRET_FILE`. Use the Access HTTPS endpoint. Commands that need owner or machine authorization also take the corresponding `--token-file`.
 

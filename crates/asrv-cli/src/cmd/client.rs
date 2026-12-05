@@ -141,6 +141,11 @@ impl ApiError {
             } if code == "invalid_screen_policy" => {
                 "Correct denyPaths and piiPatterns in the server's config.json, then re-run asrv rescreen."
             }
+            Self::Response {
+                code: Some(code), ..
+            } if code == "machine_forbidden" => {
+                "Use a bearer key for the attributed machine, or an owner key for mixed-machine pushes."
+            }
             _ => "Check the endpoint, authentication and server status.",
         };
         let why = match self {

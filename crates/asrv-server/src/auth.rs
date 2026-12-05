@@ -64,6 +64,10 @@ pub(crate) enum Authenticated {
 }
 
 impl Authenticated {
+    pub(crate) fn can_write_machine(&self, machine_id: &str) -> bool {
+        !matches!(self, Self::Machine(bound) if bound != machine_id)
+    }
+
     pub(crate) fn can_reconcile(&self, machine_id: &str) -> bool {
         match self {
             Self::Owner => true,
@@ -385,6 +389,15 @@ mod tests {
         ));
         assert_eq!(read_token(&output).unwrap(), token);
         assert!(Principal::load(&fresh_data).unwrap().is_none());
+    }
+
+    #[test]
+    fn ingest_policy_binds_machine_keys_and_preserves_owner_and_access() {
+        let machine = Authenticated::Machine("machine-one".into());
+        assert!(machine.can_write_machine("machine-one"));
+        assert!(!machine.can_write_machine("machine-two"));
+        assert!(Authenticated::Owner.can_write_machine("machine-two"));
+        assert!(Authenticated::Access.can_write_machine("machine-two"));
     }
 
     #[test]

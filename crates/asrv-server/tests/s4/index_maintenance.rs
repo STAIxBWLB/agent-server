@@ -393,3 +393,89 @@ async fn machine_keys_have_scoped_reconciliation_and_live_revocation() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn machine_keys_cannot_ingest_observations_as_another_machine() {
+    let data = tempfile::tempdir().unwrap();
+    let (app, owner, storage) = app(data.path());
+    let machine_id = "0123456789aabbcc";
+    let other_id = "ffeeddccbbaa9988";
+    let token = crate::rotate_token(data.path(), "fixture machine", Some(machine_id), None)
+        .unwrap()
+        .token
+        .unwrap();
+    let vmem = |id, stem| {
+        let mut input = bundle(1, vec![note(stem, "fixture vault note")]);
+        input["machineId"] = json!(id);
+        input
+    };
+    let vmem_route = "/v1/ingest/vmem";
+    // A refused bundle cannot take the write lock or reach any storage mutation.
+    let denied = call(&app, &token, "POST", vmem_route, vmem(other_id, "other")).await;
+    assert_eq!(denied.0, StatusCode::FORBIDDEN);
+    assert_eq!(denied.1["error"], "machine_forbidden");
+    assert!(storage.vmem_hashes("vault").unwrap().is_empty());
+    assert_eq!(
+        call(&app, &token, "POST", vmem_route, vmem(machine_id, "mine"))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, &owner, "POST", vmem_route, vmem(other_id, "other"))
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/amem-v0.49.0.jsonl")).unwrap();
+    let row = |id| {
+        let mut entry = fixture.as_object().unwrap().clone();
+        for extra in ["entryId", "machineId", "contentHash", "id"] {
+            entry.remove(extra);
+        }
+        entry.insert("machine".into(), json!(id));
+        let sha = crate::ingest::amem_hash(&entry, false);
+        let entry_id = &sha[..32];
+        entry.insert("id".into(), json!(entry_id));
+        json!({"entryId":entry_id,"contentSha256":sha,
+            "entry":entry,"privacyTier":"private"})
+    };
+    let amem = |id, items: Vec<serde_json::Value>| {
+        json!({
+            "machineId":id,"projectId":fixture["project"],"sessionId":fixture["session"],"items":items,
+        })
+    };
+    let amem_route = "/v1/ingest/amem";
+    for refused in [
+        amem(other_id, vec![row(other_id)]),
+        amem(machine_id, vec![row(machine_id), row(other_id)]),
+    ] {
+        let (status, response) = call(&app, &token, "POST", amem_route, refused).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(response["error"], "machine_forbidden");
+    }
+    let own = call(
+        &app,
+        &token,
+        "POST",
+        amem_route,
+        amem(machine_id, vec![row(machine_id)]),
+    )
+    .await;
+    assert_eq!(own.0, StatusCode::OK);
+    assert_eq!(own.1["uploaded"], 1);
+    assert_eq!(
+        call(
+            &app,
+            &owner,
+            "POST",
+            amem_route,
+            amem(other_id, vec![row(other_id)])
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+}
