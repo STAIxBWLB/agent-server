@@ -39,9 +39,18 @@ FROM proposals p;
 ";
 
 pub(super) fn insert(db: &mut Connection, proposal: &NewProposal) -> Result<i64> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id = insert_in_transaction(&tx, proposal)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+pub(super) fn insert_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    proposal: &NewProposal,
+) -> Result<i64> {
     proposal.validate()?;
     let draft = serde_json::to_string(proposal)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id = tx.query_row(
         "INSERT INTO proposals (target, scope_id, draft) VALUES (?1, ?2, ?3) RETURNING id",
         params![proposal.target.as_str(), proposal.scope, draft],
@@ -53,7 +62,6 @@ pub(super) fn insert(db: &mut Connection, proposal: &NewProposal) -> Result<i64>
             params![id, source.id, source.sha256],
         )?;
     }
-    tx.commit()?;
     Ok(id)
 }
 

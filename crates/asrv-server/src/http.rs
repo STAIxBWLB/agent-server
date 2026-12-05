@@ -33,7 +33,7 @@ use crate::{ServerConfig, ServerError, access_jwt::AccessVerifier, auth::Princip
 const MAX_CONNECTIONS: usize = 128;
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(30);
 const MAX_REQUESTS: usize = 16;
-const JOB_LEASE: Duration = Duration::from_secs(30);
+const JOB_LEASE: Duration = Duration::from_secs(45);
 
 pub(crate) struct AppState {
     pub(crate) data_dir: PathBuf,
@@ -204,7 +204,14 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             .into_response();
     }
     let storage = Arc::clone(&state.storage);
-    let Ok(Ok(stats)) = tokio::task::spawn_blocking(move || storage.stats()).await else {
+    let data_dir = state.data_dir.clone();
+    let Ok(Ok((stats, enrichment))) = tokio::task::spawn_blocking(move || {
+        let stats = storage.stats()?;
+        let enrichment = crate::enrichment::vmem_enrich::configuration_status(&data_dir);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((stats, enrichment))
+    })
+    .await
+    else {
         return unavailable();
     };
     Json(json!({
@@ -212,6 +219,7 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         "schemaVersion": stats.schema_version,
         "machineCount": stats.machine_count,
         "storageSizeBytes": stats.storage_size_bytes,
+        "vmemEnrichment": enrichment,
         "jobs": {
             "queued": stats.jobs.queued,
             "leased": stats.jobs.leased,
@@ -260,12 +268,44 @@ fn unavailable() -> Response<Body> {
 async fn work_loop(storage: Arc<dyn StorageBackend>, data_dir: PathBuf) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut last_config_error = None;
     loop {
         tick.tick().await;
         let read_storage = Arc::clone(&storage);
+        // ponytail: reload the provider each tick so edits take effect without a restart.
+        // Cache by config file stamp and provider environment override if this becomes hot.
+        let worker_dir = data_dir.clone();
+        let worker_storage = Arc::clone(&storage);
+        let loaded = tokio::task::spawn_blocking(move || {
+            let worker = crate::enrichment::vmem_enrich::VmemEnricher::load(&worker_dir)?;
+            if let Some(worker) = &worker {
+                let _ = worker.queue(worker_storage.as_ref());
+            }
+            Ok::<_, asrv_providers::ProviderError>(worker)
+        })
+        .await;
+        let enricher = match loaded {
+            Ok(Ok(worker)) => {
+                last_config_error = None;
+                worker
+            }
+            Ok(Err(error)) => {
+                let cause = error.to_string();
+                if last_config_error.as_deref() != Some(cause.as_str()) {
+                    eprintln!(
+                        "vmem enrichment configuration failed: {cause} {}",
+                        crate::enrichment::vmem_enrich::CONFIG_NEXT
+                    );
+                    last_config_error = Some(cause);
+                }
+                None
+            }
+            Err(_) => None,
+        };
+        let allow_vmem = enricher.is_some();
         let Ok(Some(job)) = tokio::task::spawn_blocking(move || {
             read_storage
-                .lease_next_job(crate::unix_seconds().ok()?, JOB_LEASE)
+                .lease_worker_job(crate::unix_seconds().ok()?, JOB_LEASE, allow_vmem)
                 .ok()
                 .flatten()
         })
@@ -283,6 +323,12 @@ async fn work_loop(storage: Arc<dyn StorageBackend>, data_dir: PathBuf) {
             {
                 Ok(()) => continue,
                 Err(error) => crate::embed_worker::failure_class(&error),
+            }
+        } else if job.kind == asrv_storage::VMEM_ENRICH {
+            let worker = enricher.expect("enrichment leases require a loaded enricher");
+            match worker.run(&storage, job.clone()).await {
+                Ok(()) => continue,
+                Err(error) => error.job_class(),
             }
         } else {
             JobErrorClass::UnsupportedKind
@@ -479,6 +525,43 @@ mod tests {
                 assert!(!body.contains(&auth));
             }
         }
+
+        std::fs::write(dir.path().join("config.json"), json!({
+            "activeVmemEnrichment":"fixture",
+            "llmProviders":{"fixture":{
+                "endpoint":"http://127.0.0.1:1/v1", "model":"fixture:latest", "version":"1",
+                "onPrem":true, "allowGatewayFallback":false, "acceptedResponseModels":["fixture"]
+            }},
+        }).to_string()).unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/status")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let diagnostic = &payload["vmemEnrichment"];
+        assert_eq!(diagnostic["state"], "misconfigured");
+        assert!(
+            diagnostic["cause"]
+                .as_str()
+                .unwrap()
+                .contains("must be pinned")
+        );
+        assert!(
+            diagnostic["next"]
+                .as_str()
+                .unwrap()
+                .contains("activeVmemEnrichment")
+        );
+        assert!(!diagnostic.to_string().contains("fixture:latest"));
 
         let response = app
             .oneshot(

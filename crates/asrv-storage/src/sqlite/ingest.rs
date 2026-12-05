@@ -316,7 +316,7 @@ pub(super) fn delta(
     limit: u32,
 ) -> Result<Vec<VectorDelta>> {
     let mut stmt = db.prepare(
-        "SELECT d.sequence,d.stem,d.content_sha256,e.model,e.version,e.dimensions,v.vector
+        "SELECT d.sequence,d.stem,d.content_sha256,e.model,e.version,e.dimensions,v.vector,d.created_at,d.upstream_model
          FROM vector_deltas d JOIN item_vectors v ON v.namespace_id=d.namespace_id AND v.kind='vmem'
            AND v.scope_id=d.vault_id AND v.item_id=d.stem AND v.content_sha256=d.content_sha256
          JOIN vmem_notes n ON n.vault_id=d.vault_id AND n.stem=d.stem AND n.content_sha256=d.content_sha256
@@ -332,6 +332,8 @@ pub(super) fn delta(
             version: row.get(4)?,
             dimensions: row.get(5)?,
             bytes: row.get(6)?,
+            created_at: row.get(7)?,
+            upstream_model: row.get(8)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

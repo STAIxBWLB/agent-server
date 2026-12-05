@@ -434,3 +434,39 @@ fn proposals_list_rejects_invalid_scope_before_connecting() {
         assert!(error.contains(hint), "{error}");
     }
 }
+
+#[test]
+fn proposals_export_refuses_nonempty_destination_before_connecting() {
+    let data = tempdir().unwrap();
+    let out = data.path().join("exports");
+    fs::create_dir(&out).unwrap();
+    let existing = out.join("proposal-1-summary.json");
+    fs::write(&existing, "existing export").unwrap();
+    let result = run(
+        data.path(),
+        &[
+            "proposals",
+            "export",
+            "--target",
+            "vmem",
+            "--vault",
+            "vault",
+            "--out",
+            out.to_str().unwrap(),
+            "--endpoint",
+            "invalid",
+        ],
+    );
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("the --out directory is not empty"),
+        "{error}"
+    );
+    assert!(
+        error.contains("Choose a new or empty --out directory"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(existing).unwrap(), "existing export");
+    assert_eq!(fs::read_dir(out).unwrap().count(), 1);
+}

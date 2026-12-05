@@ -2,6 +2,7 @@ mod embedding;
 mod ingest;
 mod llm;
 mod proposals;
+mod vmem_enrichment;
 
 use std::{
     fs, io,
@@ -58,6 +59,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     "DROP TABLE vmem_tombstones;",
     llm::SCHEMA,
     proposals::SCHEMA,
+    vmem_enrichment::SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -165,6 +167,45 @@ impl StorageBackend for SqliteStorageBackend {
     fn ack_proposal(&self, id: i64, ack: &ProposalAck) -> Result<Proposal> {
         let mut db = self.lock()?;
         proposals::ack(&mut db, id, ack)
+    }
+
+    fn queue_vmem_enrichment(
+        &self,
+        recipe: &crate::VmemEnrichmentRecipe<'_>,
+        now: i64,
+    ) -> Result<()> {
+        let mut db = self.lock()?;
+        vmem_enrichment::queue(&mut db, recipe, now)
+    }
+
+    fn vmem_enrichment_input(
+        &self,
+        lease: &JobLease,
+        now: i64,
+    ) -> Result<Option<crate::VmemEnrichmentInput>> {
+        let db = self.lock()?;
+        vmem_enrichment::input(&db, lease, now)
+    }
+
+    fn vmem_current_hash(&self, vault: &str, stem: &str) -> Result<Option<String>> {
+        Ok(self
+            .lock()?
+            .query_row(
+                "SELECT content_sha256 FROM vmem_notes WHERE vault_id=?1 AND stem=?2",
+                params![vault, stem],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    fn finish_vmem_enrichment(
+        &self,
+        lease: &JobLease,
+        drafts: &[NewProposal],
+        now: i64,
+    ) -> Result<()> {
+        let mut db = self.lock()?;
+        vmem_enrichment::finish(&mut db, lease, drafts, now)
     }
 
     fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport> {
@@ -377,7 +418,12 @@ impl StorageBackend for SqliteStorageBackend {
         Ok(id)
     }
 
-    fn lease_next_job(&self, now: i64, lease_for: Duration) -> Result<Option<JobLease>> {
+    fn lease_worker_job(
+        &self,
+        now: i64,
+        lease_for: Duration,
+        allow_vmem: bool,
+    ) -> Result<Option<JobLease>> {
         let seconds = i64::try_from(lease_for.as_secs())?;
         if seconds == 0 || lease_for.subsec_nanos() != 0 {
             return Err(io::Error::new(
@@ -407,9 +453,20 @@ impl StorageBackend for SqliteStorageBackend {
                 "UPDATE jobs SET state = 'leased', attempts = attempts + 1, leased_until = ?2
                  WHERE id = (
                     SELECT id FROM jobs WHERE state IN ('queued', 'failed') AND available_at <= ?1
-                    ORDER BY available_at, id LIMIT 1
+                    AND (?3 OR kind <> ?4)
+                    ORDER BY CASE
+                        WHEN kind = ?5 THEN 0
+                        WHEN kind = ?4 AND attempts > 0 THEN 2
+                        ELSE 1
+                    END, available_at, id LIMIT 1
                  ) RETURNING id, kind, attempts",
-                params![now, expires],
+                params![
+                    now,
+                    expires,
+                    allow_vmem,
+                    crate::VMEM_ENRICH,
+                    crate::EMBED_BATCH
+                ],
                 |row| {
                     Ok(JobLease {
                         id: row.get(0)?,
@@ -433,18 +490,20 @@ impl StorageBackend for SqliteStorageBackend {
 
     fn fail_job(&self, lease: &JobLease, now: i64, error: JobErrorClass) -> Result<bool> {
         let retry_at = now.saturating_add(1_i64 << lease.attempt.min(8));
+        let (error_class, enrichment_error_class) = error.storage_columns();
         Ok(self.lock()?.execute(
             "UPDATE jobs SET state = CASE
                     WHEN ?6 OR attempts >= max_attempts THEN 'dead_letter' ELSE 'failed' END,
-                leased_until = NULL, error_class = ?4, available_at = ?5
+                leased_until = NULL, error_class = ?4, available_at = ?5, enrichment_error_class = ?7
              WHERE id = ?1 AND attempts = ?2 AND state = 'leased' AND leased_until > ?3",
             params![
                 lease.id,
                 lease.attempt,
                 now,
-                error.as_str(),
+                error_class,
                 retry_at,
-                error.is_terminal()
+                error.is_terminal(),
+                enrichment_error_class
             ],
         )? == 1)
     }
@@ -452,7 +511,7 @@ impl StorageBackend for SqliteStorageBackend {
     fn list_dead_letter_jobs(&self, limit: u32) -> Result<Vec<DeadLetter>> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(
-            "SELECT id, kind, attempts, error_class FROM jobs WHERE state = 'dead_letter'
+            "SELECT id, kind, attempts, coalesce(enrichment_error_class,error_class) FROM jobs WHERE state = 'dead_letter'
              ORDER BY id LIMIT ?1",
         )?;
         let rows = statement.query_map([limit], |row| {
@@ -465,6 +524,11 @@ impl StorageBackend for SqliteStorageBackend {
                 "embedding_client" => JobErrorClass::EmbeddingClient,
                 "embedding_response" => JobErrorClass::EmbeddingResponse,
                 "embedding_transient" => JobErrorClass::EmbeddingTransient,
+                "provider_model_mismatch" => JobErrorClass::ProviderModelMismatch,
+                "enrichment_input" => JobErrorClass::EnrichmentInput,
+                "enrichment_response" => JobErrorClass::EnrichmentResponse,
+                "enrichment_config" => JobErrorClass::EnrichmentConfig,
+                "enrichment_auth" => JobErrorClass::EnrichmentAuth,
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };
             Ok(DeadLetter {
@@ -482,8 +546,27 @@ impl JobErrorClass {
     fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::EmbeddingConfig | Self::EmbeddingClient | Self::EmbeddingResponse
+            Self::EmbeddingConfig
+                | Self::EmbeddingClient
+                | Self::EmbeddingResponse
+                | Self::ProviderModelMismatch
+                | Self::EnrichmentInput
+                | Self::EnrichmentResponse
+                | Self::EnrichmentConfig
+                | Self::EnrichmentAuth
         )
+    }
+
+    fn storage_columns(self) -> (Option<&'static str>, Option<&'static str>) {
+        let class = self.as_str();
+        match self {
+            Self::ProviderModelMismatch
+            | Self::EnrichmentInput
+            | Self::EnrichmentResponse
+            | Self::EnrichmentConfig
+            | Self::EnrichmentAuth => (None, Some(class)),
+            _ => (Some(class), None),
+        }
     }
 
     fn as_str(self) -> &'static str {
@@ -495,6 +578,11 @@ impl JobErrorClass {
             Self::EmbeddingClient => "embedding_client",
             Self::EmbeddingResponse => "embedding_response",
             Self::EmbeddingTransient => "embedding_transient",
+            Self::ProviderModelMismatch => "provider_model_mismatch",
+            Self::EnrichmentInput => "enrichment_input",
+            Self::EnrichmentResponse => "enrichment_response",
+            Self::EnrichmentConfig => "enrichment_config",
+            Self::EnrichmentAuth => "enrichment_auth",
         }
     }
 }
@@ -516,7 +604,7 @@ mod tests {
         }
         let storage = SqliteStorageBackend::open(data.path()).unwrap();
         let storage: &dyn StorageBackend = &storage;
-        assert_eq!(storage.ping().unwrap(), 7);
+        assert_eq!(storage.ping().unwrap(), 8);
         assert_eq!(storage.stats().unwrap().machine_count, 1);
 
         let key = ItemKey {

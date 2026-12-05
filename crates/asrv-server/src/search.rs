@@ -262,7 +262,18 @@ pub struct DeltaItem {
     pub model: String,
     pub version: String,
     pub dimensions: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub producer: Option<DeltaProducer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
     pub vector_float32_base64: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct DeltaProducer {
+    pub skill: String,
+    pub model: String,
+    pub version: String,
 }
 
 pub(crate) async fn delta(
@@ -288,15 +299,26 @@ pub(crate) async fn delta(
         let next_cursor = rows.last().map_or(query.since, |row| row.cursor);
         let items = rows
             .into_iter()
-            .map(|row| DeltaItem {
-                stem: row.stem,
-                expected_sha: row.expected_sha,
-                model: row.model,
-                version: row.version,
-                dimensions: row.dimensions,
-                vector_float32_base64: STANDARD.encode(row.bytes),
+            .map(|row| {
+                Ok::<_, crate::ServerError>(DeltaItem {
+                    stem: row.stem,
+                    expected_sha: row.expected_sha,
+                    model: row.model,
+                    version: row.version.clone(),
+                    dimensions: row.dimensions,
+                    producer: row.upstream_model.map(|model| DeltaProducer {
+                        skill: "asrv-embedding".into(),
+                        model,
+                        version: row.version,
+                    }),
+                    created_at: row
+                        .created_at
+                        .map(crate::enrichment::creation_timestamp)
+                        .transpose()?,
+                    vector_float32_base64: STANDARD.encode(row.bytes),
+                })
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(DeltaResponse { next_cursor, items })
     })
     .await;

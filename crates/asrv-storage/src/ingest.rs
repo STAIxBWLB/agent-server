@@ -47,6 +47,8 @@ pub struct VectorDelta {
     pub version: String,
     pub dimensions: u32,
     pub bytes: Vec<u8>,
+    pub created_at: Option<i64>,
+    pub upstream_model: Option<String>,
 }
 
 pub fn valid_vmem_stem(stem: &str) -> bool {

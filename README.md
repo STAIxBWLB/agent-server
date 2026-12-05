@@ -43,6 +43,12 @@ Use `asrv proposals list --target vmem --scope VAULT --token-file FILE` to list 
 
 Authenticated clients can list proposals at `GET /v1/proposals` using `target`, `scope`, and optional `status`, `limit`, and `afterId`. The pending page labels entries whose source changed or disappeared as `stale`. Acknowledge a proposal at `POST /v1/proposals/{id}/ack` with `status` set to `pulled`, `applied`, `rejected`, or `stale` and an optional `localReceiptId`. Acknowledgement updates the proposal record only. For a proposal with stale sources, the server accepts only a stale acknowledgement. Terminal acknowledgements are preserved.
 
+Set `activeVmemEnrichment` in `config.json` to a named LLM provider to enable vmem enrichment. The worker queues current note revisions for that prompt and model configuration. It produces bounded summaries, inferred links to existing notes in the same vault, and assertion candidates with a literal source quote. A restricted note routed to an off-premises provider produces a usage-ledger abstention. `asrv status` reports invalid enrichment configuration and how to correct it. Deterministic input, output, and model failures remain in the dead-letter queue for that revision and recipe. Transient and credential failures can retry after a five-minute cooldown using the existing job record. New note revisions take precedence over retried ones.
+
+`asrv proposals export --target vmem --vault VAULT --out DIR` writes separate JSON files for pending proposals. Use the infer-link files with `vmem proposal submit` and the summary files with `vmem_enrichment_intake` from [vault-mem v0.22.0](https://github.com/STAIxBWLB/vault-mem/blob/v0.22.0/docs/reference/mcp-and-setup.md#enrichment-intake). `--out -` emits a JSON bundle with `operations`, `intake`, and skip counts. Review assertion candidates through `asrv proposals list --json`. Choose a new or empty export directory on each run. The export does not acknowledge proposals. Summary records identify the producing skill as `asrv-vmem-enrich`.
+
+`asrv vmem-sync VAULT --namespace ID --intake` emits embedding intake inputs alongside the delta cursor. It identifies the skill as `asrv-embedding` and uses the recorded upstream response model and vector creation time. Vectors produced before recording this provenance are available in the raw delta but require regeneration in a new embedding namespace for intake export.
+
 ## CLI reference
 
 - `asrv serve` starts the API and worker on `127.0.0.1:8790` by default. Use `--no-worker` for an API-only process.
@@ -52,6 +58,7 @@ Authenticated clients can list proposals at `GET /v1/proposals` using `target`, 
 - `asrv status` reports storage and queue counts using an owner token supplied by `--token-file FILE`.
 - `asrv index rebuild` queues a background embedding rebuild.
 - `asrv index switch` activates a fully covered namespace.
+- `asrv proposals export` exports pending vmem proposals.
 - `asrv proposals list` lists a page of model-derived proposals.
 - `asrv push` screens and uploads curated amem entries and changed vmem notes.
 - `asrv search` queries the index with lexical, semantic or hybrid ranking.

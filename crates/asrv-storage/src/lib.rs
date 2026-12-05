@@ -5,6 +5,7 @@ mod ingest;
 mod llm;
 mod proposals;
 mod sqlite;
+mod vmem_enrichment;
 
 pub use asrv_index::{
     EmbeddingNamespace, IndexError, IndexItem, ItemKey, ItemScope, ItemVector, PrivacyTier,
@@ -21,6 +22,7 @@ pub use ingest::{
 pub use llm::{LlmTaskClass, LlmUsage, LlmUsageStatus};
 pub use proposals::*;
 pub use sqlite::SqliteStorageBackend;
+pub use vmem_enrichment::{VMEM_ENRICH, VmemEnrichmentInput, VmemEnrichmentRecipe};
 
 use std::{error::Error, path::Path, time::Duration};
 
@@ -77,6 +79,11 @@ pub enum JobErrorClass {
     EmbeddingClient,
     EmbeddingResponse,
     EmbeddingTransient,
+    ProviderModelMismatch,
+    EnrichmentInput,
+    EnrichmentResponse,
+    EnrichmentConfig,
+    EnrichmentAuth,
 }
 
 pub trait StorageBackend: Send + Sync {
@@ -96,6 +103,20 @@ pub trait StorageBackend: Send + Sync {
     fn insert_proposal(&self, proposal: &NewProposal) -> Result<i64>;
     fn list_proposals(&self, query: &ProposalQuery) -> Result<ProposalPage>;
     fn ack_proposal(&self, id: i64, ack: &ProposalAck) -> Result<Proposal>;
+
+    fn queue_vmem_enrichment(&self, recipe: &VmemEnrichmentRecipe<'_>, now: i64) -> Result<()>;
+    fn vmem_enrichment_input(
+        &self,
+        lease: &JobLease,
+        now: i64,
+    ) -> Result<Option<VmemEnrichmentInput>>;
+    fn vmem_current_hash(&self, vault: &str, stem: &str) -> Result<Option<String>>;
+    fn finish_vmem_enrichment(
+        &self,
+        lease: &JobLease,
+        drafts: &[NewProposal],
+        now: i64,
+    ) -> Result<()>;
 
     fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport>;
 
@@ -163,7 +184,16 @@ pub trait StorageBackend: Send + Sync {
     /// Return the durable job ID, including on repeated submissions of the same key.
     fn enqueue_job(&self, job: NewJob<'_>, now: i64) -> Result<i64>;
     /// Lease the next eligible job using Unix-second timestamps.
-    fn lease_next_job(&self, now: i64, lease_for: Duration) -> Result<Option<JobLease>>;
+    fn lease_next_job(&self, now: i64, lease_for: Duration) -> Result<Option<JobLease>> {
+        self.lease_worker_job(now, lease_for, true)
+    }
+    /// Prefer ready embedding work. Skip enrichment while its provider is unavailable.
+    fn lease_worker_job(
+        &self,
+        now: i64,
+        lease_for: Duration,
+        allow_vmem: bool,
+    ) -> Result<Option<JobLease>>;
     /// Return false if this lease has expired or been superseded.
     fn complete_job(&self, lease: &JobLease, now: i64) -> Result<bool>;
     /// Return false if this lease has expired or been superseded.
