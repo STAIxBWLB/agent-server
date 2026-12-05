@@ -31,7 +31,9 @@ pub fn run(cli: &Cli, command: &IndexCommand, data_dir: &Path) -> Result<(), Fai
                     Failure::new(
                         "could not queue the embedding rebuild",
                         error.to_string(),
-                        "Check config.json and the data directory.",
+                        error
+                            .schema_upgrade_hint()
+                            .unwrap_or("Check config.json and the data directory."),
                     )
                 })?;
             report_progress(
@@ -56,10 +58,15 @@ pub fn run(cli: &Cli, command: &IndexCommand, data_dir: &Path) -> Result<(), Fai
                     Failure::new(
                         "could not switch the embedding namespace",
                         error.to_string(),
-                        error.downcast_ref::<EmbeddingSwitchError>().map_or(
-                            "Check the data directory and storage permissions.",
-                            |refusal| refusal.next,
-                        ),
+                        error
+                            .downcast_ref::<asrv_storage::SchemaTooNew>()
+                            .map(|_| asrv_storage::SchemaTooNew::NEXT)
+                            .or_else(|| {
+                                error
+                                    .downcast_ref::<EmbeddingSwitchError>()
+                                    .map(|refusal| refusal.next)
+                            })
+                            .unwrap_or("Check the data directory and storage permissions."),
                     )
                 })?;
             report_progress(

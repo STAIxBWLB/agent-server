@@ -20,7 +20,7 @@ use std::{
 };
 
 use asrv_server::{ServerConfig, create_token, read_token, serve};
-use asrv_storage::{SqliteStorageBackend, StorageBackend};
+use asrv_storage::SqliteStorageBackend;
 use clap::{CommandFactory, FromArgMatches};
 use cli::{Cli, Command, TokenCommand};
 use serde::Serialize;
@@ -126,7 +126,9 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
             Failure::new(
                 "could not start or run the server",
                 error.to_string(),
-                "Check `asrv serve --help` for configuration.",
+                error
+                    .schema_upgrade_hint()
+                    .unwrap_or("Check `asrv serve --help` for configuration."),
             )
         }),
         Command::Token { command } => match command {
@@ -162,15 +164,6 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
             }
         },
         Command::Backup { out, data_dir } => {
-            let backup_error = |_| {
-                Failure::new(
-                    "could not create the SQLite backup",
-                    "the source database or destination is unavailable",
-                    "Check --data-dir and choose a new writable --out file.",
-                )
-            };
-            // Opening storage initializes a missing database. A backup must target
-            // an existing store, so fail before opening if its file is absent.
             if !data_dir.join("server.db").is_file() {
                 return Err(Failure::new(
                     "could not create the SQLite backup",
@@ -178,8 +171,21 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
                     "Check --data-dir or start `asrv serve` to initialize storage.",
                 ));
             }
-            let storage = SqliteStorageBackend::open(data_dir).map_err(backup_error)?;
-            storage.backup(out).map_err(backup_error)?;
+            SqliteStorageBackend::backup_read_only(data_dir, out).map_err(|error| {
+                if let Some(schema) = error.downcast_ref::<asrv_storage::SchemaTooNew>() {
+                    Failure::new(
+                        "could not create the SQLite backup",
+                        schema.to_string(),
+                        asrv_storage::SchemaTooNew::NEXT,
+                    )
+                } else {
+                    Failure::new(
+                        "could not create the SQLite backup",
+                        "the source database or destination is unavailable",
+                        "Check --data-dir and choose a new writable --out file.",
+                    )
+                }
+            })?;
             output(
                 cli,
                 "Backup saved",

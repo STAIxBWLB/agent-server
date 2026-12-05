@@ -38,7 +38,7 @@ fn stage_with_config(
         &provider.namespace(),
         provider.on_prem(),
     );
-    let storage = SqliteStorageBackend::open(data_dir).map_err(|_| ServerError::Storage)?;
+    let storage = SqliteStorageBackend::open(data_dir).map_err(ServerError::storage_open)?;
     let job_id = storage
         .stage_embedding(&stage, unix_seconds()?)
         .map_err(stage_error)?;

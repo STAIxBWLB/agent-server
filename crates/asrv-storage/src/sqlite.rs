@@ -2,6 +2,8 @@ mod embedding;
 mod index_maintenance;
 mod ingest;
 mod llm;
+#[cfg(test)]
+mod migration_tests;
 mod proposals;
 mod vmem_enrichment;
 
@@ -74,6 +76,10 @@ impl SqliteStorageBackend {
         <Self as StorageBackend>::open(data_dir)
     }
 
+    pub fn backup_read_only(data_dir: &Path, destination: &Path) -> Result<()> {
+        backup_file(&data_dir.join("server.db"), destination)
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
         self.connection
             .lock()
@@ -81,12 +87,21 @@ impl SqliteStorageBackend {
     }
 }
 
+fn backup_file(source: &Path, destination: &Path) -> Result<()> {
+    asrv_index::backup_read_only(source, destination, u32::try_from(MIGRATIONS.len())?)
+}
+
 impl StorageBackend for SqliteStorageBackend {
     fn open(data_dir: &Path) -> Result<Self> {
         fs::create_dir_all(data_dir)?;
         let path = data_dir.join("server.db");
-        let mut connection = asrv_index::open(&path)?;
-        asrv_index::migrate(&mut connection, MIGRATIONS)?;
+        let connection =
+            asrv_index::open_with_migrations(&path, MIGRATIONS).map_err(|error| match error {
+                asrv_index::MigrationError::SchemaTooNew(error) => Box::new(error),
+                asrv_index::MigrationError::Sqlite(error) => {
+                    Box::new(error) as Box<dyn std::error::Error + Send + Sync>
+                }
+            })?;
         Ok(Self {
             path,
             connection: Mutex::new(connection),
@@ -142,8 +157,7 @@ impl StorageBackend for SqliteStorageBackend {
 
     fn backup(&self, destination: &Path) -> Result<()> {
         // A separate connection lets this backend continue serving while SQLite makes the snapshot.
-        let connection = asrv_index::open(&self.path)?;
-        asrv_index::backup(&connection, destination)
+        backup_file(&self.path, destination)
     }
 
     fn record_llm_usage(&self, entry: &LlmUsage) -> Result<()> {

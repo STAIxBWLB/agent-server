@@ -887,3 +887,39 @@ fn token_rotate_and_revoke_commands_keep_separate_keys() {
     assert_eq!(fs::read(&machine).unwrap(), machine_before);
     assert!(owner.is_file());
 }
+
+#[test]
+fn storage_commands_refuse_a_schema_newer_than_the_binary() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"embeddingProviders":{"local":{"endpoint":"http://127.0.0.1:1/v1","model":"fixture","version":"1","dimensions":2,"onPrem":true}}}"#,
+    ).unwrap();
+    let database = dir.path().join("server.db");
+    let mut connection = asrv_index::open(&database).unwrap();
+    asrv_index::migrate(&mut connection, &[""; 1000]).unwrap();
+    drop(connection);
+    let original = fs::read(&database).unwrap();
+    let destination = dir.path().join("backup.db");
+    // Reserve the port so a server that unexpectedly gets past the schema check exits too.
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reserved.local_addr().unwrap().port().to_string();
+    for args in [
+        vec!["backup", "--out", destination.to_str().unwrap()],
+        vec!["serve", "--port", &port, "--no-worker"],
+        vec!["index", "rebuild", "--provider", "local"],
+        vec!["index", "switch", "--namespace", "fixture", "--confirm"],
+    ] {
+        let result = run(dir.path(), &args);
+        assert!(!result.status.success(), "{args:?}");
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("binary older than data"), "{args:?} {error}");
+        assert!(error.contains("database schema 1000"), "{args:?} {error}");
+        assert!(
+            error.contains("Run a newer asrv binary"),
+            "{args:?} {error}"
+        );
+    }
+    assert!(!destination.exists());
+    assert_eq!(fs::read(database).unwrap(), original);
+}

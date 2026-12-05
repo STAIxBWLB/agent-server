@@ -73,7 +73,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
     }
 
     let storage: Arc<dyn StorageBackend> =
-        Arc::new(SqliteStorageBackend::open(&config.data_dir).map_err(|_| ServerError::Storage)?);
+        Arc::new(SqliteStorageBackend::open(&config.data_dir).map_err(ServerError::storage_open)?);
     let listener = BoundedListener {
         tcp: TcpListener::bind(config.address)
             .await
@@ -639,6 +639,66 @@ mod tests {
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(payload.as_object().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn documented_restore_preserves_indexed_data_principals_and_config() {
+        let source = tempfile::tempdir().unwrap();
+        let original = SqliteStorageBackend::open(source.path()).unwrap();
+        original
+            .upsert_machine(asrv_storage::MachineMeta {
+                machine_id: "fixture",
+                last_seen_at: 1,
+            })
+            .unwrap();
+        let token = crate::create_token(source.path(), None)
+            .unwrap()
+            .token
+            .unwrap();
+        let machine_token = crate::rotate_token(source.path(), "fixture", Some("fixture"), None)
+            .unwrap()
+            .token
+            .unwrap();
+        let config = r#"{"piiPatterns":["fixture-policy-marker"]}"#;
+        std::fs::write(source.path().join("config.json"), config).unwrap();
+
+        let restore = tempfile::tempdir().unwrap();
+        SqliteStorageBackend::backup_read_only(source.path(), &restore.path().join("server.db"))
+            .unwrap();
+        std::fs::create_dir(restore.path().join("auth")).unwrap();
+        for file in ["auth/principal.json", "config.json"] {
+            std::fs::copy(source.path().join(file), restore.path().join(file)).unwrap();
+        }
+        let storage = Arc::new(SqliteStorageBackend::open(restore.path()).unwrap());
+        let config_path = restore.path().join("config.json");
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), config);
+        let app = router(AppState {
+            data_dir: restore.path().to_owned(),
+            load_embedding_config: asrv_providers::EmbeddingConfig::load,
+            screen_policy: Arc::new(RwLock::new(
+                crate::ingest::load_screen_policy(&config_path).unwrap(),
+            )),
+            storage,
+            access: None,
+            started: Instant::now(),
+        });
+        for credential in [token, machine_token] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/v1/status")
+                        .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(status["machineCount"], 1);
+        }
     }
 }
 
