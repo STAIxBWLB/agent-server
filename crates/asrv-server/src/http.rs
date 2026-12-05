@@ -125,6 +125,11 @@ fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(crate::ingest::MAX_INGEST_BYTES)),
         )
         .route("/v1/ingest/cursors", get(crate::ingest::cursors))
+        .route("/v1/proposals", get(crate::proposals_routes::list))
+        .route(
+            "/v1/proposals/{id}/ack",
+            post(crate::proposals_routes::ack).layer(DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/v1/search",
             post(crate::search::search).layer(DefaultBodyLimit::max(8192)),
@@ -494,3 +499,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../tests/s2/routes.rs"]
 mod s2_tests;
+
+#[cfg(test)]
+#[path = "../tests/s3/proposals.rs"]
+mod proposal_tests;

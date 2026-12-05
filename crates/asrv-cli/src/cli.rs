@@ -82,6 +82,11 @@ pub enum Command {
     Push(crate::push::PushCommand),
     /// Search indexed content.
     Search(crate::search::SearchCommand),
+    /// Read model-derived proposals.
+    Proposals {
+        #[command(subcommand)]
+        command: crate::proposals::ProposalsCommand,
+    },
     /// Export a page of vmem enrichment vectors as JSON.
     VmemSync(crate::vmem_sync::VmemSyncCommand),
     /// Print the binary version.

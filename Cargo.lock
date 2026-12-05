@@ -137,7 +137,10 @@ version = "0.1.0"
 dependencies = [
  "asrv-index",
  "rusqlite",
+ "serde",
+ "serde_json",
  "tempfile",
+ "time",
 ]
 
 [[package]]

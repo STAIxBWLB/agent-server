@@ -3,6 +3,7 @@
 mod embedding;
 mod ingest;
 mod llm;
+mod proposals;
 mod sqlite;
 
 pub use asrv_index::{
@@ -17,6 +18,7 @@ pub use ingest::{
     IngestCursor, IngestReport, IngestRevisionConflict, SearchDetails, VectorDelta, VmemIngest,
 };
 pub use llm::{LlmTaskClass, LlmUsage, LlmUsageStatus};
+pub use proposals::*;
 pub use sqlite::SqliteStorageBackend;
 
 use std::{error::Error, path::Path, time::Duration};
@@ -89,6 +91,10 @@ pub trait StorageBackend: Send + Sync {
 
     fn record_llm_usage(&self, entry: &LlmUsage) -> Result<()>;
     fn llm_usage_for_job(&self, job_id: i64) -> Result<Vec<LlmUsage>>;
+
+    fn insert_proposal(&self, proposal: &NewProposal) -> Result<i64>;
+    fn list_proposals(&self, query: &ProposalQuery) -> Result<ProposalPage>;
+    fn ack_proposal(&self, id: i64, ack: &ProposalAck) -> Result<Proposal>;
 
     fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport>;
 

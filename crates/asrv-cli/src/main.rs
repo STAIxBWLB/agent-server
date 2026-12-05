@@ -4,6 +4,8 @@ mod cli;
 #[path = "cmd/index_admin.rs"]
 mod index_admin;
 mod probe;
+#[path = "cmd/proposals.rs"]
+mod proposals;
 #[path = "cmd/push.rs"]
 mod push;
 #[path = "cmd/search.rs"]
@@ -83,6 +85,7 @@ async fn main() -> ExitCode {
 
 async fn run(cli: &Cli) -> Result<(), Failure> {
     match &cli.command {
+        Command::Proposals { command } => proposals::run(cli, command).await,
         Command::Push(command) => push::run(cli, command).await,
         Command::Search(command) => search::run(cli, command).await,
         Command::VmemSync(command) => vmem_sync::run(command).await,
