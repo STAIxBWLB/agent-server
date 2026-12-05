@@ -134,13 +134,12 @@ Build the image with `docker compose --env-file .env.example build`. Create the 
 
 Run `docker compose --env-file .env.example up -d asrv` to publish on loopback. For a deployment behind a tunnel, run `docker compose --env-file .env.example --profile tunnel up -d asrv-tunnel` and connect the tunnel to the Compose network. Run only one service against the data directory. Set both `ASRV_ACCESS_TEAM` and `ASRV_ACCESS_AUD` in the Compose env file to enable Cloudflare Access JWT verification for the tunnel deployment.
 
-## License
-
-MIT, STAIx Inc.
-
-
 ## Agent Console plugin
 
 `console/plugin.ts` is an API 1 plugin for agent-console 0.4.1. Register it with agent-suite when it is available in your installation, or create `$AGENTHUB_HOME/console/plugins/asrv.json` with `api: 1`, `tool: "asrv"`, the absolute plugin path in `module`, and the SHA-256 of that file in `sha256`. Run `acon plugins` to verify registration.
 
 Set `ASRV_ENDPOINT` and `ASRV_TOKEN_FILE` in the console server environment. Set `ASRV_CONSOLE_AMEM_PROJECT` and/or `ASRV_CONSOLE_VMEM_VAULT` to read pending proposals from those scopes. Search displays origin and scores. Lineage displays attested links. System displays queue health and vault enrichment availability.
+
+## License
+
+MIT, STAIx Inc.

@@ -32,7 +32,7 @@ function panel(host: ConsoleHost) {
   type Data = Record<string, unknown>;
   function render(data: Data) {
     if (data.error) {
-      results.replaceChildren(ui.empty(String(data.error)));
+      results.replaceChildren(ui.empty(String(data.cause ?? data.error), String(data.nextStep ?? "")));
     } else if (active === "note-search") {
       const hits = (data.hits ?? []) as Data[];
       results.replaceChildren(...hits.map((hit) => ui.row({
@@ -96,7 +96,31 @@ function panel(host: ConsoleHost) {
 
 const PANEL = `export default ${panel.toString()};`;
 const empty = { items: [], hits: [], total: 0 };
-const failure = { error: "The Agent server could not be read. Check ASRV_ENDPOINT, the bearer token and server status." };
+const transportFailure = {
+  error: "transport_error",
+  cause: "The Agent server could not be reached or its response was unreadable.",
+  nextStep: "Check ASRV_ENDPOINT and the server status, then retry.",
+};
+
+const authFailure = {
+  error: "unauthorized",
+  cause: "The Agent server refused the bearer credential.",
+  nextStep: "Check ASRV_TOKEN_FILE and the server permissions.",
+};
+
+class RequestFailure extends Error {
+  constructor(readonly details: { error: string; cause: string; nextStep: string }) {
+    super(details.cause);
+  }
+}
+
+function details(error: unknown) {
+  return error instanceof RequestFailure ? error.details : transportFailure;
+}
+
+const MAX_INBOX_PAGES = 4;
+const MAX_INBOX_ITEMS = 50;
+const INBOX_TRUNCATED = "Proposal scan limit reached. Older pending proposals can hide other matches.";
 
 type Proposal = { id: number; kind: string; status: string; origin: string; producer: { createdAt: string } };
 type Hit = { entryId?: string; vaultId?: string; stem?: string; origin: string; score?: number;
@@ -112,6 +136,7 @@ function openProvider(options: Options): ConsoleProvider {
   }
   const prefix = base.pathname.replace(/\/$/, "");
   let deadLetterObserved: string | undefined;
+  let truncatedObserved: string | undefined;
   async function request<T>(route: string, body?: Record<string, unknown>): Promise<T> {
     const response = await fetch(new URL(prefix + route, base), {
       redirect: "error",
@@ -120,23 +145,49 @@ function openProvider(options: Options): ConsoleProvider {
       ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
       signal: AbortSignal.timeout(3_000),
     });
-    if (!response.ok) throw new Error("Agent server request failed.");
+    if (response.status === 401) throw new RequestFailure(authFailure);
+    if (!response.ok) {
+      const body = await response.json().catch(() => null) as Record<string, unknown> | null;
+      const field = (key: string, fallback: string) => {
+        const text = body?.[key];
+        return typeof text === "string" && text.trim() && text.length <= 1024 ? text : fallback;
+      };
+      throw new RequestFailure({
+        error: field("error", "api_error"),
+        cause: field("cause", `The Agent server returned HTTP ${response.status}.`),
+        nextStep: field("nextStep", "Check the requested resource and server status."),
+      });
+    }
     return await response.json() as T;
   }
   const getStatus = () => request<Status>("/v1/status");
-  async function proposals(target: string, scope: string): Promise<InboxItem[]> {
-    const params = new URLSearchParams({ target, scope, status: "pending", limit: "50" });
-    const page = await request<{ items: Proposal[] }>(`/v1/proposals?${params}`);
-    return page.items.filter((item) =>
-      item.status === "pending" && item.origin === "model-derived"
-      && ["consolidate", "contradicts", "infer-link"].includes(item.kind)
-      && Number.isSafeInteger(item.id) && Number.isFinite(Date.parse(item.producer.createdAt)),
-    ).map((item) => ({
-      id: `proposal:${item.id}`, kind: item.kind, title: `${item.kind} proposal #${item.id}`,
-      at: item.producer.createdAt, group: "candidate", verbs: [],
-      link: { panel: "lineage", params: { ref: `proposal:${item.id}` } },
-    }));
+
+  async function proposals(target: string, scope?: string) {
+    const items: InboxItem[] = [];
+    if (!scope) return { items, truncated: false };
+    let after = 0;
+    for (let index = 0; index < MAX_INBOX_PAGES; index++) {
+      const params = new URLSearchParams({ target, scope, status: "pending", limit: "50", afterId: String(after) });
+      const page = await request<{ items: Proposal[]; nextAfterId: number | null }>(`/v1/proposals?${params}`);
+      for (const item of page.items) {
+        if (item.status !== "pending" || item.origin !== "model-derived"
+            || !["consolidate", "contradicts", "infer-link"].includes(item.kind)
+            || !Number.isSafeInteger(item.id) || !Number.isFinite(Date.parse(item.producer.createdAt))) continue;
+        if (items.length === MAX_INBOX_ITEMS) return { items, truncated: true };
+        items.push({
+          id: `proposal:${item.id}`, kind: item.kind, title: `${item.kind} proposal #${item.id}`,
+          at: item.producer.createdAt, group: "candidate", verbs: [],
+          link: { panel: "lineage", params: { ref: `proposal:${item.id}` } },
+        });
+      }
+      const next = page.nextAfterId;
+      if (next == null) return { items, truncated: false };
+      if (!Number.isSafeInteger(next) || next <= after || items.length === MAX_INBOX_ITEMS) break;
+      after = next;
+    }
+    return { items, truncated: true };
   }
+
   const snapshot: ConsoleProvider["snapshot"] = async ({ panel, q, ref, limit }) => {
     try {
       if (panel === "search" || panel === "note-search") {
@@ -164,13 +215,13 @@ function openProvider(options: Options): ConsoleProvider {
       }
       if (panel === "inbox") {
         const [amem, vmem, status] = await Promise.allSettled([
-          options.project ? proposals("amem", options.project) : [],
-          options.vault ? proposals("vmem", options.vault) : [],
+          proposals("amem", options.project),
+          proposals("vmem", options.vault),
           getStatus(),
         ]);
         const items = [
-          ...(amem.status === "fulfilled" ? amem.value : []),
-          ...(vmem.status === "fulfilled" ? vmem.value : []),
+          ...(amem.status === "fulfilled" ? amem.value.items : []),
+          ...(vmem.status === "fulfilled" ? vmem.value.items : []),
         ];
         if (status.status === "fulfilled" && (status.value.jobs?.deadLetter ?? 0) > 0) {
           deadLetterObserved ??= new Date().toISOString();
@@ -179,10 +230,19 @@ function openProvider(options: Options): ConsoleProvider {
         } else if (status.status === "fulfilled") {
           deadLetterObserved = undefined;
         }
-        return { items, ...([amem, vmem, status].some((part) => part.status === "rejected") ? failure : {}) };
+        const truncated = [amem, vmem].some((part) => part.status === "fulfilled" && part.value.truncated);
+        if (truncated) {
+          truncatedObserved ??= new Date().toISOString();
+          items.push({ id: "proposal-scan-limit", kind: "proposal", title: INBOX_TRUNCATED,
+            at: truncatedObserved, group: "alert", verbs: [], link: { panel: "system" } });
+        } else {
+          truncatedObserved = undefined;
+        }
+        const rejected = [amem, vmem, status].find((part) => part.status === "rejected");
+        return { items, truncated, ...(rejected?.status === "rejected" ? details(rejected.reason) : {}) };
       }
-    } catch {
-      return { ...empty, ...failure };
+    } catch (error) {
+      return { ...empty, ...details(error) };
     }
     return {};
   };
