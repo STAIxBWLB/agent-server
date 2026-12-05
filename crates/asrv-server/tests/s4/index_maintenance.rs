@@ -377,6 +377,18 @@ async fn machine_keys_have_scoped_reconciliation_and_live_revocation() {
         )
     );
     manifest["machineId"] = json!("machine-one");
+    let entry_id = "a".repeat(32);
+    let mut overlap = manifest.clone();
+    overlap["entryIds"] = json!([entry_id]);
+    overlap["screenedEntryIds"] = json!([entry_id]);
+    assert_eq!(
+        call(&app, machine, "POST", finish, overlap).await,
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error":"invalid_amem_manifest"})
+        )
+    );
+
     assert_eq!(
         call(&app, machine, "POST", finish, manifest).await.0,
         StatusCode::OK
