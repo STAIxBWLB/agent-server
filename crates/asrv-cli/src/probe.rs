@@ -24,6 +24,17 @@ pub struct Status {
     pub machine_count: u64,
     pub storage_size_bytes: u64,
     pub jobs: JobCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmem_enrichment: Option<EnrichmentStatus>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct EnrichmentStatus {
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]

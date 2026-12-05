@@ -5,8 +5,8 @@ use asrv_providers::{
     structured_prompt,
 };
 use asrv_storage::{
-    JobLease, LlmTaskClass, NewProposal, ProposalKind, ProposalProducer, ProposalSourceRef,
-    ProposalTarget, StorageBackend, VmemEnrichmentInput, VmemEnrichmentRecipe,
+    JobErrorClass, JobLease, LlmTaskClass, NewProposal, ProposalKind, ProposalProducer,
+    ProposalSourceRef, ProposalTarget, StorageBackend, VmemEnrichmentInput, VmemEnrichmentRecipe,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -29,6 +29,33 @@ pub(crate) enum EnrichmentError {
     Provider(#[from] ProviderError),
     #[error("vmem enrichment storage failed")]
     Storage,
+}
+
+pub(crate) const CONFIG_NEXT: &str =
+    "Check activeVmemEnrichment and llmProviders in config.json, or ASRV_LLM_PROVIDERS if set.";
+
+impl EnrichmentError {
+    pub(crate) fn job_class(&self) -> JobErrorClass {
+        match self {
+            Self::Provider(ProviderError::ModelMismatch) => JobErrorClass::ProviderModelMismatch,
+            Self::Provider(ProviderError::InvalidInput | ProviderError::InputRejected(_)) => {
+                JobErrorClass::EnrichmentInput
+            }
+            Self::Provider(ProviderError::Response) => JobErrorClass::EnrichmentResponse,
+            Self::Provider(
+                ProviderError::Config(_) | ProviderError::Credential | ProviderError::Client(_),
+            ) => JobErrorClass::EnrichmentConfig,
+            _ => JobErrorClass::Transient,
+        }
+    }
+}
+
+pub(crate) fn configuration_status(data_dir: &Path) -> Value {
+    match VmemEnricher::load(data_dir) {
+        Ok(Some(_)) => json!({"state":"active"}),
+        Ok(None) => json!({"state":"disabled"}),
+        Err(error) => json!({"state":"misconfigured","cause":error.to_string(),"next":CONFIG_NEXT}),
+    }
 }
 
 impl VmemEnricher {

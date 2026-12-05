@@ -18,6 +18,7 @@ struct Fixture {
     storage: Arc<dyn StorageBackend>,
     requests: Arc<AtomicUsize>,
     outputs: Arc<Mutex<Value>>,
+    model: Arc<Mutex<String>>,
     task: JoinHandle<()>,
     endpoint: String,
 }
@@ -32,14 +33,17 @@ impl Fixture {
         let outputs = Arc::new(Mutex::new(json!([])));
         let count = Arc::clone(&requests);
         let items = Arc::clone(&outputs);
+        let model = Arc::new(Mutex::new(String::from("served-model")));
+        let served_model = Arc::clone(&model);
         let app = Router::new().route(
             "/v1/chat/completions",
             post(move || {
                 count.fetch_add(1, Ordering::Relaxed);
                 let content = json!({"items":items.lock().unwrap().clone()}).to_string();
+                let model = served_model.lock().unwrap().clone();
                 async move {
                     Json(json!({
-                        "model":"served-model", "usage":{"prompt_tokens":9,"completion_tokens":4},
+                        "model":model, "usage":{"prompt_tokens":9,"completion_tokens":4},
                         "choices":[{"finish_reason":"stop","message":{"content":content}}]
                     }))
                 }
@@ -51,6 +55,7 @@ impl Fixture {
             storage,
             requests,
             outputs,
+            model,
             task,
             endpoint,
         }
@@ -230,4 +235,122 @@ async fn restricted_vmem_jobs_abstain_without_off_prem_requests() {
     assert!(fixture.next().is_none());
     assert!(fixture.pending().is_empty());
     assert_eq!(fixture.requests.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn deterministic_enrichment_errors_dead_letter_once_per_revision() {
+    let fixture = Fixture::new().await;
+    fixture.seed(
+        "vault",
+        "source",
+        "A note for model verification.",
+        PrivacyTier::Standard,
+    );
+    fixture.seed(
+        "vault",
+        "oversized",
+        &"x".repeat(128 * 1024 + 1),
+        PrivacyTier::Standard,
+    );
+    fixture.seed(
+        "vault",
+        "invalid",
+        "A note for output validation.",
+        PrivacyTier::Standard,
+    );
+    let worker = fixture.config(true, "1");
+    worker.queue(fixture.storage.as_ref()).unwrap();
+
+    let mut expected = Vec::new();
+    for (stem, class, status) in [
+        (
+            "source",
+            JobErrorClass::ProviderModelMismatch,
+            LlmUsageStatus::ProviderModelMismatch,
+        ),
+        (
+            "oversized",
+            JobErrorClass::EnrichmentInput,
+            LlmUsageStatus::InvalidInput,
+        ),
+        (
+            "invalid",
+            JobErrorClass::EnrichmentResponse,
+            LlmUsageStatus::InvalidOutput,
+        ),
+    ] {
+        let lease = fixture.next().unwrap();
+        let input = fixture
+            .storage
+            .vmem_enrichment_input(&lease, now().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(input.stem, stem);
+        *fixture.model.lock().unwrap() = if stem == "source" {
+            "wrong-model"
+        } else {
+            "served-model"
+        }
+        .into();
+        *fixture.outputs.lock().unwrap() =
+            json!([{"artifact":{"kind":"unknown"},"sourceRefs":[stem]}]);
+        let error = worker
+            .run(&fixture.storage, lease.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.job_class(), class);
+        assert!(
+            fixture
+                .storage
+                .fail_job(&lease, now().unwrap(), error.job_class())
+                .unwrap()
+        );
+        assert_eq!(
+            fixture.storage.llm_usage_for_job(lease.id).unwrap()[0].status,
+            status
+        );
+        expected.push((lease.id, class, 1));
+    }
+    assert_eq!(fixture.requests.load(Ordering::Relaxed), 2);
+    assert!(fixture.pending().is_empty());
+    let dead = fixture.storage.list_dead_letter_jobs(10).unwrap();
+    assert_eq!(
+        dead.into_iter()
+            .map(|job| (job.id, job.error, job.attempts))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let future = now().unwrap() + 600;
+    let recipe = VmemEnrichmentRecipe {
+        fingerprint: &worker.recipe,
+    };
+    fixture
+        .storage
+        .queue_vmem_enrichment(&recipe, future)
+        .unwrap();
+    assert!(
+        fixture
+            .storage
+            .lease_next_job(future, Duration::from_secs(45))
+            .unwrap()
+            .is_none()
+    );
+
+    fixture.seed(
+        "vault",
+        "source",
+        "Changed revision.",
+        PrivacyTier::Standard,
+    );
+    fixture
+        .storage
+        .queue_vmem_enrichment(&recipe, future)
+        .unwrap();
+    assert!(
+        fixture
+            .storage
+            .lease_next_job(future, Duration::from_secs(45))
+            .unwrap()
+            .is_some()
+    );
 }

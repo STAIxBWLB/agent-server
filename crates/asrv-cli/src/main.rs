@@ -211,21 +211,26 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
                 })?;
             let status: probe::Status =
                 probe::get(endpoint, "/v1/status", token.as_deref()).await?;
-            output(
-                cli,
-                "Status",
-                &status,
-                &[
-                    ("Uptime (seconds)", status.uptime_seconds.to_string()),
-                    ("Schema version", status.schema_version.to_string()),
-                    ("Machines", status.machine_count.to_string()),
-                    ("Storage (bytes)", status.storage_size_bytes.to_string()),
-                    ("Queued", status.jobs.queued.to_string()),
-                    ("Leased", status.jobs.leased.to_string()),
-                    ("Failed", status.jobs.failed.to_string()),
-                    ("Dead letter", status.jobs.dead_letter.to_string()),
-                ],
-            )
+            let mut fields = vec![
+                ("Uptime (seconds)", status.uptime_seconds.to_string()),
+                ("Schema version", status.schema_version.to_string()),
+                ("Machines", status.machine_count.to_string()),
+                ("Storage (bytes)", status.storage_size_bytes.to_string()),
+                ("Queued", status.jobs.queued.to_string()),
+                ("Leased", status.jobs.leased.to_string()),
+                ("Failed", status.jobs.failed.to_string()),
+                ("Dead letter", status.jobs.dead_letter.to_string()),
+            ];
+            if let Some(enrichment) = &status.vmem_enrichment {
+                fields.push(("Vmem enrichment", enrichment.state.clone()));
+                if let Some(cause) = &enrichment.cause {
+                    fields.push(("Enrichment cause", cause.clone()));
+                }
+                if let Some(next) = &enrichment.next {
+                    fields.push(("Enrichment next step", next.clone()));
+                }
+            }
+            output(cli, "Status", &status, &fields)
         }
         Command::Version => output(
             cli,

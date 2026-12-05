@@ -17,6 +17,9 @@ CREATE TABLE vmem_enrichment_jobs (
 ) STRICT;
 ALTER TABLE vector_deltas ADD COLUMN created_at INTEGER;
 ALTER TABLE vector_deltas ADD COLUMN upstream_model TEXT;
+ALTER TABLE jobs ADD COLUMN enrichment_error_class TEXT CHECK (
+    enrichment_error_class IN ('provider_model_mismatch', 'enrichment_input', 'enrichment_response', 'enrichment_config')
+);
 ";
 
 const DEAD_JOB_COOLDOWN_SECONDS: i64 = 300;
@@ -49,7 +52,8 @@ fn candidates(
          LEFT JOIN vmem_enrichment_jobs e ON e.recipe=?1 AND e.vault_id=n.vault_id
            AND e.stem=n.stem AND e.content_sha256=n.content_sha256 AND e.privacy_tier=n.privacy_tier
          LEFT JOIN jobs j ON j.id=e.job_id
-         WHERE e.job_id IS NULL OR (j.state='dead_letter' AND j.available_at<=?2)
+         WHERE e.job_id IS NULL OR (j.state='dead_letter' AND j.available_at<=?2
+           AND j.enrichment_error_class IS NULL AND j.error_class IN ('transient','lease_expired'))
          ORDER BY n.id LIMIT 32",
     )?;
     Ok(statement

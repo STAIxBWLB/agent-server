@@ -79,6 +79,10 @@ pub enum JobErrorClass {
     EmbeddingClient,
     EmbeddingResponse,
     EmbeddingTransient,
+    ProviderModelMismatch,
+    EnrichmentInput,
+    EnrichmentResponse,
+    EnrichmentConfig,
 }
 
 pub trait StorageBackend: Send + Sync {

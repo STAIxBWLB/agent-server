@@ -486,18 +486,20 @@ impl StorageBackend for SqliteStorageBackend {
 
     fn fail_job(&self, lease: &JobLease, now: i64, error: JobErrorClass) -> Result<bool> {
         let retry_at = now.saturating_add(1_i64 << lease.attempt.min(8));
+        let (error_class, enrichment_error_class) = error.storage_columns();
         Ok(self.lock()?.execute(
             "UPDATE jobs SET state = CASE
                     WHEN ?6 OR attempts >= max_attempts THEN 'dead_letter' ELSE 'failed' END,
-                leased_until = NULL, error_class = ?4, available_at = ?5
+                leased_until = NULL, error_class = ?4, available_at = ?5, enrichment_error_class = ?7
              WHERE id = ?1 AND attempts = ?2 AND state = 'leased' AND leased_until > ?3",
             params![
                 lease.id,
                 lease.attempt,
                 now,
-                error.as_str(),
+                error_class,
                 retry_at,
-                error.is_terminal()
+                error.is_terminal(),
+                enrichment_error_class
             ],
         )? == 1)
     }
@@ -505,7 +507,7 @@ impl StorageBackend for SqliteStorageBackend {
     fn list_dead_letter_jobs(&self, limit: u32) -> Result<Vec<DeadLetter>> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(
-            "SELECT id, kind, attempts, error_class FROM jobs WHERE state = 'dead_letter'
+            "SELECT id, kind, attempts, coalesce(enrichment_error_class,error_class) FROM jobs WHERE state = 'dead_letter'
              ORDER BY id LIMIT ?1",
         )?;
         let rows = statement.query_map([limit], |row| {
@@ -518,6 +520,10 @@ impl StorageBackend for SqliteStorageBackend {
                 "embedding_client" => JobErrorClass::EmbeddingClient,
                 "embedding_response" => JobErrorClass::EmbeddingResponse,
                 "embedding_transient" => JobErrorClass::EmbeddingTransient,
+                "provider_model_mismatch" => JobErrorClass::ProviderModelMismatch,
+                "enrichment_input" => JobErrorClass::EnrichmentInput,
+                "enrichment_response" => JobErrorClass::EnrichmentResponse,
+                "enrichment_config" => JobErrorClass::EnrichmentConfig,
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };
             Ok(DeadLetter {
@@ -535,8 +541,25 @@ impl JobErrorClass {
     fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::EmbeddingConfig | Self::EmbeddingClient | Self::EmbeddingResponse
+            Self::EmbeddingConfig
+                | Self::EmbeddingClient
+                | Self::EmbeddingResponse
+                | Self::ProviderModelMismatch
+                | Self::EnrichmentInput
+                | Self::EnrichmentResponse
+                | Self::EnrichmentConfig
         )
+    }
+
+    fn storage_columns(self) -> (Option<&'static str>, Option<&'static str>) {
+        let class = self.as_str();
+        match self {
+            Self::ProviderModelMismatch
+            | Self::EnrichmentInput
+            | Self::EnrichmentResponse
+            | Self::EnrichmentConfig => (None, Some(class)),
+            _ => (Some(class), None),
+        }
     }
 
     fn as_str(self) -> &'static str {
@@ -548,6 +571,10 @@ impl JobErrorClass {
             Self::EmbeddingClient => "embedding_client",
             Self::EmbeddingResponse => "embedding_response",
             Self::EmbeddingTransient => "embedding_transient",
+            Self::ProviderModelMismatch => "provider_model_mismatch",
+            Self::EnrichmentInput => "enrichment_input",
+            Self::EnrichmentResponse => "enrichment_response",
+            Self::EnrichmentConfig => "enrichment_config",
         }
     }
 }
