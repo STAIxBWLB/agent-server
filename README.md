@@ -31,6 +31,12 @@ Use `asrv push --machine-id MACHINE --vmem-vault VAULT:DIR --token-file FILE` to
 
 `asrv vmem-sync VAULT --namespace ID --since CURSOR` prints a JSON page with `nextCursor` and each stem, expected note SHA-256 and base64-encoded little-endian Float32 vector. Decode the vector and verify the note SHA before passing it to vmem enrichment intake. The command leaves the vault files untouched.
 
+### LLM provider configuration
+
+The Rust provider API reads `llmProviders` from the data directory's `config.json`. Each named provider sets an OpenAI-compatible `endpoint` (base URL ending in `/v1`), a pinned `model` and `version`, `onPrem`, and a nonempty `acceptedResponseModels` allowlist. Set `allowGatewayFallback` explicitly to `false` for on-premises providers. An optional `keyFile` is resolved relative to the data directory, and off-premises HTTP is limited to loopback. `ASRV_LLM_PROVIDERS` can replace the JSON map.
+
+Restricted inputs abstain at an off-premises provider before prompt assembly. Structured generation validates cited source IDs and only returns output from an allowed response model. The usage ledger records job, provider, accepted model (or requested model if the response could not be attributed), token counts when available, latency, and status. Pair triage uses adec-compatible single-token logits with a configurable minimum margin.
+
 ## CLI reference
 
 - `asrv serve` starts the API and worker on `127.0.0.1:8790` by default. Use `--no-worker` for an API-only process.
