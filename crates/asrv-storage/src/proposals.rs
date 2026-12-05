@@ -182,11 +182,7 @@ impl NewProposal {
                 || !hex(&source.sha256, 64)
                 || match source.kind {
                     ProposalTarget::Amem => !hex(&source.id, 32),
-                    ProposalTarget::Vmem => {
-                        !text(&source.id, 1024)
-                            || source.id.starts_with('.')
-                            || source.id.contains(['/', '\\'])
-                    }
+                    ProposalTarget::Vmem => !crate::valid_vmem_stem(&source.id),
                 }
         }) {
             return Err(ProposalError::Invalid);

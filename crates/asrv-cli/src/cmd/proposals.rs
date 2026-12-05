@@ -1,3 +1,4 @@
+use asrv_storage::ProposalTarget;
 use clap::{Args, Subcommand};
 use serde_json::Value;
 
@@ -32,6 +33,24 @@ pub struct ListCommand {
 
 pub async fn run(cli: &Cli, command: &ProposalsCommand) -> Result<(), Failure> {
     let ProposalsCommand::List(command) = command;
+    let target = match command.target.as_str() {
+        "amem" => ProposalTarget::Amem,
+        "vmem" => ProposalTarget::Vmem,
+        _ => unreachable!("clap validates the proposal target"),
+    };
+    if !target.valid_scope(&command.scope) {
+        let next = match target {
+            ProposalTarget::Amem => "Pass the amem project ID with --scope.",
+            ProposalTarget::Vmem => {
+                "Pass a vault ID with --scope, using letters, digits, '.', '_' or '-'."
+            }
+        };
+        return Err(Failure::new(
+            "could not list proposals",
+            "invalid --scope for the target",
+            next,
+        ));
+    }
     let client = ApiClient::new(&command.connection)?;
     let mut url = client.url("/v1/proposals")?;
     {

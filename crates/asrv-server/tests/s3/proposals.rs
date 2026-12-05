@@ -90,6 +90,10 @@ async fn enrichment_proposals_page_and_ack_without_polluting_search() {
         StatusCode::OK
     );
     let draft = vmem_proposal(&hash);
+    let mut whitespace = draft.clone();
+    whitespace.scope = "different-vault".into();
+    whitespace.source_refs[0].id = " ".into();
+    assert!(storage.insert_proposal(&whitespace).is_ok());
     let mut invalid = draft.clone();
     invalid.producer.prompt_sha256.clear();
     let error = storage.insert_proposal(&invalid).unwrap_err();

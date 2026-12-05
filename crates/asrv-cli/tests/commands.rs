@@ -407,3 +407,30 @@ fn proposals_list_passes_page_filters_and_renders_json_and_text() {
     assert!(text.contains("Next --after-id"));
     server.join().unwrap();
 }
+
+#[test]
+fn proposals_list_rejects_invalid_scope_before_connecting() {
+    let data = tempdir().unwrap();
+    for (target, scope, hint) in [
+        ("vmem", "team/vault", "vault ID"),
+        ("amem", " ", "project ID"),
+    ] {
+        let invalid = run(
+            data.path(),
+            &[
+                "proposals",
+                "list",
+                "--target",
+                target,
+                "--scope",
+                scope,
+                "--endpoint",
+                "invalid",
+            ],
+        );
+        assert!(!invalid.status.success());
+        let error = String::from_utf8_lossy(&invalid.stderr);
+        assert!(error.contains("invalid --scope"), "{error}");
+        assert!(error.contains(hint), "{error}");
+    }
+}

@@ -16,6 +16,7 @@ pub use embedding::{
 };
 pub use ingest::{
     IngestCursor, IngestReport, IngestRevisionConflict, SearchDetails, VectorDelta, VmemIngest,
+    valid_vmem_stem,
 };
 pub use llm::{LlmTaskClass, LlmUsage, LlmUsageStatus};
 pub use proposals::*;

@@ -48,3 +48,11 @@ pub struct VectorDelta {
     pub dimensions: u32,
     pub bytes: Vec<u8>,
 }
+
+pub fn valid_vmem_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && stem.len() <= 1024
+        && !stem.starts_with('.')
+        && !stem.contains(['/', '\\'])
+        && !stem.chars().any(char::is_control)
+}

@@ -41,7 +41,7 @@ Restricted inputs abstain at an off-premises provider before prompt assembly. St
 
 Use `asrv proposals list --target vmem --scope VAULT --token-file FILE` to list pending proposals. For amem, set `--target amem` and pass the project ID as `--scope`. Add `--json` for the complete proposal records. Each page defaults to 20 items and can contain up to 50. Pass the returned `nextAfterId` as `--after-id` for the next page.
 
-Authenticated clients can list proposals at `GET /v1/proposals` using `target`, `scope`, and optional `status`, `limit`, and `afterId`. The pending page labels entries whose source changed or disappeared as `stale`. Acknowledge a proposal at `POST /v1/proposals/{id}/ack` with `status` set to `pulled`, `applied`, `rejected`, or `stale` and an optional `localReceiptId`. Acknowledgement updates the proposal record only. The server refuses to acknowledge a stale proposal as applied and preserves terminal acknowledgements.
+Authenticated clients can list proposals at `GET /v1/proposals` using `target`, `scope`, and optional `status`, `limit`, and `afterId`. The pending page labels entries whose source changed or disappeared as `stale`. Acknowledge a proposal at `POST /v1/proposals/{id}/ack` with `status` set to `pulled`, `applied`, `rejected`, or `stale` and an optional `localReceiptId`. Acknowledgement updates the proposal record only. For a proposal with stale sources, the server accepts only a stale acknowledgement. Terminal acknowledgements are preserved.
 
 ## CLI reference
 
