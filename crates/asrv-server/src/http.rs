@@ -160,6 +160,7 @@ fn router(state: AppState) -> Router {
             "/v1/proposals/{id}/ack",
             post(crate::proposals_routes::ack).layer(DefaultBodyLimit::max(4096)),
         )
+        .route("/v1/lineage", get(crate::lineage::get_lineage))
         .route(
             "/v1/search",
             post(crate::search::search).layer(DefaultBodyLimit::max(8192)),

@@ -146,6 +146,19 @@ impl ApiError {
             } if code == "machine_forbidden" => {
                 "Use a bearer key for the attributed machine, or an owner key for mixed-machine pushes."
             }
+            Self::Response {
+                code: Some(code), ..
+            } => match code.as_str() {
+                "invalid_lineage_query" => {
+                    "Supply a canonical ref and check the typed --scope keys."
+                }
+                "lineage_scope_forbidden" => "Use an owner bearer key or omit --scope.",
+                "lineage_ref_missing" => "Check the reference or push the source again.",
+                "lineage_ref_ambiguous" => "Use a unique reference from the desired source.",
+                "invalid_insight_groups" => "Check insightGroups in the server config.json.",
+                "lineage_unavailable" => "Check server storage health and retry.",
+                _ => "Check the endpoint, authentication and server status.",
+            },
             _ => "Check the endpoint, authentication and server status.",
         };
         let why = match self {

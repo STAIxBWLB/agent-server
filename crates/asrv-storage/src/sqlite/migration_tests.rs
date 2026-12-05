@@ -143,6 +143,15 @@ fn each_historical_schema_upgrades_with_its_seeded_rows() {
             MIGRATIONS.len() as u32,
             "schema {version}"
         );
+        if version >= 2 {
+            let LineageLookup::Found(graph) =
+                storage.lineage("vault:vault:note", &[], &[]).unwrap()
+            else {
+                panic!("schema {version}: migrated vmem node missing");
+            };
+            assert_eq!(graph.nodes.len(), if version >= 7 { 2 } else { 1 });
+            assert_eq!(graph.edges.len(), usize::from(version >= 7));
+        }
         assert_eq!(
             storage.stats().unwrap().machine_count,
             1,

@@ -5,6 +5,7 @@ mod enrichment;
 mod http;
 mod index_maintenance;
 pub mod ingest;
+mod lineage;
 mod proposals_routes;
 mod search;
 

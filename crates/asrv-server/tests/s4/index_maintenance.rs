@@ -102,7 +102,7 @@ async fn deleted_notes_leave_search_vectors_proposals_and_provider_work() {
         .0,
         StatusCode::OK
     );
-    storage
+    let proposal_id = storage
         .insert_proposal(&NewProposal {
             target: ProposalTarget::Vmem,
             scope: "vault".into(),
@@ -126,6 +126,11 @@ async fn deleted_notes_leave_search_vectors_proposals_and_provider_work() {
             competing_interpretations: Vec::new(),
         })
         .unwrap();
+    let lineage_source = "/v1/lineage?ref=vault:vault:marked";
+    let lineage_proposal = format!("/v1/lineage?ref=proposal:{proposal_id}");
+    let (_, graph) = call(&app, &token, "GET", lineage_source, json!(null)).await;
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(graph["edges"], json!([[1, 0]]));
     let ns = EmbeddingNamespace {
         model: "fixture-embed",
         version: "1",
@@ -203,6 +208,19 @@ async fn deleted_notes_leave_search_vectors_proposals_and_provider_work() {
         .await,
         (StatusCode::OK, json!({"removed":1}))
     );
+    assert_eq!(
+        call(&app, &token, "GET", lineage_source, json!(null))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&app, &token, "GET", &lineage_proposal, json!(null))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+
     assert_eq!(
         call(
             &app,
@@ -298,6 +316,30 @@ async fn rescreen_reloads_policy_and_removes_disallowed_indexed_notes() {
         .await
         .1["droppedPii"],
         1
+    );
+    assert_eq!(
+        call(
+            &app,
+            &token,
+            "GET",
+            "/v1/lineage?ref=vault:vault:blocked",
+            json!(null)
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &app,
+            &token,
+            "GET",
+            "/v1/lineage?ref=vault:vault:allowed",
+            json!(null)
+        )
+        .await
+        .0,
+        StatusCode::OK
     );
     let (_, search) = call(
         &app,
@@ -490,4 +532,106 @@ async fn machine_keys_cannot_ingest_observations_as_another_machine() {
         .0,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn lineage_graph_and_insight_group_fence() {
+    use asrv_storage::{LineageEdge, LineageNode, LineageScope};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (app, owner, storage) = app(dir.path());
+    let machine = crate::rotate_token(dir.path(), "machine", Some("machine-one"), None)
+        .unwrap()
+        .token
+        .unwrap();
+    let project = "project:fixture";
+    // The matching ID under a different scope kind must not open the vault.
+    let vault = "vault:fixture";
+    let study = "study:fixture";
+    let node = |reference: &str, scope| LineageNode {
+        reference: reference.into(),
+        scope: LineageScope::parse(scope).unwrap(),
+    };
+    let nodes = [
+        node("fixture/repo#5", project),
+        node("task:fixture:4", project),
+        node("review:fixture", project),
+        node("mem:fixture", project),
+        node("vault:fixture:note", vault),
+        node("claim:fixture:result", study),
+    ];
+    let connect = |from: &LineageNode, to: &LineageNode| {
+        storage
+            .upsert_lineage_edge(&LineageEdge {
+                from: from.clone(),
+                to: to.clone(),
+            })
+            .unwrap();
+    };
+    // Reverse insertion order makes the route's ordering independent of row IDs.
+    for pair in nodes.windows(2).rev() {
+        connect(&pair[0], &pair[1]);
+    }
+    let root = "/v1/lineage?ref=task:fixture:4";
+    let (status, isolated) = call(&app, &machine, "GET", root, json!(null)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(isolated["nodes"].as_array().unwrap().len(), 4);
+    assert_eq!(isolated["boundary"], true);
+    assert_eq!(isolated["truncated"], false);
+    assert!(!isolated.to_string().contains("vault:fixture:note"));
+
+    let extra = format!("{root}&scopes=%5B%22vault%3Afixture%22%2C%22study%3Afixture%22%5D");
+    assert_eq!(
+        call(&app, &machine, "GET", &extra, json!(null)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, expanded) = call(&app, &owner, "GET", &extra, json!(null)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(expanded["nodes"].as_array().unwrap().len(), 6);
+    assert_eq!(expanded["edges"].as_array().unwrap().len(), 5);
+    assert_eq!(expanded["boundary"], false);
+    assert_eq!(expanded["truncated"], false);
+
+    let config = dir.path().join("config.json");
+    std::fs::write(
+        &config,
+        json!({"insightGroups":[[project,vault],[vault,study]]}).to_string(),
+    )
+    .unwrap();
+    let transitive = call(&app, &machine, "GET", root, json!(null)).await.1;
+    assert_eq!(transitive["nodes"].as_array().unwrap().len(), 5);
+    assert_eq!(transitive["boundary"], true);
+    std::fs::write(
+        &config,
+        json!({"insightGroups":[[project,vault,study]]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        call(&app, &machine, "GET", root, json!(null)).await.1,
+        expanded
+    );
+
+    // The issue is five hops from the claim. The middle-root query above includes
+    // the entire chain without increasing the four-hop limit.
+    let (_, depth) = call(
+        &app,
+        &owner,
+        "GET",
+        "/v1/lineage?ref=fixture/repo%235",
+        json!(null),
+    )
+    .await;
+    assert_eq!(depth["nodes"].as_array().unwrap().len(), 5);
+    assert_eq!(depth["truncated"], true);
+    connect(&nodes[2], &nodes[0]);
+    let (_, cycle) = call(&app, &owner, "GET", root, json!(null)).await;
+    assert_eq!(cycle["nodes"].as_array().unwrap().len(), 6);
+    assert_eq!(cycle["edges"].as_array().unwrap().len(), 6);
+    for i in (0..205).rev() {
+        connect(&nodes[1], &node(&format!("review:fan-{i:03}"), project));
+    }
+    let (_, fan) = call(&app, &owner, "GET", root, json!(null)).await;
+    assert_eq!(fan["nodes"].as_array().unwrap().len(), 200);
+    assert_eq!(fan["truncated"], true);
+    assert_eq!(call(&app, &owner, "GET", root, json!(null)).await.1, fan);
 }

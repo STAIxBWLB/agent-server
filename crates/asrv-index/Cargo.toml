@@ -15,5 +15,4 @@ icu_normalizer = { version = "2.2", default-features = false, features = ["compi
 icu_properties = "2.2"
 regex = "1"
 
-[dev-dependencies]
 serde = { version = "1", features = ["derive"] }

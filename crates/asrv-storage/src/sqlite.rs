@@ -1,7 +1,9 @@
 mod embedding;
 mod index_maintenance;
 mod ingest;
+mod lineage;
 mod llm;
+use crate::LineageLookup;
 #[cfg(test)]
 mod migration_tests;
 mod proposals;
@@ -64,6 +66,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     proposals::SCHEMA,
     vmem_enrichment::SCHEMA,
     index_maintenance::SCHEMA,
+    lineage::SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -158,6 +161,23 @@ impl StorageBackend for SqliteStorageBackend {
     fn backup(&self, destination: &Path) -> Result<()> {
         // A separate connection lets this backend continue serving while SQLite makes the snapshot.
         backup_file(&self.path, destination)
+    }
+
+    fn upsert_lineage_edge(&self, edge: &crate::LineageEdge) -> Result<()> {
+        lineage::upsert(&mut *self.lock()?, edge)
+    }
+
+    fn delete_lineage_edge(&self, edge: &crate::LineageEdge) -> Result<()> {
+        lineage::delete(&*self.lock()?, edge)
+    }
+
+    fn lineage(
+        &self,
+        reference: &str,
+        groups: &[std::collections::BTreeSet<crate::LineageScope>],
+        extra: &[crate::LineageScope],
+    ) -> Result<LineageLookup> {
+        lineage::lookup(&mut *self.lock()?, reference, groups, extra)
     }
 
     fn record_llm_usage(&self, entry: &LlmUsage) -> Result<()> {
@@ -640,7 +660,7 @@ mod tests {
         }
         let storage = SqliteStorageBackend::open(data.path()).unwrap();
         let storage: &dyn StorageBackend = &storage;
-        assert_eq!(storage.ping().unwrap(), 9);
+        assert_eq!(storage.ping().unwrap(), MIGRATIONS.len() as u32);
         assert_eq!(storage.stats().unwrap().machine_count, 1);
 
         let key = ItemKey {
