@@ -262,19 +262,18 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
 }
 
 async fn authenticated(state: &AppState, headers: &HeaderMap) -> Option<Authenticated> {
-    let mut access_claims = headers.get_all("cf-access-jwt-assertion").iter();
-    let access_ok = if let Some(assertion) = access_claims.next() {
-        if access_claims.next().is_some() {
-            return None;
+    let access_ok = if let Some(verifier) = &state.access {
+        let mut claims = headers.get_all("cf-access-jwt-assertion").iter();
+        if let Some(assertion) = claims.next() {
+            if claims.next().is_some() || !verifier.verifies(assertion.to_str().ok()?).await {
+                return None;
+            }
+            true
+        } else {
+            false
         }
-        state
-            .access
-            .as_ref()?
-            .verifies(assertion.to_str().ok()?)
-            .await
-            .then_some(())?;
-        true
     } else {
+        // A tunnel can forward an assertion even when this origin uses bearer auth only.
         false
     };
     let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
@@ -607,6 +606,25 @@ mod tests {
                 .contains("activeVmemEnrichment")
         );
         assert!(!diagnostic.to_string().contains("fixture:latest"));
+
+        // A proxy-supplied assertion is ignored on a bearer-only origin.
+        for (bearer, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(&token), StatusCode::OK),
+        ] {
+            let mut request = axum::http::Request::builder()
+                .uri("/v1/status")
+                .header("cf-access-jwt-assertion", "fixture-forwarded-assertion");
+            if let Some(token) = bearer {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
 
         let response = app
             .oneshot(

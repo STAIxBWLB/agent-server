@@ -304,7 +304,7 @@ fn output_token(cli: &Cli, title: &str, created: asrv_server::CreatedToken) -> R
             Failure::new(
                 "could not print the bearer token",
                 format!("delivery failed for key {}", created.key_id),
-                "Revoke the undelivered key and retry with --out FILE.",
+                "Revoke the undelivered key, then use asrv token rotate --label LABEL --out FILE to create its replacement.",
             )
         })
 }
