@@ -10,7 +10,7 @@ mod vmem_enrichment;
 
 pub use asrv_index::{
     EmbeddingNamespace, IndexError, IndexItem, ItemKey, ItemScope, ItemVector, PrivacyTier,
-    PutReport, SearchFilter, SearchHit,
+    PutReport, SchemaTooNew, SearchFilter, SearchHit,
 };
 pub use embedding::{
     EMBED_BATCH, EmbeddingCandidate, EmbeddingItemFailure, EmbeddingOutcome, EmbeddingProgress,

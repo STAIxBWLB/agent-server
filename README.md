@@ -73,6 +73,35 @@ Index deletion and rescreen require an owner bearer key. A machine bearer key ma
 
 Set `ASRV_ACCESS_SUBJECTS` on the server to an optional comma-separated list of exact email addresses or Access service-token Client IDs. The server checks the identity in the signed Access JWT. Supply `--access-client-id-file` and `--access-client-secret-file` together on the client, or set `ASRV_ACCESS_CLIENT_ID_FILE` and `ASRV_ACCESS_CLIENT_SECRET_FILE`. Use the Access HTTPS endpoint. Commands that need owner or machine authorization also take the corresponding `--token-file`.
 
+### Backup and restore
+
+Before upgrading, use the current binary to make an online SQLite snapshot. Pause token rotation and configuration edits while collecting the companion files. The backup opens the source read-only, includes committed WAL data, and keeps the existing schema version. A binary older than the database refuses to take the snapshot.
+
+```sh
+ASRV_DATA=./data
+CAPTURE=./asrv-before-upgrade
+umask 077
+mkdir "$CAPTURE" && mkdir "$CAPTURE/auth" &&
+  asrv backup --data-dir "$ASRV_DATA" --out "$CAPTURE/server.db" &&
+  install -m 0600 "$ASRV_DATA/auth/principal.json" "$CAPTURE/auth/principal.json" &&
+  install -m 0600 "$ASRV_DATA/config.json" "$CAPTURE/config.json"
+```
+
+Omit a companion copy only if that file was absent on the source. Keep mounted bearer token files, any provider key files, and the deployment's Access settings available separately. The principal registry contains digests, so it cannot recover a lost bearer token.
+
+Restore into a new directory. Verify the snapshot first using SQLite 3.37 or later. A healthy snapshot returns exactly `ok`.
+
+```sh
+RESTORE=./asrv-restored
+test "$(sqlite3 -readonly "$CAPTURE/server.db" 'PRAGMA integrity_check;')" = ok &&
+  mkdir "$RESTORE" && mkdir "$RESTORE/auth" &&
+  install -m 0600 "$CAPTURE/server.db" "$RESTORE/server.db" &&
+  install -m 0600 "$CAPTURE/auth/principal.json" "$RESTORE/auth/principal.json" &&
+  install -m 0600 "$CAPTURE/config.json" "$RESTORE/config.json"
+```
+
+When a companion was absent at capture, omit its corresponding restore copy. Stop the old service before pointing a service at the restored directory, set its ownership for the service UID, then start the compatible binary with `--data-dir "$RESTORE"`. Check `asrv health` and authenticated `asrv status` before switching clients.
+
 ## CLI reference
 
 - `asrv serve` starts the API and worker on `127.0.0.1:8790` by default. Use `--no-worker` for an API-only process.

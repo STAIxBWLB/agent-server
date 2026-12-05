@@ -81,6 +81,8 @@ pub enum ServerError {
     AccessKeys,
     #[error("Cannot open or query storage. Check the data directory and available disk space.")]
     Storage,
+    #[error(transparent)]
+    StorageSchema(#[from] asrv_storage::SchemaTooNew),
     #[error(
         "The data directory has no server database. Check --data-dir or start asrv serve first."
     )]
@@ -103,6 +105,19 @@ pub enum ServerError {
         "Embedding provider configuration changed after the rebuild was queued. Restore it or choose a new namespace and rebuild."
     )]
     EmbeddingStageConfigMismatch,
+}
+
+impl ServerError {
+    fn storage_open(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        match error.downcast::<asrv_storage::SchemaTooNew>() {
+            Ok(error) => Self::StorageSchema(*error),
+            Err(_) => Self::Storage,
+        }
+    }
+
+    pub fn schema_upgrade_hint(&self) -> Option<&'static str> {
+        matches!(self, Self::StorageSchema(_)).then_some(asrv_storage::SchemaTooNew::NEXT)
+    }
 }
 
 fn unix_seconds() -> Result<i64, ServerError> {

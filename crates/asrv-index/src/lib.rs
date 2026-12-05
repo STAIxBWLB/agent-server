@@ -4,9 +4,9 @@ mod backup;
 mod db;
 mod migrations;
 
-pub use backup::backup;
-pub use db::open;
-pub use migrations::{migrate, schema_version};
+pub use backup::{backup, backup_read_only};
+pub use db::{open, open_with_migrations};
+pub use migrations::{MigrationError, SchemaTooNew, migrate, schema_version};
 
 mod error;
 mod hybrid;
