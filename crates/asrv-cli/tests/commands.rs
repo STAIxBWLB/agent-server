@@ -197,20 +197,37 @@ fi
     )
     .unwrap();
     fs::set_permissions(amem, fs::Permissions::from_mode(0o700)).unwrap();
-    let invoke = |extra: &[&str]| {
+    let invoke = |amem_home: &Path, extra: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_asrv"))
             .env_clear()
             .env("ASRV_HOME", data.path())
             .env("PATH", bin.path())
             .args(["push", "--amem-home"])
-            .arg(home.path())
+            .arg(amem_home)
             .args(["--amem-project", "example.test/team/repo", "--json"])
             .args(extra)
             .output()
             .unwrap()
     };
+    let empty = invoke(Path::new(""), &["--dry-run"]);
+    assert!(!empty.status.success());
+    let error = String::from_utf8_lossy(&empty.stderr);
+    assert!(
+        error.contains("--amem-home <DIR>") && error.contains("none was supplied"),
+        "{error}"
+    );
+    for dir in [" ", " memory", "memory "] {
+        let refused = invoke(Path::new(dir), &["--dry-run"]);
+        assert!(!refused.status.success());
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(error.contains("--amem-home must be a nonempty"), "{error}");
+        assert!(
+            error.contains("Pass the intended memory directory"),
+            "{error}"
+        );
+    }
     fs::write(home.path().join("version"), "amem 0.48.0\n").unwrap();
-    let old = invoke(&["--dry-run"]);
+    let old = invoke(home.path(), &["--dry-run"]);
     assert!(!old.status.success());
     assert!(String::from_utf8_lossy(&old.stderr).contains("0.49.0"));
 
@@ -221,7 +238,10 @@ fi
             "type":"trailer","incomplete":incomplete,"exported":exported,"withheld":0})
     };
     fs::write(home.path().join("export"), trailer(true, 0).to_string()).unwrap();
-    let incomplete = invoke(&["--endpoint", "http://127.0.0.1:1", "--fail-open"]);
+    let incomplete = invoke(
+        home.path(),
+        &["--endpoint", "http://127.0.0.1:1", "--fail-open"],
+    );
     assert!(!incomplete.status.success());
     assert!(String::from_utf8_lossy(&incomplete.stderr).contains("incomplete coverage"));
 
@@ -230,15 +250,45 @@ fi
         format!("{fixture}{}\n", trailer(false, 1)),
     )
     .unwrap();
-    let preview = invoke(&["--endpoint", "invalid", "--dry-run"]);
+    let preview = invoke(home.path(), &["--endpoint", "invalid", "--dry-run"]);
     assert!(preview.status.success(), "{:?}", preview.stderr);
     let output: Value = serde_json::from_slice(&preview.stdout).unwrap();
     assert_eq!(output["candidates"], 1);
     assert_eq!(output["uploaded"], 0);
     assert_eq!(output["skippedSessionless"], 0);
     assert!(output["dryRun"].as_bool().unwrap());
-    let deferred = invoke(&["--endpoint", "http://127.0.0.1:1", "--fail-open"]);
+    let deferred = invoke(
+        home.path(),
+        &["--endpoint", "http://127.0.0.1:1", "--fail-open"],
+    );
     assert!(deferred.status.success(), "{:?}", deferred.stderr);
     let output: Value = serde_json::from_slice(&deferred.stdout).unwrap();
     assert!(output["deferred"].as_bool().unwrap());
+
+    let mut secret: serde_json::Map<String, Value> = serde_json::from_str(fixture).unwrap();
+    for key in ["entryId", "contentHash", "machineId", "id"] {
+        secret.remove(key);
+    }
+    secret.insert(
+        "text".into(),
+        serde_json::json!("TOKEN = fixture-secret-value"),
+    );
+    let id = asrv_server::ingest::amem_hash(&secret, false)[..32].to_owned();
+    secret.insert("id".into(), serde_json::json!(id));
+    let hash = asrv_server::ingest::amem_hash(&secret, true);
+    secret.insert("entryId".into(), serde_json::json!(id));
+    secret.insert("contentHash".into(), serde_json::json!(hash));
+    secret.insert("machineId".into(), secret["machine"].clone());
+    fs::write(
+        home.path().join("export"),
+        format!("{}\n{}\n", Value::Object(secret), trailer(false, 1)),
+    )
+    .unwrap();
+    let screened = invoke(home.path(), &["--endpoint", "http://127.0.0.1:1"]);
+    assert!(screened.status.success(), "{:?}", screened.stderr);
+    let output: Value = serde_json::from_slice(&screened.stdout).unwrap();
+    assert_eq!(output["candidates"], 0);
+    assert_eq!(output["uploaded"], 0);
+    assert_eq!(output["droppedSecret"], 1);
+    assert!(!String::from_utf8_lossy(&screened.stdout).contains("fixture-secret-value"));
 }

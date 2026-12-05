@@ -85,6 +85,16 @@ pub(super) fn snapshot(
     policy: &ScreenPolicy,
     counts: &mut IngestCounts,
 ) -> Result<AmemPush, Failure> {
+    if !home
+        .to_str()
+        .is_some_and(|dir| !dir.is_empty() && dir.trim() == dir)
+    {
+        return Err(Failure::new(
+            "could not read the amem export",
+            "--amem-home must be a nonempty UTF-8 path without leading or trailing whitespace",
+            "Pass the intended memory directory with --amem-home DIR.",
+        ));
+    }
     if project.trim().is_empty() || project.starts_with('-') {
         return Err(source_error("the project key is invalid"));
     }
