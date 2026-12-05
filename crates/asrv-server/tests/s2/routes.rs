@@ -447,21 +447,39 @@ async fn amem_ingest_requires_authored_attribution_and_queues_each_entry_once() 
             bad["items"][0]["entry"]["session"] = session;
         }
         assert_eq!(
-            call(&app, &token, route, Some(bad)).await.0,
-            StatusCode::BAD_REQUEST
+            call(&app, &token, route, Some(bad)).await,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error":"amem_attribution_mismatch"})
+            )
         );
     }
     let mut bad = bundle.clone();
     bad["items"][0]["contentSha256"] = json!("a".repeat(64));
     assert_eq!(
-        call(&app, &token, route, Some(bad)).await.0,
-        StatusCode::BAD_REQUEST
+        call(&app, &token, route, Some(bad)).await,
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error":"amem_hash_mismatch"})
+        )
+    );
+    let mut bad = bundle.clone();
+    bad["items"][0]["entry"]["tier"] = json!("unknown");
+    assert_eq!(
+        call(&app, &token, route, Some(bad)).await,
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error":"invalid_amem_entry"})
+        )
     );
     let mut bad = bundle.clone();
     bad["items"] = json!(vec![item.clone(); crate::ingest::MAX_INGEST_ITEMS + 1]);
     assert_eq!(
-        call(&app, &token, route, Some(bad)).await.0,
-        StatusCode::BAD_REQUEST
+        call(&app, &token, route, Some(bad)).await,
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error":"invalid_amem_bundle"})
+        )
     );
     let mut bad = bundle.clone();
     bad["items"][0]["entry"]["text"] = json!("a".repeat(crate::ingest::MAX_INGEST_BYTES));

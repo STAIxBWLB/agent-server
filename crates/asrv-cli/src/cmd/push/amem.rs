@@ -31,7 +31,7 @@ fn source_error(why: &'static str) -> Failure {
     Failure::new(
         "could not read the amem export",
         why,
-        "Use agent-mem v0.49.0 or later and check the project's read-only export.",
+        "Use agent-mem v0.49.0 or later and run AMEM_HOME=DIR amem project export KEY --format jsonl --read-only to diagnose the source.",
     )
 }
 
