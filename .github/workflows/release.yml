@@ -9,6 +9,9 @@ on:
       - Dockerfile
       - scripts/package-release.sh
       - scripts/check-release-assets.sh
+      - scripts/check-release-version.py
+      - scripts/guard-release-publish.sh
+      - scripts/test-release-guards.sh
       - CHANGELOG.md
   workflow_dispatch:
 
@@ -32,8 +35,7 @@ jobs:
         id: version
         run: |
           set -euo pipefail
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
-          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          version=$(python3 scripts/check-release-version.py)
           tag="v$version"
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "$tag" ]]; then
             echo "The release tag must match the workspace version ($tag)." >&2
@@ -41,6 +43,9 @@ jobs:
           fi
           grep -Fx "## $version" CHANGELOG.md >/dev/null
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Test release guard refusals
+        if: github.event_name != 'push'
+        run: scripts/test-release-guards.sh
 
   package:
     needs: version
@@ -129,6 +134,26 @@ jobs:
           sudo apt-get install -y --no-install-recommends skopeo
           skopeo inspect --raw oci-archive:asrv-image.tar |
             jq -e '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64","linux/arm64"]'
+      - name: Smoke-test the packaged amd64 image
+        run: |
+          set -euo pipefail
+          skopeo --override-os linux --override-arch amd64 copy --format v2s2             oci-archive:asrv-image.tar docker-daemon:asrv-packaged:smoke
+          [[ $(docker image inspect asrv-packaged:smoke --format '{{.Architecture}}') == amd64 ]]
+          data=$(mktemp -d)
+          sudo chown 1000:1000 "$data"
+          container=$(docker run --detach --mount "type=bind,source=$data,target=/data" asrv-packaged:smoke)
+          trap 'docker rm --force "$container" >/dev/null' EXIT
+          [[ $(docker exec "$container" id -u) == 1000 ]]
+          for _ in {1..30}; do
+            if docker exec "$container" asrv health --json |
+              jq -e '.ok == true and .storage == "sqlite"'; then
+              docker exec "$container" test -s /data/server.db
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$container"
+          exit 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: oci-image
@@ -142,6 +167,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: write
       packages: write
     env:
@@ -150,7 +176,10 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Check release absence, main ancestry and exact-commit CI
+        run: scripts/guard-release-publish.sh "$GITHUB_REPOSITORY" "$TAG"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: asrv-*
@@ -165,6 +194,7 @@ jobs:
           scripts/check-release-assets.sh "$TAG" dist
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends skopeo
+          scripts/guard-release-publish.sh "$GITHUB_REPOSITORY" "$TAG"
           printf '%s' "$GH_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
           skopeo copy --all oci-archive:asrv-image.tar "docker://ghcr.io/staixbwlb/agent-server:${TAG#v}"
           awk -v heading="## ${TAG#v}" '$0 == heading { print_section=1; next } /^## / { print_section=0 } print_section' CHANGELOG.md > notes.md
