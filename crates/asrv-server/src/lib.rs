@@ -1,6 +1,7 @@
 mod access_jwt;
 mod auth;
 mod embed_worker;
+mod enrichment;
 mod http;
 pub mod ingest;
 mod proposals_routes;

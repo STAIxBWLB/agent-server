@@ -2,6 +2,7 @@ mod embedding;
 mod ingest;
 mod llm;
 mod proposals;
+mod vmem_enrichment;
 
 use std::{
     fs, io,
@@ -58,6 +59,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     "DROP TABLE vmem_tombstones;",
     llm::SCHEMA,
     proposals::SCHEMA,
+    vmem_enrichment::SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -165,6 +167,45 @@ impl StorageBackend for SqliteStorageBackend {
     fn ack_proposal(&self, id: i64, ack: &ProposalAck) -> Result<Proposal> {
         let mut db = self.lock()?;
         proposals::ack(&mut db, id, ack)
+    }
+
+    fn queue_vmem_enrichment(
+        &self,
+        recipe: &crate::VmemEnrichmentRecipe<'_>,
+        now: i64,
+    ) -> Result<()> {
+        let mut db = self.lock()?;
+        vmem_enrichment::queue(&mut db, recipe, now)
+    }
+
+    fn vmem_enrichment_input(
+        &self,
+        lease: &JobLease,
+        now: i64,
+    ) -> Result<Option<crate::VmemEnrichmentInput>> {
+        let db = self.lock()?;
+        vmem_enrichment::input(&db, lease, now)
+    }
+
+    fn vmem_current_hash(&self, vault: &str, stem: &str) -> Result<Option<String>> {
+        Ok(self
+            .lock()?
+            .query_row(
+                "SELECT content_sha256 FROM vmem_notes WHERE vault_id=?1 AND stem=?2",
+                params![vault, stem],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    fn finish_vmem_enrichment(
+        &self,
+        lease: &JobLease,
+        drafts: &[NewProposal],
+        now: i64,
+    ) -> Result<()> {
+        let mut db = self.lock()?;
+        vmem_enrichment::finish(&mut db, lease, drafts, now)
     }
 
     fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport> {
@@ -516,7 +557,7 @@ mod tests {
         }
         let storage = SqliteStorageBackend::open(data.path()).unwrap();
         let storage: &dyn StorageBackend = &storage;
-        assert_eq!(storage.ping().unwrap(), 7);
+        assert_eq!(storage.ping().unwrap(), 8);
         assert_eq!(storage.stats().unwrap().machine_count, 1);
 
         let key = ItemKey {

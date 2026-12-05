@@ -1,0 +1,228 @@
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::Duration;
+
+use asrv_storage::{
+    IndexItem, ItemKey, ItemScope, LlmUsageStatus, PrivacyTier, ProposalQuery, ProposalStatus,
+    SqliteStorageBackend,
+};
+use axum::{Json, Router, routing::post};
+use tokio::{net::TcpListener, task::JoinHandle};
+
+use super::*;
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    storage: Arc<dyn StorageBackend>,
+    requests: Arc<AtomicUsize>,
+    outputs: Arc<Mutex<Value>>,
+    task: JoinHandle<()>,
+    endpoint: String,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let outputs = Arc::new(Mutex::new(json!([])));
+        let count = Arc::clone(&requests);
+        let items = Arc::clone(&outputs);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                let content = json!({"items":items.lock().unwrap().clone()}).to_string();
+                async move {
+                    Json(json!({
+                        "model":"served-model", "usage":{"prompt_tokens":9,"completion_tokens":4},
+                        "choices":[{"finish_reason":"stop","message":{"content":content}}]
+                    }))
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            dir,
+            storage,
+            requests,
+            outputs,
+            task,
+            endpoint,
+        }
+    }
+
+    fn config(&self, on_prem: bool, version: &str) -> VmemEnricher {
+        std::fs::write(self.dir.path().join("config.json"), json!({
+            "activeVmemEnrichment":"fixture",
+            "llmProviders":{"fixture":{
+                "endpoint":self.endpoint, "model":"requested-model", "version":version,
+                "onPrem":on_prem,"allowGatewayFallback":false,"acceptedResponseModels":["served-model"]
+            }}
+        }).to_string()).unwrap();
+        VmemEnricher::load(self.dir.path()).unwrap().unwrap()
+    }
+
+    fn seed(&self, vault: &str, stem: &str, content: &str, tier: PrivacyTier) -> String {
+        let key = ItemKey {
+            scope: ItemScope::Vmem,
+            scope_id: vault.into(),
+            item_id: stem.into(),
+        };
+        let hash = format!("{:x}", Sha256::digest(content));
+        self.storage
+            .upsert_items(&[IndexItem {
+                key: &key,
+                machine_id: "test",
+                session_id: None,
+                content_sha256: &hash,
+                body: content,
+                privacy_tier: tier,
+            }])
+            .unwrap();
+        hash
+    }
+
+    fn next(&self) -> Option<JobLease> {
+        self.storage
+            .lease_next_job(now().unwrap(), Duration::from_secs(45))
+            .unwrap()
+    }
+
+    fn pending(&self) -> Vec<asrv_storage::Proposal> {
+        self.storage
+            .list_proposals(&ProposalQuery {
+                target: ProposalTarget::Vmem,
+                scope: "vault".into(),
+                status: ProposalStatus::Pending,
+                after_id: 0,
+                limit: 50,
+            })
+            .unwrap()
+            .items
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn artifact(artifact: Value) -> Value {
+    json!({"artifact":artifact,"sourceRefs":["source"]})
+}
+
+#[tokio::test]
+async fn quote_verification_and_same_vault_links_precede_proposal_creation() {
+    let fixture = Fixture::new().await;
+    let source_sha = fixture.seed(
+        "vault",
+        "source",
+        "The source says 2026.",
+        PrivacyTier::Standard,
+    );
+    fixture.seed(
+        "other",
+        "foreign",
+        "Target exists elsewhere.",
+        PrivacyTier::Standard,
+    );
+    let worker = fixture.config(true, "1");
+    *fixture.outputs.lock().unwrap() = json!([
+        artifact(json!({"kind":"infer_link","target":"missing","rationale":"A nonexistent note."})),
+        artifact(
+            json!({"kind":"infer_link","target":"foreign","rationale":"A note outside this vault."})
+        ),
+        artifact(
+            json!({"kind":"assertion","subject":"Source","relation":"year","value":"2027","evidenceQuote":"The source says 2027."})
+        ),
+    ]);
+    worker.queue(fixture.storage.as_ref()).unwrap();
+    worker
+        .run(&fixture.storage, fixture.next().unwrap())
+        .await
+        .unwrap();
+    assert!(fixture.pending().is_empty());
+
+    let target_sha = fixture.seed("vault", "target", "Related note.", PrivacyTier::Standard);
+    let worker = fixture.config(true, "2");
+    *fixture.outputs.lock().unwrap() = json!([
+        artifact(json!({"kind":"summary","text":"The note records a year."})),
+        artifact(json!({"kind":"infer_link","target":"target","rationale":"Related subject."})),
+        artifact(
+            json!({"kind":"assertion","subject":"Source","relation":"year","value":"2026","evidenceQuote":"says 2026.","validFrom":"2026-01-01"})
+        ),
+    ]);
+    worker.queue(fixture.storage.as_ref()).unwrap();
+    // Only leases for source can validate the fake's sourceRefs.
+    let mut second_run = None;
+    for _ in 0..3 {
+        let lease = fixture.next().unwrap();
+        let input = fixture
+            .storage
+            .vmem_enrichment_input(&lease, now().unwrap())
+            .unwrap()
+            .unwrap();
+        if input.stem == "source" {
+            worker.run(&fixture.storage, lease.clone()).await.unwrap();
+            second_run = Some(lease.id);
+            break;
+        }
+        fixture
+            .storage
+            .finish_vmem_enrichment(&lease, &[], now().unwrap())
+            .unwrap();
+    }
+    let proposals = fixture.pending();
+    assert_eq!(proposals.len(), 3);
+    for proposal in &proposals {
+        let draft = &proposal.draft;
+        assert_eq!(proposal.origin, asrv_storage::ProposalOrigin::ModelDerived);
+        assert_eq!(draft.expected_sha.as_deref(), Some(source_sha.as_str()));
+        assert_eq!(draft.producer.provider, "fixture");
+        assert_eq!(draft.producer.model, "served-model");
+        assert_eq!(draft.producer.version, "2");
+        assert_eq!(draft.producer.prompt_sha256, worker.prompt_sha256);
+        assert!(draft.producer.created_at.ends_with(".000Z"));
+        assert_eq!(draft.source_refs[0], vmem_ref("source", &source_sha));
+    }
+    assert_eq!(
+        proposals[1].draft.source_refs[1],
+        vmem_ref("target", &target_sha)
+    );
+    assert_eq!(proposals[2].draft.payload["evidenceQuote"], "says 2026.");
+    assert_eq!(
+        fixture
+            .storage
+            .llm_usage_for_job(second_run.unwrap())
+            .unwrap()[0]
+            .status,
+        LlmUsageStatus::Generated
+    );
+    assert_eq!(fixture.requests.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn restricted_vmem_jobs_abstain_without_off_prem_requests() {
+    let fixture = Fixture::new().await;
+    fixture.seed("vault", "private", "Private text", PrivacyTier::Private);
+    fixture.seed("vault", "pii", "Sensitive text", PrivacyTier::Pii);
+    let worker = fixture.config(false, "1");
+    worker.queue(fixture.storage.as_ref()).unwrap();
+    for _ in 0..2 {
+        let lease = fixture.next().unwrap();
+        worker.run(&fixture.storage, lease.clone()).await.unwrap();
+        let usage = fixture.storage.llm_usage_for_job(lease.id).unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].status, LlmUsageStatus::OffPrem);
+    }
+    worker.queue(fixture.storage.as_ref()).unwrap();
+    assert!(fixture.next().is_none());
+    assert!(fixture.pending().is_empty());
+    assert_eq!(fixture.requests.load(Ordering::Relaxed), 0);
+}

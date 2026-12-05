@@ -33,7 +33,7 @@ use crate::{ServerConfig, ServerError, access_jwt::AccessVerifier, auth::Princip
 const MAX_CONNECTIONS: usize = 128;
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(30);
 const MAX_REQUESTS: usize = 16;
-const JOB_LEASE: Duration = Duration::from_secs(30);
+const JOB_LEASE: Duration = Duration::from_secs(45);
 
 pub(crate) struct AppState {
     pub(crate) data_dir: PathBuf,
@@ -263,6 +263,16 @@ async fn work_loop(storage: Arc<dyn StorageBackend>, data_dir: PathBuf) {
     loop {
         tick.tick().await;
         let read_storage = Arc::clone(&storage);
+        let worker_dir = data_dir.clone();
+        let worker_storage = Arc::clone(&storage);
+        let enricher = tokio::task::spawn_blocking(move || {
+            let worker = crate::enrichment::vmem_enrich::VmemEnricher::load(&worker_dir).ok()??;
+            worker.queue(worker_storage.as_ref()).ok()?;
+            Some(worker)
+        })
+        .await
+        .ok()
+        .flatten();
         let Ok(Some(job)) = tokio::task::spawn_blocking(move || {
             read_storage
                 .lease_next_job(crate::unix_seconds().ok()?, JOB_LEASE)
@@ -283,6 +293,14 @@ async fn work_loop(storage: Arc<dyn StorageBackend>, data_dir: PathBuf) {
             {
                 Ok(()) => continue,
                 Err(error) => crate::embed_worker::failure_class(&error),
+            }
+        } else if job.kind == asrv_storage::VMEM_ENRICH {
+            match enricher {
+                Some(worker) => match worker.run(&storage, job.clone()).await {
+                    Ok(()) => continue,
+                    Err(_) => JobErrorClass::Transient,
+                },
+                None => JobErrorClass::Transient,
             }
         } else {
             JobErrorClass::UnsupportedKind

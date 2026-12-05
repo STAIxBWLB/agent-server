@@ -160,6 +160,11 @@ async fn ingest_auth_attribution_screening_cursors_and_delta() {
     let entry = &delta["items"][0];
     assert_eq!(entry["expectedSha"], hash);
     assert_eq!(entry["dimensions"], 2);
+    assert_eq!(
+        entry["producer"],
+        json!({"skill":"asrv-embedding","model":"resolved-2","version":"1"})
+    );
+    assert_eq!(entry["createdAt"], "1970-01-01T00:01:41.000Z");
     let bytes = STANDARD
         .decode(entry["vectorFloat32Base64"].as_str().unwrap())
         .unwrap();

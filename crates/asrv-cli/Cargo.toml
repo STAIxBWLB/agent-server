@@ -10,6 +10,7 @@ name = "asrv"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 asrv-index.workspace = true
 sha2 = "0.10"
 asrv-server = { path = "../asrv-server" }
@@ -20,6 +21,4 @@ serde.workspace = true
 serde_json.workspace = true
 staix-cli-output.workspace = true
 tokio.workspace = true
-
-[dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true

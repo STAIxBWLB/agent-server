@@ -1,3 +1,6 @@
+#[path = "proposals/export.rs"]
+pub(crate) mod export;
+
 use asrv_storage::ProposalTarget;
 use clap::{Args, Subcommand};
 use serde_json::Value;
@@ -13,6 +16,8 @@ use crate::{
 pub enum ProposalsCommand {
     /// List a page of model-derived proposals.
     List(ListCommand),
+    /// Export pending vmem proposals as portable JSON.
+    Export(export::ExportCommand),
 }
 
 #[derive(Args)]
@@ -32,7 +37,10 @@ pub struct ListCommand {
 }
 
 pub async fn run(cli: &Cli, command: &ProposalsCommand) -> Result<(), Failure> {
-    let ProposalsCommand::List(command) = command;
+    let command = match command {
+        ProposalsCommand::List(command) => command,
+        ProposalsCommand::Export(command) => return export::run(command).await,
+    };
     let target = match command.target.as_str() {
         "amem" => ProposalTarget::Amem,
         "vmem" => ProposalTarget::Vmem,

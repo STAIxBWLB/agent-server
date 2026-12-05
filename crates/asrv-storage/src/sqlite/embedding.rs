@@ -305,13 +305,15 @@ pub(super) fn finish(
         .filter(|vector| vector.key.scope == ItemScope::Vmem)
     {
         tx.execute(
-            "INSERT OR REPLACE INTO vector_deltas(namespace_id,vault_id,stem,content_sha256)
-                     VALUES (?1,?2,?3,?4)",
+            "INSERT OR REPLACE INTO vector_deltas(namespace_id,vault_id,stem,content_sha256,created_at,upstream_model)
+                     VALUES (?1,?2,?3,?4,?5,?6)",
             params![
                 id,
                 vector.key.scope_id,
                 vector.key.item_id,
-                vector.expected_sha256
+                vector.expected_sha256,
+                now,
+                pinned_upstream
             ],
         )?;
     }

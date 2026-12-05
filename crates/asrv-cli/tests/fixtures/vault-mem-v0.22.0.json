@@ -1,0 +1,40 @@
+{
+  "tag": "v0.22.0",
+  "commit": "c7dc32b2d0fba4d999af9836eb3c1820593e59a5",
+  "source": "Searchable note for export.\n",
+  "summary": {
+    "vault": "vault",
+    "path": "notes/source.md",
+    "contentHash": "4dfa5591046a4705f3a2a716c6d0a762438ca4f251bbce23c2095e5440da1faf",
+    "createdAt": "2026-01-02T03:04:05.000Z",
+    "kind": "summary",
+    "producer": {
+      "skill": "asrv-vmem-enrich",
+      "version": "1",
+      "model": "served-model"
+    },
+    "value": "A searchable summary."
+  },
+  "embedding": {
+    "vault": "vault",
+    "path": "notes/source.md",
+    "contentHash": "4dfa5591046a4705f3a2a716c6d0a762438ca4f251bbce23c2095e5440da1faf",
+    "createdAt": "2026-01-02T03:04:05.000Z",
+    "kind": "embedding",
+    "producer": {
+      "skill": "asrv-embedding",
+      "version": "2",
+      "model": "embed-served"
+    },
+    "value": [
+      0.25,
+      -0.5
+    ]
+  },
+  "operation": {
+    "op": "infer-link",
+    "path": "notes/source.md",
+    "target": "target",
+    "expectedSha": "4dfa5591046a4705f3a2a716c6d0a762438ca4f251bbce23c2095e5440da1faf"
+  }
+}
