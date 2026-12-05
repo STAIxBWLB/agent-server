@@ -635,3 +635,45 @@ async fn lineage_graph_and_insight_group_fence() {
     assert_eq!(fan["truncated"], true);
     assert_eq!(call(&app, &owner, "GET", root, json!(null)).await.1, fan);
 }
+
+#[tokio::test]
+async fn mcp_http_auth_and_tool_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token, _) = app(dir.path());
+    let status =
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"asrv_status"}});
+    assert_eq!(
+        call(&app, "wrong", "POST", "/v1/mcp", status.clone())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let absent = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/mcp")
+                .body(Body::from(status.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(absent.status(), StatusCode::UNAUTHORIZED);
+    let (code, reply) = call(&app, &token, "POST", "/v1/mcp", status).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(reply["id"], 7);
+    assert_eq!(reply["result"]["isError"], false);
+    let status: serde_json::Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(status["jobs"]["deadLetter"], 0);
+    for args in [
+        json!({"id":1,"status":"applied"}),
+        json!({"id":1,"status":"pulled","reason":"fixture"}),
+    ] {
+        let (_, reply) = call(&app, &token, "POST", "/v1/mcp",
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"asrv_proposal_ack","arguments":args}})
+        ).await;
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+}

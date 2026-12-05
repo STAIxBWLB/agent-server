@@ -22,3 +22,6 @@ serde_json.workspace = true
 staix-cli-output.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
+
+[dev-dependencies]
+jsonschema = { version = "0.63.2", default-features = false }
