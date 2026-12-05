@@ -112,6 +112,11 @@ pub(super) fn reconcile(db: &mut Connection, manifest: &AmemReconcile) -> Result
         _ => return Err(ReconcileConflict.into()),
     }
     let present: HashSet<_> = manifest.entry_ids.iter().map(String::as_str).collect();
+    let screened: HashSet<_> = manifest
+        .screened_entry_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
     let items = query_rows(
         &tx,
         "SELECT id,entry_id,content_sha256 FROM amem_entries
@@ -127,7 +132,7 @@ pub(super) fn reconcile(db: &mut Connection, manifest: &AmemReconcile) -> Result
                 &manifest.project_id,
                 id,
                 &item,
-                Some(&sha),
+                (!screened.contains(item.as_str())).then_some(sha.as_str()),
             )?;
             removed += 1;
         }
@@ -297,6 +302,7 @@ mod tests {
         let storage = SqliteStorageBackend::open(dir.path()).unwrap();
         ingest(&storage, "project", "old", "local");
         ingest(&storage, "project", "retain", "local");
+        ingest(&storage, "project", "screened", "local");
         ingest(&storage, "project", "other-machine", "remote");
         ingest(&storage, "other", "other-project", "local");
         let stale = storage.begin_amem_reconcile("local", "project").unwrap();
@@ -307,6 +313,11 @@ mod tests {
             project_id: "project".into(),
             barrier: stale,
             entry_ids: vec!["retain".into()],
+            screened_entry_ids: vec![
+                "screened".into(),
+                "other-machine".into(),
+                "other-project".into(),
+            ],
         };
         assert!(
             storage
@@ -315,8 +326,16 @@ mod tests {
                 .is::<ReconcileConflict>()
         );
         manifest.barrier = barrier;
-        assert_eq!(storage.reconcile_amem(&manifest).unwrap(), 1);
+        assert_eq!(storage.reconcile_amem(&manifest).unwrap(), 2);
         assert_eq!(storage.reconcile_amem(&manifest).unwrap(), 0);
+        let filter = SearchFilter::default();
+        let remaining = storage.lexical_search("searchable", filter, 10).unwrap();
+        assert!(
+            !remaining
+                .iter()
+                .any(|hit| matches!(hit.key.item_id.as_str(), "old" | "screened"))
+        );
+        ingest(&storage, "project", "screened", "local");
         ingest(&storage, "project", "old", "local");
         let mut ids: Vec<_> = storage
             .lexical_search("searchable", SearchFilter::default(), 10)
@@ -327,7 +346,13 @@ mod tests {
         ids.sort();
         assert_eq!(
             ids,
-            ["newer-upload", "other-machine", "other-project", "retain"]
+            [
+                "newer-upload",
+                "other-machine",
+                "other-project",
+                "retain",
+                "screened"
+            ]
         );
     }
 }

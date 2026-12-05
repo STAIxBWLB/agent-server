@@ -923,3 +923,186 @@ fn storage_commands_refuse_a_schema_newer_than_the_binary() {
     assert!(!destination.exists());
     assert_eq!(fs::read(database).unwrap(), original);
 }
+
+#[cfg(unix)]
+#[test]
+fn amem_reconcile_sends_screened_ids_and_reports_a_superseded_barrier() {
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        os::unix::fs::PermissionsExt,
+        time::Duration,
+    };
+
+    let data = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let bin = tempdir().unwrap();
+    let executable = bin.path().join("amem");
+    fs::write(
+        &executable,
+        r#"#!/bin/sh
+if [ "$*" = --version ]; then
+    printf 'amem 0.49.0\n'
+    exit 0
+fi
+[ "$*" = 'project export example.test/team/repo --format jsonl --read-only' ] || exit 9
+/bin/cat "$AMEM_HOME/export"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let fixture = include_str!("../../asrv-server/tests/fixtures/amem-v0.49.0.jsonl");
+    let clean: Value = serde_json::from_str(fixture).unwrap();
+    let machine = clean["machineId"].as_str().unwrap();
+    let project = clean["project"].as_str().unwrap();
+    fs::write(
+        home.path().join("machine.json"),
+        json!({"id":machine}).to_string(),
+    )
+    .unwrap();
+    let policy = data.path().join("screen.json");
+    fs::write(&policy, r#"{"denyPaths":["restricted/fixture.md"]}"#).unwrap();
+    let withheld = 3;
+    let screened = |project: &str| {
+        let mut note = clean.as_object().unwrap().clone();
+        for field in ["id", "entryId", "machineId", "contentHash"] {
+            note.remove(field);
+        }
+        note.insert("project".into(), json!(project));
+        note.insert("about".into(), json!(["path:restricted/fixture.md"]));
+        let sha = asrv_server::ingest::amem_hash(&note, false);
+        let id = &sha[..32];
+        note.insert("id".into(), json!(id));
+        let content_hash = asrv_server::ingest::amem_hash(&note, true);
+        note.insert("entryId".into(), json!(id));
+        note.insert("machineId".into(), json!(machine));
+        note.insert("contentHash".into(), json!(content_hash));
+        Value::Object(note)
+    };
+    let local_screened = screened(project);
+    let other_screened = screened("other-project");
+    fs::write(
+        home.path().join("export"),
+        format!(
+            "{fixture}{local_screened}\n{other_screened}\n{}\n",
+            json!({"type":"trailer","schema":"agent-mem.project-read-only-export/v1",
+            "incomplete":false,"exported":3,"withheld":withheld})
+        ),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let expected_machine = machine.to_owned();
+    let expected_project = project.to_owned();
+    let expected_screened = local_screened["entryId"].clone();
+    let expected_clean = clean["entryId"].clone();
+    let server = std::thread::spawn(move || {
+        for (index, path) in [
+            "/v1/ingest/amem/reconcile/begin",
+            "/v1/ingest/amem",
+            "/v1/ingest/amem/reconcile",
+        ]
+        .into_iter()
+        .cycle()
+        .take(6)
+        .enumerate()
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), format!("POST {path} HTTP/1.1"));
+            let mut length = 0;
+            loop {
+                line.clear();
+                request.read_line(&mut line).unwrap();
+                assert!(!line.is_empty());
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; length];
+            request.read_exact(&mut bytes).unwrap();
+            let input: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(input["machineId"], expected_machine);
+            assert_eq!(input["projectId"], expected_project);
+            let barrier = if index < 3 { 11 } else { 12 };
+            let (status, reply) = match index % 3 {
+                0 => ("200 OK", json!({"barrier":barrier})),
+                1 => {
+                    assert_eq!(input["items"].as_array().unwrap().len(), 1);
+                    assert_eq!(input["items"][0]["entryId"], expected_clean);
+                    (
+                        "200 OK",
+                        json!({"uploaded":1,"deduped":0,"droppedSecret":0,
+                        "droppedDenyPath":0,"droppedPii":0,"queuedEmbeddings":0}),
+                    )
+                }
+                _ => {
+                    assert_eq!(input["barrier"], barrier);
+                    assert_eq!(input["entryIds"], json!([expected_clean]));
+                    assert_eq!(input["screenedEntryIds"], json!([expected_screened]));
+                    if index < 3 {
+                        ("200 OK", json!({"removed":2}))
+                    } else {
+                        (
+                            "409 Conflict",
+                            json!({"error":"amem_reconciliation_superseded"}),
+                        )
+                    }
+                }
+            };
+            let body = reply.to_string();
+            write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    let reconcile = |machine, endpoint| {
+        Command::new(env!("CARGO_BIN_EXE_asrv"))
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("ASRV_HOME", data.path())
+            .args(["push", "--amem-reconcile", "--amem-home"])
+            .arg(home.path())
+            .args([
+                "--amem-project",
+                project,
+                "--machine-id",
+                machine,
+                "--endpoint",
+                endpoint,
+                "--policy-file",
+            ])
+            .arg(&policy)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    let wrong = reconcile("ffeeddccbbaa9988", "invalid");
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("does not match the memory home"));
+    let success = reconcile(machine, &endpoint);
+    assert!(success.status.success(), "{:?}", success.stderr);
+    let counts: Value = serde_json::from_slice(&success.stdout).unwrap();
+    assert_eq!(counts["reconciledRemoved"], 2);
+    assert_eq!(counts["withheldAmem"], withheld);
+    assert_eq!(counts["droppedDenyPath"], 2);
+    let stale = reconcile(machine, &endpoint);
+    assert!(!stale.status.success());
+    let error = String::from_utf8_lossy(&stale.stderr);
+    assert!(error.contains("amem_reconciliation_superseded"), "{error}");
+    assert!(
+        error.contains("Re-run asrv push --amem-reconcile"),
+        "{error}"
+    );
+    server.join().unwrap();
+}

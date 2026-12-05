@@ -25,6 +25,8 @@ pub struct AmemReconcile {
     pub project_id: String,
     pub barrier: i64,
     pub entry_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screened_entry_ids: Vec<String>,
 }
 
 #[derive(Default)]
