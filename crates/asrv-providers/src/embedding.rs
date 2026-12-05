@@ -1,33 +1,43 @@
 use std::{
     collections::BTreeMap,
-    env, fs, io,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use asrv_index::{EmbeddingNamespace, PrivacyTier};
-use reqwest::{Client, StatusCode, Url, redirect::Policy};
+use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::transport::{
+    credential, decode_response, endpoint, http_client, load_config, override_providers,
+    resolve_key_file,
+};
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Error, Debug)]
 pub enum ProviderError {
-    #[error("embedding provider configuration: {0}")]
+    #[error("provider configuration: {0}")]
     Config(&'static str),
-    #[error("embedding provider rejected an input (HTTP {0})")]
+    #[error("provider rejected an input (HTTP {0})")]
     InputRejected(StatusCode),
-    #[error("embedding provider rejected the request (HTTP {0})")]
+    #[error("provider rejected the request (HTTP {0})")]
     Client(StatusCode),
-    #[error("embedding credentials could not be read")]
+    #[error("provider credentials could not be read")]
     Credential,
-    #[error("embedding provider request failed")]
+    #[error("provider request failed")]
     Request,
-    #[error("embedding provider returned HTTP {0}")]
+    #[error("provider returned HTTP {0}")]
     Upstream(StatusCode),
-    #[error("embedding provider returned an invalid response")]
+    #[error("provider returned an invalid response")]
     Response,
+    #[error("provider_model_mismatch")]
+    ModelMismatch,
+    #[error("invalid provider input")]
+    InvalidInput,
+    #[error("could not record LLM usage")]
+    UsageLog,
 }
 
 #[derive(Default, Deserialize)]
@@ -39,27 +49,10 @@ pub struct EmbeddingConfig {
 
 impl EmbeddingConfig {
     pub fn load(data_dir: &Path) -> Result<Self, ProviderError> {
-        let mut config: Self = match fs::read(data_dir.join("config.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
-                ProviderError::Config("invalid JSON or provider fields in config.json")
-            })?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
-            Err(_) => return Err(ProviderError::Config("cannot read config.json")),
-        };
-        if let Some(value) = env::var_os("ASRV_EMBEDDING_PROVIDERS") {
-            config.embedding_providers = value
-                .to_str()
-                .and_then(|value| serde_json::from_str(value).ok())
-                .ok_or(ProviderError::Config(
-                    "invalid JSON or provider fields in ASRV_EMBEDDING_PROVIDERS",
-                ))?;
-        }
+        let mut config: Self = load_config(data_dir)?;
+        override_providers(&mut config.embedding_providers, "ASRV_EMBEDDING_PROVIDERS")?;
         for provider in config.embedding_providers.values_mut() {
-            if let Some(key_file) = &mut provider.key_file
-                && key_file.is_relative()
-            {
-                *key_file = data_dir.join(&*key_file);
-            }
+            resolve_key_file(data_dir, &mut provider.key_file);
         }
         Ok(config)
     }
@@ -132,35 +125,7 @@ struct ResponseItem {
 
 impl EmbeddingProvider {
     pub fn new(config: ProviderConfig) -> Result<Self, ProviderError> {
-        let invalid_url = ProviderError::Config("endpoint must be an absolute HTTP(S) URL");
-        let mut endpoint = Url::parse(&config.endpoint).map_err(|_| invalid_url)?;
-        let host = endpoint
-            .host_str()
-            .ok_or(ProviderError::Config("endpoint host is required"))?;
-        let loopback = host.eq_ignore_ascii_case("localhost")
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback());
-        if !matches!(endpoint.scheme(), "http" | "https") {
-            return Err(ProviderError::Config(
-                "endpoint scheme must be HTTP or HTTPS",
-            ));
-        }
-        if !config.on_prem && endpoint.scheme() == "http" && !loopback {
-            return Err(ProviderError::Config(
-                "off-prem endpoints outside loopback require HTTPS",
-            ));
-        }
-        if !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-        {
-            return Err(ProviderError::Config(
-                "endpoint must not contain credentials, a query, or a fragment",
-            ));
-        }
+        let endpoint = endpoint(&config.endpoint, config.on_prem, &["embeddings"])?;
         let namespace = EmbeddingNamespace {
             model: &config.model,
             version: &config.version,
@@ -170,17 +135,7 @@ impl EmbeddingProvider {
             asrv_index::IndexError::Invalid(reason) => ProviderError::Config(reason),
             _ => ProviderError::Config("invalid embedding namespace"),
         })?;
-        endpoint
-            .path_segments_mut()
-            .map_err(|_| ProviderError::Config("endpoint path cannot be extended"))?
-            .pop_if_empty()
-            .push("embeddings");
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(Policy::none())
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|_| ProviderError::Config("cannot initialize the HTTP client"))?;
+        let client = http_client(Duration::from_secs(10))?;
         Ok(Self {
             config,
             endpoint,
@@ -272,22 +227,7 @@ impl EmbeddingProvider {
     }
 
     async fn credential(&self) -> Result<Option<reqwest::header::HeaderValue>, ProviderError> {
-        let Some(path) = &self.config.key_file else {
-            return Ok(None);
-        };
-        let path = path.clone();
-        let mut value = tokio::task::spawn_blocking(move || {
-            let key = fs::read_to_string(path).map_err(|_| ProviderError::Credential)?;
-            if key.trim().is_empty() {
-                return Err(ProviderError::Credential);
-            }
-            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key.trim()))
-                .map_err(|_| ProviderError::Credential)
-        })
-        .await
-        .map_err(|_| ProviderError::Credential)??;
-        value.set_sensitive(true);
-        Ok(Some(value))
+        credential(self.config.key_file.as_deref()).await
     }
 
     async fn request(
@@ -302,29 +242,7 @@ impl EmbeddingProvider {
         if let Some(value) = credential {
             request = request.header(reqwest::header::AUTHORIZATION, value);
         }
-        let mut response = request.send().await.map_err(|_| ProviderError::Request)?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(match status {
-                StatusCode::BAD_REQUEST
-                | StatusCode::PAYLOAD_TOO_LARGE
-                | StatusCode::UNPROCESSABLE_ENTITY => ProviderError::InputRejected(status),
-                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => {
-                    ProviderError::Request
-                }
-                status if status.is_server_error() => ProviderError::Upstream(status),
-                status => ProviderError::Client(status),
-            });
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| ProviderError::Request)? {
-            if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
-                return Err(ProviderError::Response);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let response: Response =
-            serde_json::from_slice(&bytes).map_err(|_| ProviderError::Response)?;
+        let response: Response = decode_response(request, MAX_RESPONSE_BYTES).await?;
         if response.model.trim().is_empty()
             || response.model.len() > 512
             || response.model.chars().any(char::is_control)

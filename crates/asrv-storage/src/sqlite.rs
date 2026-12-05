@@ -1,5 +1,6 @@
 mod embedding;
 mod ingest;
+mod llm;
 
 use std::{
     fs, io,
@@ -15,8 +16,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
     DeadLetter, EmbeddingCandidate, EmbeddingNamespace, EmbeddingProgress, EmbeddingResult,
-    EmbeddingStage, IndexItem, ItemVector, JobCounts, JobErrorClass, JobLease, MachineMeta, NewJob,
-    PutReport, Result, SearchFilter, SearchHit, Stats, StorageBackend,
+    EmbeddingStage, IndexItem, ItemVector, JobCounts, JobErrorClass, JobLease, LlmUsage,
+    MachineMeta, NewJob, PutReport, Result, SearchFilter, SearchHit, Stats, StorageBackend,
 };
 
 const MIGRATIONS: &[&str] = &[
@@ -51,6 +52,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     embedding::SCHEMA,
     ingest::SCHEMA,
     "DROP TABLE vmem_tombstones;",
+    llm::SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -133,6 +135,11 @@ impl StorageBackend for SqliteStorageBackend {
         // A separate connection lets this backend continue serving while SQLite makes the snapshot.
         let connection = asrv_index::open(&self.path)?;
         asrv_index::backup(&connection, destination)
+    }
+
+    fn record_llm_usage(&self, entry: &LlmUsage<'_>) -> Result<()> {
+        let db = self.lock()?;
+        llm::record_usage(&db, entry)
     }
 
     fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport> {
@@ -484,7 +491,7 @@ mod tests {
         }
         let storage = SqliteStorageBackend::open(data.path()).unwrap();
         let storage: &dyn StorageBackend = &storage;
-        assert_eq!(storage.ping().unwrap(), 5);
+        assert_eq!(storage.ping().unwrap(), 6);
         assert_eq!(storage.stats().unwrap().machine_count, 1);
 
         let key = ItemKey {

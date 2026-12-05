@@ -2,6 +2,7 @@
 
 mod embedding;
 mod ingest;
+mod llm;
 mod sqlite;
 
 pub use asrv_index::{
@@ -15,6 +16,7 @@ pub use embedding::{
 pub use ingest::{
     IngestCursor, IngestReport, IngestRevisionConflict, SearchDetails, VectorDelta, VmemIngest,
 };
+pub use llm::{LlmTaskClass, LlmUsage, LlmUsageStatus};
 pub use sqlite::SqliteStorageBackend;
 
 use std::{error::Error, path::Path, time::Duration};
@@ -84,6 +86,8 @@ pub trait StorageBackend: Send + Sync {
     fn ping(&self) -> Result<u32>;
     fn stats(&self) -> Result<Stats>;
     fn backup(&self, destination: &Path) -> Result<()>;
+
+    fn record_llm_usage(&self, entry: &LlmUsage<'_>) -> Result<()>;
 
     fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport>;
 

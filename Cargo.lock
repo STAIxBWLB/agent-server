@@ -98,9 +98,12 @@ name = "asrv-providers"
 version = "0.1.0"
 dependencies = [
  "asrv-index",
+ "asrv-storage",
+ "axum",
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
 ]
