@@ -660,6 +660,43 @@ async fn mcp_http_auth_and_tool_dispatch() {
         .await
         .unwrap();
     assert_eq!(absent.status(), StatusCode::UNAUTHORIZED);
+    for (name, value, code, error) in [
+        (
+            "origin",
+            "https://example.test",
+            StatusCode::FORBIDDEN,
+            "mcp_origin_forbidden",
+        ),
+        (
+            "mcp-protocol-version",
+            "2024-11-05",
+            StatusCode::BAD_REQUEST,
+            "mcp_protocol_version_unsupported",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/mcp")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(name, value)
+                    .body(Body::from(status.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), code);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], error);
+        for field in ["cause", "nextStep"] {
+            assert!(body[field].as_str().is_some_and(|text| !text.is_empty()));
+        }
+    }
     let (code, reply) = call(&app, &token, "POST", "/v1/mcp", status).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(reply["id"], 7);

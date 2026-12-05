@@ -15,7 +15,7 @@ pub fn run() -> Result<(), Failure> {
         "version":VERSION,
         "supported":true,
         "mcp":{"server":"asrv","env":MCP_ENV,"tools":asrv_server::mcp::manifest_tools()},
-        "skills":[{"name":"asrv","path":"skills/asrv/SKILL.md"}]
+        "skills":[{"name":"asrv","path":"skills/asrv"}]
     });
     output_json(&manifest)
 }

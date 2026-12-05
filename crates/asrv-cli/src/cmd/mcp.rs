@@ -23,17 +23,25 @@ pub async fn run(command: &McpCommand) -> Result<(), Failure> {
     loop {
         line.clear();
         let size = (&mut input)
-            .take((MAX_MESSAGE + 1) as u64)
+            .take((MAX_MESSAGE + 2) as u64)
             .read_until(b'\n', &mut line)
             .map_err(Failure::io)?;
         if size == 0 {
             return Ok(());
         }
-        if size > MAX_MESSAGE && !line.ends_with(b"\n") {
+        let terminated = line.ends_with(b"\n");
+        if terminated {
+            line.pop();
+            if line.ends_with(b"\r") {
+                line.pop();
+            }
+        }
+        let oversized = line.len() > MAX_MESSAGE;
+        if oversized && !terminated {
             input.skip_until(b'\n').map_err(Failure::io)?;
         }
         let client = &client;
-        let reply = if size > MAX_MESSAGE {
+        let reply = if oversized {
             Some(size_error())
         } else {
             match serde_json::from_slice::<Value>(&line) {

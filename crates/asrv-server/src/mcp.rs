@@ -333,13 +333,23 @@ pub(crate) async fn http(
 ) -> Response {
     // MCP over HTTP is stateless. Reject cross-origin browser requests.
     if headers.contains_key(header::ORIGIN) {
-        return StatusCode::FORBIDDEN.into_response();
+        return http_refusal(
+            StatusCode::FORBIDDEN,
+            "mcp_origin_forbidden",
+            "This MCP endpoint does not accept browser Origin headers.",
+            "Connect directly with an MCP client outside the browser.",
+        );
     }
     if headers
         .get("mcp-protocol-version")
         .is_some_and(|version| version != PROTOCOL)
     {
-        return StatusCode::BAD_REQUEST.into_response();
+        return http_refusal(
+            StatusCode::BAD_REQUEST,
+            "mcp_protocol_version_unsupported",
+            "The MCP-Protocol-Version header is unsupported.",
+            "Initialize again and send MCP-Protocol-Version: 2025-06-18.",
+        );
     }
     let Ok(message) = serde_json::from_slice(&body) else {
         return (StatusCode::BAD_REQUEST, Json(parse_error())).into_response();
@@ -348,6 +358,14 @@ pub(crate) async fn http(
         Some(reply) => Json(reply).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
+}
+
+fn http_refusal(status: StatusCode, error: &str, cause: &str, next_step: &str) -> Response {
+    (
+        status,
+        Json(json!({"error":error,"cause":cause,"nextStep":next_step})),
+    )
+        .into_response()
 }
 
 async fn forward(api: Router, incoming: HeaderMap, call: ApiCall) -> Result<Value, ApiFailure> {

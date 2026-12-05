@@ -34,6 +34,10 @@ fn manifest_validates_and_setup_is_print_only() {
         .unwrap();
     assert_eq!(manifest["mcp"]["server"], "asrv");
     assert!(manifest.get("consolePlugin").is_none());
+    assert_eq!(
+        manifest["skills"],
+        json!([{"name":"asrv","path":"skills/asrv"}])
+    );
     let setup = cli(home.path()).args(["setup", "--json"]).output().unwrap();
     assert!(setup.status.success());
     let setup: Value = serde_json::from_slice(&setup.stdout).unwrap();
@@ -151,6 +155,10 @@ fn oversized_line_is_drained_and_ping_still_answers() {
     stdin
         .write_all(b"\n{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}\n")
         .unwrap();
+    let mut exact = br#"{"jsonrpc":"2.0","id":43,"method":"ping"}"#.to_vec();
+    exact.resize(64 * 1024, b' ');
+    stdin.write_all(&exact).unwrap();
+    stdin.write_all(b"\r\n").unwrap();
     drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
@@ -159,7 +167,7 @@ fn oversized_line_is_drained_and_ping_still_answers() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(replies.len(), 2);
+    assert_eq!(replies.len(), 3);
     assert_eq!(replies[0]["error"]["code"], -32600);
     assert!(
         replies[0]["error"]["message"]
@@ -168,4 +176,5 @@ fn oversized_line_is_drained_and_ping_still_answers() {
             .contains("64 KiB")
     );
     assert_eq!(replies[1], json!({"jsonrpc":"2.0","id":42,"result":{}}));
+    assert_eq!(replies[2], json!({"jsonrpc":"2.0","id":43,"result":{}}));
 }
