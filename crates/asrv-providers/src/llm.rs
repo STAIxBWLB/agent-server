@@ -14,8 +14,8 @@ use crate::{
     ProviderError,
     frame::{MAX_ITEMS, frame_items},
     transport::{
-        credential, decode_response, endpoint, http_client, load_config, override_providers,
-        pinned, resolve_key_file,
+        ProviderOverride, credential, decode_response, endpoint, http_client, load_config,
+        override_providers, pinned, resolve_key_file,
     },
 };
 
@@ -34,7 +34,7 @@ pub struct LlmConfig {
 impl LlmConfig {
     pub fn load(data_dir: &Path) -> Result<Self, ProviderError> {
         let mut config: Self = load_config(data_dir)?;
-        override_providers(&mut config.llm_providers, "ASRV_LLM_PROVIDERS")?;
+        override_providers(&mut config.llm_providers, ProviderOverride::Llm)?;
         for (name, provider) in &mut config.llm_providers {
             resolve_key_file(data_dir, &mut provider.key_file);
             provider.validate(name)?;
@@ -257,6 +257,11 @@ struct TokenUsage {
     completion_tokens: Option<u32>,
 }
 
+pub(crate) struct UsageMetadata {
+    model: String,
+    tokens: TokenUsage,
+}
+
 #[derive(Deserialize)]
 struct ChatChoice {
     message: ChatMessage,
@@ -295,7 +300,7 @@ impl LlmProvider {
         self.config.on_prem || input.into_iter().all(|tier| *tier == PrivacyTier::Standard)
     }
 
-    pub(crate) fn verify_model(&self, model: &str) -> Result<(), ProviderError> {
+    fn verify_model(&self, model: &str) -> Result<(), ProviderError> {
         if !self
             .config
             .accepted_response_models
@@ -310,12 +315,17 @@ impl LlmProvider {
     pub(crate) async fn complete(
         &self,
         body: &impl Serialize,
+        usage: &mut UsageMetadata,
     ) -> Result<ChatResponse, ProviderError> {
         let mut request = self.client.post(self.endpoint.clone()).json(body);
         if let Some(value) = credential(self.config.key_file.as_deref()).await? {
             request = request.header(reqwest::header::AUTHORIZATION, value);
         }
-        decode_response(request, MAX_RESPONSE_BYTES).await
+        let response: ChatResponse = decode_response(request, MAX_RESPONSE_BYTES).await?;
+        usage.tokens = response.usage.unwrap_or_default();
+        self.verify_model(&response.model)?;
+        usage.model.clone_from(&response.model);
+        Ok(response)
     }
 
     pub async fn generate_structured(
@@ -325,17 +335,32 @@ impl LlmProvider {
         task: LlmTaskClass,
         input: &[LlmInput<'_>],
     ) -> Result<Generation, ProviderError> {
+        self.with_usage(storage, job_id, task, async |usage| {
+            if !self.permits(input.iter().map(|item| &item.privacy_tier)) {
+                return Ok((Generation::OffPrem, LlmUsageStatus::OffPrem));
+            }
+            self.generate(task, input, usage)
+                .await
+                .map(|outcome| (outcome, LlmUsageStatus::Generated))
+        })
+        .await
+    }
+
+    pub(crate) async fn with_usage<T>(
+        &self,
+        storage: &Arc<dyn StorageBackend>,
+        job_id: i64,
+        task: LlmTaskClass,
+        operation: impl AsyncFnOnce(&mut UsageMetadata) -> Result<(T, LlmUsageStatus), ProviderError>,
+    ) -> Result<T, ProviderError> {
         let started = Instant::now();
-        let mut model = self.config.model.clone();
-        let mut tokens = TokenUsage::default();
-        let result = if self.permits(input.iter().map(|item| &item.privacy_tier)) {
-            self.generate(task, input, &mut model, &mut tokens).await
-        } else {
-            Ok(Generation::OffPrem)
+        let mut usage = UsageMetadata {
+            model: self.config.model.clone(),
+            tokens: TokenUsage::default(),
         };
+        let result = operation(&mut usage).await;
         let status = match &result {
-            Ok(Generation::OffPrem) => LlmUsageStatus::OffPrem,
-            Ok(Generation::Generated { .. }) => LlmUsageStatus::Generated,
+            Ok((_, status)) => *status,
             Err(ProviderError::InvalidInput) => LlmUsageStatus::InvalidInput,
             Err(ProviderError::ModelMismatch) => LlmUsageStatus::ProviderModelMismatch,
             Err(ProviderError::Response) => LlmUsageStatus::InvalidOutput,
@@ -348,10 +373,10 @@ impl LlmProvider {
             storage.record_llm_usage(&LlmUsage {
                 job_id,
                 task_class: task,
-                provider: &provider,
-                model: &model,
-                prompt_tokens: tokens.prompt_tokens,
-                completion_tokens: tokens.completion_tokens,
+                provider,
+                model: usage.model,
+                prompt_tokens: usage.tokens.prompt_tokens,
+                completion_tokens: usage.tokens.completion_tokens,
                 latency_ms,
                 status,
             })
@@ -359,15 +384,14 @@ impl LlmProvider {
         .await
         .map_err(|_| ProviderError::UsageLog)?
         .map_err(|_| ProviderError::UsageLog)?;
-        result
+        result.map(|(outcome, _)| outcome)
     }
 
     async fn generate(
         &self,
         task: LlmTaskClass,
         input: &[LlmInput<'_>],
-        observed_model: &mut String,
-        tokens: &mut TokenUsage,
+        usage: &mut UsageMetadata,
     ) -> Result<Generation, ProviderError> {
         if input.len() > MAX_ITEMS {
             return Err(ProviderError::InvalidInput);
@@ -385,16 +409,16 @@ impl LlmProvider {
             }
         );
         let mut response = self
-            .complete(&ChatRequest {
-                model: &self.config.model,
-                messages: messages(&system, &frame),
-                max_tokens: 2048,
-                response_format: serde_json::json!({"type":"json_object"}),
-            })
+            .complete(
+                &ChatRequest {
+                    model: &self.config.model,
+                    messages: messages(&system, &frame),
+                    max_tokens: 2048,
+                    response_format: serde_json::json!({"type":"json_object"}),
+                },
+                usage,
+            )
             .await?;
-        *tokens = response.usage.unwrap_or_default();
-        self.verify_model(&response.model)?;
-        observed_model.clone_from(&response.model);
         let choice: ChatChoice = response.choice()?;
         if choice.finish_reason.as_deref() != Some("stop") || choice.message.refusal.is_some() {
             return Err(ProviderError::Response);

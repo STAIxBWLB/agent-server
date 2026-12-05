@@ -21,17 +21,50 @@ pub(crate) fn load_config<T: Default + DeserializeOwned>(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ProviderOverride {
+    Embedding,
+    Llm,
+}
+
 pub(crate) fn override_providers<T: DeserializeOwned>(
     providers: &mut BTreeMap<String, T>,
-    variable: &'static str,
+    source: ProviderOverride,
 ) -> Result<(), ProviderError> {
+    let variable = match source {
+        ProviderOverride::Embedding => "ASRV_EMBEDDING_PROVIDERS",
+        ProviderOverride::Llm => "ASRV_LLM_PROVIDERS",
+    };
     if let Some(value) = env::var_os(variable) {
-        *providers = value
-            .to_str()
-            .and_then(|value| serde_json::from_str(value).ok())
-            .ok_or(ProviderError::Config(variable))?;
+        *providers = parse_override(&value, source)?;
     }
     Ok(())
+}
+
+fn parse_override<T: DeserializeOwned>(
+    value: &std::ffi::OsStr,
+    source: ProviderOverride,
+) -> Result<T, ProviderError> {
+    let (invalid_utf8, invalid_json, invalid_fields) = match source {
+        ProviderOverride::Embedding => (
+            "ASRV_EMBEDDING_PROVIDERS is not UTF-8",
+            "invalid JSON in ASRV_EMBEDDING_PROVIDERS",
+            "invalid provider fields in ASRV_EMBEDDING_PROVIDERS",
+        ),
+        ProviderOverride::Llm => (
+            "ASRV_LLM_PROVIDERS is not UTF-8",
+            "invalid JSON in ASRV_LLM_PROVIDERS",
+            "invalid provider fields in ASRV_LLM_PROVIDERS",
+        ),
+    };
+    let value = value.to_str().ok_or(ProviderError::Config(invalid_utf8))?;
+    serde_json::from_str(value).map_err(|error| {
+        ProviderError::Config(if error.is_data() {
+            invalid_fields
+        } else {
+            invalid_json
+        })
+    })
 }
 
 pub(crate) fn resolve_key_file(data_dir: &Path, key_file: &mut Option<PathBuf>) {
@@ -148,4 +181,41 @@ pub(crate) fn pinned(value: &str) -> bool {
         && !["-latest", ":latest", "@latest", "/latest"]
             .iter()
             .any(|suffix| lower.ends_with(suffix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn override_errors_identify_the_source_and_reason_without_echoing_input() {
+        for (source, variable) in [
+            (ProviderOverride::Embedding, "ASRV_EMBEDDING_PROVIDERS"),
+            (ProviderOverride::Llm, "ASRV_LLM_PROVIDERS"),
+        ] {
+            for (value, cause) in [
+                (OsStr::new("{not-a-payload"), "invalid JSON"),
+                (
+                    OsStr::new(r#"{"fixture":"not-a-payload"}"#),
+                    "invalid provider fields",
+                ),
+            ] {
+                let error = parse_override::<BTreeMap<String, u8>>(value, source)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(cause) && error.contains(variable));
+                assert!(!error.contains("not-a-payload"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let error =
+                    parse_override::<BTreeMap<String, u8>>(OsStr::from_bytes(&[255]), source)
+                        .unwrap_err()
+                        .to_string();
+                assert!(error.contains("not UTF-8") && error.contains(variable));
+            }
+        }
+    }
 }

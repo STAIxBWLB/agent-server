@@ -87,7 +87,8 @@ pub trait StorageBackend: Send + Sync {
     fn stats(&self) -> Result<Stats>;
     fn backup(&self, destination: &Path) -> Result<()>;
 
-    fn record_llm_usage(&self, entry: &LlmUsage<'_>) -> Result<()>;
+    fn record_llm_usage(&self, entry: &LlmUsage) -> Result<()>;
+    fn llm_usage_for_job(&self, job_id: i64) -> Result<Vec<LlmUsage>>;
 
     fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport>;
 

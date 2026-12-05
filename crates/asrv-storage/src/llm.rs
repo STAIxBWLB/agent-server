@@ -8,6 +8,15 @@ pub enum LlmTaskClass {
 }
 
 impl LlmTaskClass {
+    pub(crate) fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "distill_session" => Some(Self::DistillSession),
+            "amem_hygiene" => Some(Self::AmemHygiene),
+            "vmem_enrich" => Some(Self::VmemEnrich),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::DistillSession => "distill_session",
@@ -20,6 +29,7 @@ impl LlmTaskClass {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LlmUsageStatus {
     Generated,
+    LowMargin,
     OffPrem,
     InvalidInput,
     ProviderError,
@@ -28,9 +38,23 @@ pub enum LlmUsageStatus {
 }
 
 impl LlmUsageStatus {
+    pub(crate) fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "generated" => Some(Self::Generated),
+            "low_margin" => Some(Self::LowMargin),
+            "off_prem" => Some(Self::OffPrem),
+            "invalid_input" => Some(Self::InvalidInput),
+            "provider_error" => Some(Self::ProviderError),
+            "provider_model_mismatch" => Some(Self::ProviderModelMismatch),
+            "invalid_output" => Some(Self::InvalidOutput),
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Generated => "generated",
+            Self::LowMargin => "low_margin",
             Self::OffPrem => "off_prem",
             Self::InvalidInput => "invalid_input",
             Self::ProviderError => "provider_error",
@@ -40,11 +64,12 @@ impl LlmUsageStatus {
     }
 }
 
-pub struct LlmUsage<'a> {
+#[derive(Debug, Eq, PartialEq)]
+pub struct LlmUsage {
     pub job_id: i64,
     pub task_class: LlmTaskClass,
-    pub provider: &'a str,
-    pub model: &'a str,
+    pub provider: String,
+    pub model: String,
     pub prompt_tokens: Option<u32>,
     pub completion_tokens: Option<u32>,
     pub latency_ms: u32,

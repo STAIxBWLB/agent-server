@@ -1,6 +1,6 @@
 use rusqlite::{Connection, params};
 
-use crate::{LlmUsage, Result};
+use crate::{LlmTaskClass, LlmUsage, LlmUsageStatus, Result};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE llm_usage_log (
@@ -13,15 +13,15 @@ CREATE TABLE llm_usage_log (
     completion_tokens INTEGER CHECK (completion_tokens >= 0),
     latency_ms INTEGER NOT NULL CHECK (latency_ms >= 0),
     status TEXT NOT NULL CHECK (status IN (
-        'generated', 'off_prem', 'invalid_input', 'provider_error',
+        'generated', 'low_margin', 'off_prem', 'invalid_input', 'provider_error',
         'provider_model_mismatch', 'invalid_output'
     ))
 ) STRICT;
 CREATE INDEX llm_usage_job ON llm_usage_log(job_id);
 ";
 
-pub(super) fn record_usage(db: &Connection, entry: &LlmUsage<'_>) -> Result<()> {
-    for value in [entry.provider, entry.model] {
+pub(super) fn record_usage(db: &Connection, entry: &LlmUsage) -> Result<()> {
+    for value in [&entry.provider, &entry.model] {
         if value.is_empty()
             || value.len() > 512
             || !value
@@ -49,10 +49,33 @@ pub(super) fn record_usage(db: &Connection, entry: &LlmUsage<'_>) -> Result<()> 
     Ok(())
 }
 
+pub(super) fn usage_for_job(db: &Connection, job_id: i64) -> Result<Vec<LlmUsage>> {
+    let mut statement = db.prepare(
+        "SELECT task_class, provider, model, prompt_tokens, completion_tokens, latency_ms, status
+         FROM llm_usage_log WHERE job_id=?1 ORDER BY id",
+    )?;
+    let mut rows = statement.query([job_id])?;
+    let invalid = || std::io::Error::other("invalid LLM usage row");
+    let mut usage = Vec::new();
+    while let Some(row) = rows.next()? {
+        usage.push(LlmUsage {
+            job_id,
+            task_class: LlmTaskClass::from_db(row.get_ref(0)?.as_str()?).ok_or_else(invalid)?,
+            provider: row.get(1)?,
+            model: row.get(2)?,
+            prompt_tokens: row.get(3)?,
+            completion_tokens: row.get(4)?,
+            latency_ms: row.get(5)?,
+            status: LlmUsageStatus::from_db(row.get_ref(6)?.as_str()?).ok_or_else(invalid)?,
+        });
+    }
+    Ok(usage)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LlmTaskClass, LlmUsageStatus, NewJob, SqliteStorageBackend, StorageBackend};
+    use crate::{NewJob, SqliteStorageBackend, StorageBackend};
 
     #[test]
     fn usage_ledger_has_only_operational_metadata() {
@@ -73,8 +96,8 @@ mod tests {
             .record_llm_usage(&LlmUsage {
                 job_id,
                 task_class: LlmTaskClass::DistillSession,
-                provider: "fixture",
-                model: "chat-build-2026-11",
+                provider: "fixture".into(),
+                model: "chat-build-2026-11".into(),
                 prompt_tokens: Some(57),
                 completion_tokens: Some(13),
                 latency_ms: 29,

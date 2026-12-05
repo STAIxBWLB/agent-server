@@ -137,9 +137,14 @@ impl StorageBackend for SqliteStorageBackend {
         asrv_index::backup(&connection, destination)
     }
 
-    fn record_llm_usage(&self, entry: &LlmUsage<'_>) -> Result<()> {
+    fn record_llm_usage(&self, entry: &LlmUsage) -> Result<()> {
         let db = self.lock()?;
         llm::record_usage(&db, entry)
+    }
+
+    fn llm_usage_for_job(&self, job_id: i64) -> Result<Vec<LlmUsage>> {
+        let db = self.lock()?;
+        llm::usage_for_job(&db, job_id)
     }
 
     fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport> {

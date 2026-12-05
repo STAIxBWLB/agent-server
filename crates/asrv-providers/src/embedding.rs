@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::transport::{
-    credential, decode_response, endpoint, http_client, load_config, override_providers,
-    resolve_key_file,
+    ProviderOverride, credential, decode_response, endpoint, http_client, load_config,
+    override_providers, resolve_key_file,
 };
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -50,7 +50,7 @@ pub struct EmbeddingConfig {
 impl EmbeddingConfig {
     pub fn load(data_dir: &Path) -> Result<Self, ProviderError> {
         let mut config: Self = load_config(data_dir)?;
-        override_providers(&mut config.embedding_providers, "ASRV_EMBEDDING_PROVIDERS")?;
+        override_providers(&mut config.embedding_providers, ProviderOverride::Embedding)?;
         for provider in config.embedding_providers.values_mut() {
             resolve_key_file(data_dir, &mut provider.key_file);
         }

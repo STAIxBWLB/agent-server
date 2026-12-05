@@ -12,7 +12,7 @@ use asrv_providers::{
     DeciderAdapter, Generation, LlmConfig, LlmInput, LlmProvider, LlmProviderConfig, PairRelation,
     ProviderError, Triage,
 };
-use asrv_storage::{LlmTaskClass, NewJob, SqliteStorageBackend, StorageBackend};
+use asrv_storage::{LlmTaskClass, LlmUsageStatus, NewJob, SqliteStorageBackend, StorageBackend};
 use axum::{Json, Router, http::HeaderMap, routing::post};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -192,7 +192,9 @@ async fn llm_provider_fence_precedes_prompt_and_credential_access() {
             Ok(Generation::OffPrem)
         ));
         assert!(matches!(
-            decider.triage([&input[0], &input[1]]).await,
+            decider
+                .triage(&storage, job_id, [&input[0], &input[1]])
+                .await,
             Ok(Triage::OffPrem)
         ));
     }
@@ -277,12 +279,15 @@ async fn adec_logits_margin_and_model_are_checked() {
     let logits = |model, a: f64, b: f64| {
         json!({
             "model":model,
+            "usage":{"prompt_tokens":31,"completion_tokens":1},
             "choices":[{"logprobs":{"content":[{"top_logprobs":[
                 {"token":" A","logprob":a.ln()}, {"token":"B","logprob":b.ln()}
             ]}]}}]
         })
     };
     let spy = Spy::new(logits(SERVED_MODEL, 0.48, 0.42)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, job_id) = job(dir.path());
     let provider = LlmProvider::new("fixture", config(&spy.url, false)).unwrap();
     let decider = DeciderAdapter::new(&provider, 0.2).unwrap();
     let left = LlmInput {
@@ -297,12 +302,12 @@ async fn adec_logits_margin_and_model_are_checked() {
     };
     let pair = [&left, &right];
     assert!(matches!(
-        decider.triage(pair).await,
+        decider.triage(&storage, job_id, pair).await,
         Ok(Triage::LowMargin { .. })
     ));
     spy.reply(logits(SERVED_MODEL, 0.8, 0.1));
     assert!(matches!(
-        decider.triage(pair).await,
+        decider.triage(&storage, job_id, pair).await,
         Ok(Triage::Classified {
             relation: PairRelation::Duplicate,
             ..
@@ -310,9 +315,46 @@ async fn adec_logits_margin_and_model_are_checked() {
     ));
     spy.reply(logits("wrong-served-model", 0.8, 0.1));
     assert!(matches!(
-        decider.triage(pair).await,
+        decider.triage(&storage, job_id, pair).await,
         Err(ProviderError::ModelMismatch)
     ));
+    let restricted = LlmInput {
+        id: "private",
+        text: NOTE,
+        privacy_tier: PrivacyTier::Private,
+    };
+    assert!(matches!(
+        decider.triage(&storage, job_id, [&left, &restricted]).await,
+        Ok(Triage::OffPrem)
+    ));
+    let usage = storage.llm_usage_for_job(job_id).unwrap();
+    assert_eq!(
+        usage
+            .iter()
+            .map(|row| (
+                row.status,
+                row.model.as_str(),
+                row.prompt_tokens,
+                row.completion_tokens
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (LlmUsageStatus::LowMargin, SERVED_MODEL, Some(31), Some(1)),
+            (LlmUsageStatus::Generated, SERVED_MODEL, Some(31), Some(1)),
+            (
+                LlmUsageStatus::ProviderModelMismatch,
+                MODEL,
+                Some(31),
+                Some(1)
+            ),
+            (LlmUsageStatus::OffPrem, MODEL, None, None),
+        ]
+    );
+    assert!(
+        usage
+            .iter()
+            .all(|row| row.task_class == LlmTaskClass::AmemHygiene && row.job_id == job_id)
+    );
     assert_eq!(spy.count(), 3);
     let requests = spy.requests.lock().unwrap();
     assert_eq!(requests[0].0["max_tokens"], 1);
