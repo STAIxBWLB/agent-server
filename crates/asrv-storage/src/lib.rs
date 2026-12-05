@@ -85,6 +85,8 @@ pub trait StorageBackend: Send + Sync {
     fn stats(&self) -> Result<Stats>;
     fn backup(&self, destination: &Path) -> Result<()>;
 
+    fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport>;
+
     fn ingest_vmem(&self, batch: VmemIngest<'_>, now: i64) -> Result<IngestReport>;
     fn ingest_cursors(&self, machine_id: &str) -> Result<Vec<IngestCursor>>;
     fn vmem_hashes(&self, vault_id: &str) -> Result<Vec<(String, String)>>;

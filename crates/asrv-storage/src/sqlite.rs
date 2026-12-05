@@ -50,6 +50,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     HYBRID_SCHEMA,
     embedding::SCHEMA,
     ingest::SCHEMA,
+    "DROP TABLE vmem_tombstones;",
 ];
 
 pub struct SqliteStorageBackend {
@@ -132,6 +133,11 @@ impl StorageBackend for SqliteStorageBackend {
         // A separate connection lets this backend continue serving while SQLite makes the snapshot.
         let connection = asrv_index::open(&self.path)?;
         asrv_index::backup(&connection, destination)
+    }
+
+    fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport> {
+        let mut db = self.lock()?;
+        ingest::ingest_amem(&mut db, items, now)
     }
 
     fn ingest_vmem(&self, batch: VmemIngest<'_>, now: i64) -> Result<IngestReport> {
@@ -478,7 +484,7 @@ mod tests {
         }
         let storage = SqliteStorageBackend::open(data.path()).unwrap();
         let storage: &dyn StorageBackend = &storage;
-        assert_eq!(storage.ping().unwrap(), 4);
+        assert_eq!(storage.ping().unwrap(), 5);
         assert_eq!(storage.stats().unwrap().machine_count, 1);
 
         let key = ItemKey {

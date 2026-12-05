@@ -295,3 +295,152 @@ fn encode(bundle: &VmemBundle) -> Result<Vec<u8>, Failure> {
     }
     Ok(body)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::{TcpListener, TcpStream},
+        time::Duration,
+    };
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn exchange(listener: &TcpListener, status: &str, reply: impl FnOnce(&str, Value) -> Value) {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = BufReader::new(&mut stream);
+        let mut line = String::new();
+        request.read_line(&mut line).unwrap();
+        let path = line.split_ascii_whitespace().nth(1).unwrap().to_owned();
+        let mut length = 0;
+        loop {
+            line.clear();
+            request.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            assert!(!line.is_empty());
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut bytes = vec![0; length];
+        request.read_exact(&mut bytes).unwrap();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        send_reply(request.into_inner(), status, reply(&path, body));
+    }
+
+    fn send_reply(stream: &mut TcpStream, status: &str, value: Value) {
+        let body = value.to_string();
+        write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn vault_push_retries_partial_batches_with_a_final_manifest() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let hash = format!("{:x}", Sha256::digest("fixture"));
+        let items = || {
+            (0..=MAX_INGEST_ITEMS)
+                .map(|index| VmemSnapshot {
+                    stem: format!("note-{index:03}"),
+                    content_sha256: hash.clone(),
+                    body: "fixture".into(),
+                    updated: None,
+                    frontmatter: None,
+                    privacy_tier: WirePrivacy::Private,
+                })
+                .collect()
+        };
+        let saved_hash = hash.clone();
+        let server = std::thread::spawn(move || {
+            let assert_batch =
+                |path: &str, body: &Value, revision: u64, count: usize, final_batch: bool| {
+                    assert_eq!(path, "/v1/ingest/vmem");
+                    assert_eq!(body["streamRevision"], revision);
+                    assert_eq!(body["items"].as_array().unwrap().len(), count);
+                    assert_eq!(body["fullManifest"], final_batch);
+                    if !final_batch {
+                        assert!(body["manifestStems"].is_null());
+                    }
+                };
+            let counts = |uploaded| {
+                json!({"uploaded":uploaded,"deduped":0,
+                "droppedSecret":0,"droppedDenyPath":0,"droppedPii":0,"queuedEmbeddings":0})
+            };
+            exchange(&listener, "200 OK", |path, _| {
+                assert_eq!(path, "/v1/ingest/cursors?machineId=machine&vaultId=vault");
+                json!({"cursors":[],"hashes":{}})
+            });
+            exchange(&listener, "200 OK", |path, body| {
+                assert_batch(path, &body, 1, MAX_INGEST_ITEMS, false);
+                assert_eq!(body["items"][0]["stem"], "note-000");
+                counts(MAX_INGEST_ITEMS)
+            });
+            exchange(&listener, "409 Conflict", |path, body| {
+                assert_batch(path, &body, 2, 1, false);
+                json!({"error":"revision_conflict"})
+            });
+            exchange(&listener, "200 OK", |path, _| {
+                assert_eq!(path, "/v1/ingest/cursors?machineId=machine&vaultId=vault");
+                let hashes: serde_json::Map<String, Value> = (0..MAX_INGEST_ITEMS)
+                    .map(|index| (format!("note-{index:03}"), json!(saved_hash)))
+                    .collect();
+                json!({"cursors":[{"stream":"vmem","scopeId":"vault","revision":1}],"hashes":hashes})
+            });
+            exchange(&listener, "200 OK", |path, body| {
+                assert_batch(path, &body, 2, 1, false);
+                assert_eq!(body["items"][0]["stem"], "note-500");
+                counts(1)
+            });
+            exchange(&listener, "200 OK", |path, body| {
+                assert_batch(path, &body, 3, 0, true);
+                let stems: Vec<_> = (0..=MAX_INGEST_ITEMS)
+                    .map(|index| format!("note-{index:03}"))
+                    .collect();
+                assert_eq!(body["manifestStems"], json!(stems));
+                counts(0)
+            });
+        });
+
+        let client = ApiClient::new(&ConnectionArgs {
+            endpoint,
+            token_file: None,
+        })
+        .unwrap_or_else(|failure| panic!("{}", failure.why));
+        let mut first_counts = IngestCounts::default();
+        let result = send(&client, "machine", "vault", items(), &mut first_counts)
+            .await
+            .unwrap_or_else(|failure| panic!("{}", failure.why));
+        let Err(ApiError::Response {
+            status: 409,
+            code: Some(code),
+        }) = result
+        else {
+            panic!("expected the server's revision conflict");
+        };
+        assert_eq!(code, "revision_conflict");
+        assert_eq!(first_counts.uploaded, MAX_INGEST_ITEMS);
+        let mut retry_counts = IngestCounts::default();
+        assert!(
+            send(&client, "machine", "vault", items(), &mut retry_counts)
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.why))
+                .is_ok()
+        );
+        assert_eq!(retry_counts.uploaded, 1);
+        assert_eq!(retry_counts.deduped, MAX_INGEST_ITEMS);
+        server.join().unwrap();
+    }
+}

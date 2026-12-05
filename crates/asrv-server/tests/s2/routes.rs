@@ -197,6 +197,12 @@ async fn ingest_auth_attribution_screening_cursors_and_delta() {
             .0,
         StatusCode::OK
     );
+    let stale = json!({"machineId":"fixture","vaultId":"example","streamRevision":2,
+        "items":[{"stem":"note","body":changed,"contentSha256":expected,"privacyTier":"standard"}]});
+    assert_eq!(
+        call(&app, &token, "/v1/ingest/vmem", Some(stale)).await,
+        (StatusCode::CONFLICT, json!({"error":"revision_conflict"}))
+    );
     let (_, found) = call(
         &app,
         &token,
@@ -319,4 +325,240 @@ async fn hybrid_search_degrades_on_503_and_timeout_and_provider_rejects_alias() 
     ));
     task.abort();
     let _ = task.await;
+}
+
+#[test]
+fn embedding_config_resolves_relative_key_file_from_data_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"embeddingProviders":{"fixture":{"endpoint":"http://127.0.0.1:1/v1","model":"example-2","version":"1","dimensions":2,"onPrem":true,"keyFile":"keys/provider.key"}}}"#,
+    )
+    .unwrap();
+    let config = asrv_providers::EmbeddingConfig::load(dir.path()).unwrap();
+    assert_eq!(
+        config.embedding_providers["fixture"].key_file.as_deref(),
+        Some(dir.path().join("keys/provider.key").as_path())
+    );
+}
+
+#[tokio::test]
+async fn amem_ingest_requires_authored_attribution_and_queues_each_entry_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = crate::create_token(dir.path(), None)
+        .unwrap()
+        .token
+        .unwrap();
+    let storage: Arc<dyn StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    let app = router(AppState {
+        data_dir: dir.path().to_path_buf(),
+        load_embedding_config: file_config,
+        screen_policy: asrv_index::ScreenPolicy::new(&["restricted"], &[]).unwrap(),
+        storage: Arc::clone(&storage),
+        bearer: Principal::load(dir.path()).unwrap(),
+        access: None,
+        started: Instant::now(),
+    });
+    let seed = json!({"machineId":"fixture","vaultId":"example","streamRevision":1,
+        "items":[{"stem":"seed","body":"seed","contentSha256":format!("{:x}", Sha256::digest("seed")),
+            "privacyTier":"standard"}]});
+    assert_eq!(
+        call(&app, &token, "/v1/ingest/vmem", Some(seed)).await.0,
+        StatusCode::OK
+    );
+    let namespace = EmbeddingNamespace {
+        model: "example-2",
+        version: "1",
+        dimensions: 2,
+    };
+    let stage = EmbeddingStage::new("fixture".into(), &namespace, true);
+    storage.stage_embedding(&stage, 100).unwrap();
+    let lease = storage
+        .lease_next_job(100, Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+    let candidates = storage.embedding_candidates(&stage, 16).unwrap();
+    storage
+        .finish_embedding_batch(
+            &lease,
+            &namespace,
+            &[EmbeddingResult {
+                item: &candidates[0],
+                outcome: EmbeddingOutcome::Written {
+                    values: &[1.0, 0.0],
+                    upstream_model: "resolved-2",
+                },
+            }],
+            101,
+        )
+        .unwrap();
+    storage.switch_embedding(&stage.namespace_id).unwrap();
+
+    let authored = r#"{"about":[],"at":"2026-01-02T03:04:05.000Z","kind":"finding","machine":"fixture","op":"note","peer":"fixture","project":"example.test/team/repo","schema":"agent-hub.memory/v1","scope":"project","session":"0123456789abcdef","source":"hub","text":"searchable memory","tier":"long","title":"Fixture title"}"#;
+    let mut row: serde_json::Value = serde_json::from_str(authored).unwrap();
+    let wrap = |mut entry: serde_json::Value, hash: String| {
+        let id = &hash[..32];
+        entry["id"] = json!(id);
+        json!({"entryId":id,"contentSha256":hash,"entry":entry,"privacyTier":"standard"})
+    };
+    let item = wrap(row.clone(), format!("{:x}", Sha256::digest(authored)));
+    let mut bundle = json!({"machineId":"fixture","projectId":"example.test/team/repo",
+        "sessionId":"0123456789abcdef","items":[item]});
+    let route = "/v1/ingest/amem";
+    assert_eq!(
+        call(&app, "wrong", route, Some(bundle.clone())).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for field in ["machineId", "projectId", "sessionId"] {
+        let mut bad = bundle.clone();
+        bad.as_object_mut().unwrap().remove(field);
+        assert_eq!(
+            call(&app, &token, route, Some(bad)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let mut bad = bundle.clone();
+    bad["items"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("contentSha256");
+    assert_eq!(
+        call(&app, &token, route, Some(bad)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    for session in [serde_json::Value::Null, json!("fedcba9876543210")] {
+        let mut bad = bundle.clone();
+        if session.is_null() {
+            bad["items"][0]["entry"]
+                .as_object_mut()
+                .unwrap()
+                .remove("session");
+        } else {
+            bad["items"][0]["entry"]["session"] = session;
+        }
+        assert_eq!(
+            call(&app, &token, route, Some(bad)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let mut bad = bundle.clone();
+    bad["items"][0]["contentSha256"] = json!("a".repeat(64));
+    assert_eq!(
+        call(&app, &token, route, Some(bad)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut bad = bundle.clone();
+    bad["items"] = json!(vec![item.clone(); crate::ingest::MAX_INGEST_ITEMS + 1]);
+    assert_eq!(
+        call(&app, &token, route, Some(bad)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut bad = bundle.clone();
+    bad["items"][0]["entry"]["text"] = json!("a".repeat(crate::ingest::MAX_INGEST_BYTES));
+    assert_eq!(
+        call(&app, &token, route, Some(bad)).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    row["about"] = json!(["path:restricted"]);
+    let hash = format!("{:x}", Sha256::digest(row.to_string()));
+    bundle["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(wrap(row, hash));
+    let (status, first) = call(&app, &token, route, Some(bundle.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["uploaded"], 1);
+    assert_eq!(first["queuedEmbeddings"], 1);
+    assert_eq!(first["droppedDenyPath"], 1);
+    let (status, replay) = call(&app, &token, route, Some(bundle.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["uploaded"], 0);
+    assert_eq!(replay["deduped"], 1);
+    assert_eq!(replay["queuedEmbeddings"], 0);
+    let candidates = storage.embedding_candidates(&stage, 16).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].key.item_id, item["entryId"].as_str().unwrap());
+    let (_, found) = call(
+        &app,
+        &token,
+        "/v1/search",
+        Some(json!({"query":"searchable","mode":"lexical","scope":"amem","projectId":"example.test/team/repo"})),
+    )
+    .await;
+    assert_eq!(found["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(found["hits"][0]["entryId"], item["entryId"]);
+
+    let now = crate::unix_seconds().unwrap();
+    let lease = storage
+        .lease_next_job(now, Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+    storage
+        .finish_embedding_batch(
+            &lease,
+            &namespace,
+            &[EmbeddingResult {
+                item: &candidates[0],
+                outcome: EmbeddingOutcome::Written {
+                    values: &[0.0, 1.0],
+                    upstream_model: "resolved-2",
+                },
+            }],
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        storage
+            .embedding_progress(&stage.namespace_id)
+            .unwrap()
+            .written,
+        2
+    );
+
+    let amem_vectors = || {
+        storage
+            .vector_search(
+                &namespace,
+                &[0.0, 1.0],
+                asrv_storage::SearchFilter {
+                    scope: Some(asrv_storage::ItemScope::Amem),
+                    project_id: Some("example.test/team/repo"),
+                    vault_id: None,
+                },
+                5,
+            )
+            .unwrap()
+    };
+    assert_eq!(amem_vectors().len(), 1);
+
+    bundle["items"] = json!([item]);
+    bundle["items"][0]["privacyTier"] = json!("private");
+    let (status, tightened) = call(&app, &token, route, Some(bundle.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tightened["queuedEmbeddings"], 1);
+    let progress = storage.embedding_progress(&stage.namespace_id).unwrap();
+    assert_eq!(progress.written, 1);
+    assert!(amem_vectors().is_empty());
+    let candidates = storage.embedding_candidates(&stage, 16).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(
+        candidates[0].privacy_tier,
+        asrv_storage::PrivacyTier::Private
+    );
+
+    bundle["items"][0]["privacyTier"] = json!("pii");
+    assert_eq!(
+        call(&app, &token, route, Some(bundle.clone())).await.0,
+        StatusCode::OK
+    );
+    bundle["items"][0]["privacyTier"] = json!("standard");
+    assert_eq!(
+        call(&app, &token, route, Some(bundle)).await,
+        (StatusCode::CONFLICT, json!({"error":"entry_conflict"}))
+    );
+    let candidates = storage.embedding_candidates(&stage, 16).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].privacy_tier, asrv_storage::PrivacyTier::Pii);
 }

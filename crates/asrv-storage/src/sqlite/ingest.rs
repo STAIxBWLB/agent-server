@@ -1,5 +1,5 @@
-use asrv_index::HybridIndex;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use asrv_index::{HybridIndex, IndexError, IndexItem};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{
     IngestCursor, IngestReport, IngestRevisionConflict, ItemKey, ItemScope, Result, SearchDetails,
@@ -39,6 +39,107 @@ SELECT s.namespace_id, 'vmem', v.id FROM embedding_stages s
 JOIN jobs j ON j.id=s.job_id CROSS JOIN vmem_notes v WHERE j.state IN ('queued','leased','failed');
 ";
 
+pub(super) fn ingest_amem(
+    db: &mut Connection,
+    items: &[IndexItem<'_>],
+    now: i64,
+) -> Result<IngestReport> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut report = IngestReport::default();
+    for item in items {
+        if item.key.scope != ItemScope::Amem {
+            return Err(IndexError::Invalid("expected an amem item").into());
+        }
+        let tier = match item.privacy_tier {
+            asrv_index::PrivacyTier::Standard => "standard",
+            asrv_index::PrivacyTier::Private => "private",
+            asrv_index::PrivacyTier::Pii => "pii",
+        };
+        let existing: Option<(bool, String)> = tx
+            .query_row(
+                "SELECT machine_id=?2 AND session_id=?3 AND project_id=?4
+                    AND content_sha256=?5, privacy_tier
+                 FROM amem_entries WHERE entry_id=?1",
+                params![
+                    item.key.item_id,
+                    item.machine_id,
+                    item.session_id.unwrap_or_default(),
+                    item.key.scope_id,
+                    item.content_sha256,
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match existing.as_ref() {
+            Some((true, previous)) if previous == tier => {
+                report.deduped += 1;
+                continue;
+            }
+            Some((true, previous))
+                if matches!(
+                    (previous.as_str(), tier),
+                    ("standard", "private" | "pii") | ("private", "pii")
+                ) =>
+            {
+                tx.execute(
+                    "UPDATE amem_entries SET privacy_tier=?2 WHERE entry_id=?1",
+                    params![item.key.item_id, tier],
+                )?;
+                invalidate_embeddings(&tx, "amem", &item.key.scope_id, &item.key.item_id)?;
+            }
+            Some(_) => return Err(IndexError::Conflict(item.key.clone()).into()),
+            None => HybridIndex::upsert_items_in_transaction(&tx, std::slice::from_ref(item))?,
+        }
+        tx.execute(
+            "INSERT INTO machines VALUES (?1, ?2) ON CONFLICT(machine_id) DO UPDATE SET
+             last_seen_at=max(last_seen_at, excluded.last_seen_at)",
+            params![item.machine_id, now],
+        )?;
+        report.queued_embeddings += tx.execute(
+            "INSERT OR IGNORE INTO embedding_pending
+             SELECT stage.namespace_id, 'amem', note.id FROM amem_entries note
+             JOIN embedding_stages stage JOIN jobs job ON job.id=stage.job_id
+             LEFT JOIN active_embedding_namespace active ON active.namespace_id=stage.namespace_id
+             WHERE note.entry_id=?1
+               AND (active.singleton IS NOT NULL OR job.state IN ('queued','leased','failed'))",
+            [&item.key.item_id],
+        )?;
+        report.uploaded += 1;
+    }
+    if report.uploaded > 0 {
+        wake_embedding_jobs(&tx, now)?;
+    }
+    tx.commit()?;
+    Ok(report)
+}
+
+fn invalidate_embeddings(
+    tx: &Transaction<'_>,
+    kind: &str,
+    scope_id: &str,
+    item_id: &str,
+) -> Result<()> {
+    for table in ["item_vectors", "embedding_outcomes"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE kind=?1 AND scope_id=?2 AND item_id=?3"),
+            params![kind, scope_id, item_id],
+        )?;
+    }
+    Ok(())
+}
+
+fn wake_embedding_jobs(tx: &Transaction<'_>, now: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE jobs SET state='queued', max_attempts=attempts+3, error_class=NULL, available_at=?1
+         WHERE state IN ('completed','dead_letter') AND id IN (
+           SELECT s.job_id FROM embedding_stages s
+           WHERE EXISTS(SELECT 1 FROM embedding_pending p WHERE p.namespace_id=s.namespace_id)
+         )",
+        [now],
+    )?;
+    Ok(())
+}
+
 pub(super) fn ingest(db: &mut Connection, batch: VmemIngest<'_>, now: i64) -> Result<IngestReport> {
     if batch.items.iter().any(|item| {
         item.key.scope != ItemScope::Vmem
@@ -60,7 +161,10 @@ pub(super) fn ingest(db: &mut Connection, batch: VmemIngest<'_>, now: i64) -> Re
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(old) = previous.filter(|old| old.as_slice() >= position.as_slice()) {
+    if let Some(old) = previous {
+        if old.as_slice() > position.as_slice() {
+            return Err(IngestRevisionConflict.into());
+        }
         if old.as_slice() == position.as_slice() {
             let fingerprint: Option<Vec<u8>> = tx.query_row(
                 "SELECT fingerprint FROM vmem_bundle_fingerprints WHERE machine_id=?1 AND vault_id=?2",
@@ -69,9 +173,9 @@ pub(super) fn ingest(db: &mut Connection, batch: VmemIngest<'_>, now: i64) -> Re
             if fingerprint.is_some_and(|saved| saved != batch.fingerprint) {
                 return Err(IngestRevisionConflict.into());
             }
+            report.deduped = batch.items.len();
+            return Ok(report);
         }
-        report.deduped = batch.items.len();
-        return Ok(report);
     }
     tx.execute(
         "INSERT INTO machines VALUES (?1, ?2) ON CONFLICT(machine_id) DO UPDATE SET
@@ -99,17 +203,7 @@ pub(super) fn ingest(db: &mut Connection, batch: VmemIngest<'_>, now: i64) -> Re
             continue;
         }
         HybridIndex::upsert_items_in_transaction(&tx, std::slice::from_ref(item))?;
-        tx.execute(
-            "DELETE FROM vmem_tombstones WHERE vault_id=?1 AND stem=?2",
-            params![batch.vault_id, item.key.item_id],
-        )?;
-        // A change in privacy invalidates even a vector with the same content hash.
-        for table in ["item_vectors", "embedding_outcomes"] {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE kind='vmem' AND scope_id=?1 AND item_id=?2"),
-                params![batch.vault_id, item.key.item_id],
-            )?;
-        }
+        invalidate_embeddings(&tx, "vmem", batch.vault_id, &item.key.item_id)?;
         tx.execute(
             "DELETE FROM vector_deltas WHERE vault_id=?1 AND stem=?2",
             params![batch.vault_id, item.key.item_id],
@@ -152,33 +246,15 @@ pub(super) fn ingest(db: &mut Connection, batch: VmemIngest<'_>, now: i64) -> Re
                 "DELETE FROM embedding_pending WHERE kind='vmem' AND source_id=?1",
                 [id],
             )?;
-            for table in ["item_vectors", "embedding_outcomes"] {
-                tx.execute(
-                    &format!(
-                        "DELETE FROM {table} WHERE kind='vmem' AND scope_id=?1 AND item_id=?2"
-                    ),
-                    params![batch.vault_id, stem],
-                )?;
-            }
+            invalidate_embeddings(&tx, "vmem", batch.vault_id, &stem)?;
             tx.execute(
                 "DELETE FROM vector_deltas WHERE vault_id=?1 AND stem=?2",
                 params![batch.vault_id, stem],
             )?;
-            tx.execute(
-                "INSERT OR REPLACE INTO vmem_tombstones VALUES (?1,?2,?3)",
-                params![batch.vault_id, stem, position.as_slice()],
-            )?;
         }
     }
     if report.uploaded > 0 {
-        tx.execute(
-            "UPDATE jobs SET state='queued', max_attempts=attempts+3, error_class=NULL, available_at=?1
-             WHERE state IN ('completed','dead_letter') AND id IN (
-               SELECT s.job_id FROM embedding_stages s
-               WHERE EXISTS(SELECT 1 FROM embedding_pending p WHERE p.namespace_id=s.namespace_id)
-             )",
-            [now],
-        )?;
+        wake_embedding_jobs(&tx, now)?;
     }
     tx.execute(
         "INSERT INTO cursors VALUES (?1,'vmem',?2,?3)
