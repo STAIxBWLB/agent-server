@@ -174,3 +174,71 @@ fn vault_push_dry_run_screens_without_network_and_fail_open_defers() {
     );
     assert!(!dir.path().join("server.db").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn amem_push_checks_version_and_requires_a_complete_read_only_export() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let bin = tempdir().unwrap();
+    let amem = bin.path().join("amem");
+    fs::write(
+        &amem,
+        r#"#!/bin/sh
+if [ "$#" = 1 ] && [ "$1" = --version ]; then
+    /bin/cat "$AMEM_HOME/version"
+    exit $?
+fi
+[ "$*" = 'project export example.test/team/repo --format jsonl --read-only' ] || exit 9
+/bin/cat "$AMEM_HOME/export"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(amem, fs::Permissions::from_mode(0o700)).unwrap();
+    let invoke = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_asrv"))
+            .env_clear()
+            .env("ASRV_HOME", data.path())
+            .env("PATH", bin.path())
+            .args(["push", "--amem-home"])
+            .arg(home.path())
+            .args(["--amem-project", "example.test/team/repo", "--json"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    fs::write(home.path().join("version"), "amem 0.48.0\n").unwrap();
+    let old = invoke(&["--dry-run"]);
+    assert!(!old.status.success());
+    assert!(String::from_utf8_lossy(&old.stderr).contains("0.49.0"));
+
+    fs::write(home.path().join("version"), "amem 0.49.0\n").unwrap();
+    let fixture = include_str!("../../asrv-server/tests/fixtures/amem-v0.49.0.jsonl");
+    let trailer = |incomplete, exported| {
+        serde_json::json!({"schema":"agent-mem.project-read-only-export/v1",
+            "type":"trailer","incomplete":incomplete,"exported":exported,"withheld":0})
+    };
+    fs::write(home.path().join("export"), trailer(true, 0).to_string()).unwrap();
+    let incomplete = invoke(&["--endpoint", "http://127.0.0.1:1", "--fail-open"]);
+    assert!(!incomplete.status.success());
+    assert!(String::from_utf8_lossy(&incomplete.stderr).contains("incomplete coverage"));
+
+    fs::write(
+        home.path().join("export"),
+        format!("{fixture}{}\n", trailer(false, 1)),
+    )
+    .unwrap();
+    let preview = invoke(&["--endpoint", "invalid", "--dry-run"]);
+    assert!(preview.status.success(), "{:?}", preview.stderr);
+    let output: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(output["candidates"], 1);
+    assert_eq!(output["uploaded"], 0);
+    assert_eq!(output["skippedSessionless"], 0);
+    assert!(output["dryRun"].as_bool().unwrap());
+    let deferred = invoke(&["--endpoint", "http://127.0.0.1:1", "--fail-open"]);
+    assert!(deferred.status.success(), "{:?}", deferred.stderr);
+    let output: Value = serde_json::from_slice(&deferred.stdout).unwrap();
+    assert!(output["deferred"].as_bool().unwrap());
+}

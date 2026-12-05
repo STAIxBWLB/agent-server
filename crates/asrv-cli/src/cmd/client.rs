@@ -28,6 +28,24 @@ pub enum ApiError {
 
 impl ApiError {
     pub fn failure(self) -> Failure {
+        let next = match &self {
+            Self::Response {
+                status: 409,
+                code: Some(code),
+            } if code == "revision_conflict" => {
+                "Re-run asrv push to read the latest server cursor."
+            }
+            Self::Response {
+                code: Some(code), ..
+            } if matches!(
+                code.as_str(),
+                "amem_attribution_mismatch" | "amem_hash_mismatch" | "invalid_amem_entry"
+            ) =>
+            {
+                "Check the source with amem project export and retry with a supported amem version."
+            }
+            _ => "Check the endpoint, authentication and server status.",
+        };
         let why = match self {
             Self::Unreachable => "the server did not respond".into(),
             Self::Response {
@@ -39,11 +57,7 @@ impl ApiError {
             Self::Response { status, code: None } => format!("server returned HTTP {status}"),
             Self::InvalidBody => "server returned an invalid or oversized response".into(),
         };
-        Failure::new(
-            "agent-server request failed",
-            why,
-            "Check the endpoint, authentication and server status.",
-        )
+        Failure::new("agent-server request failed", why, next)
     }
 }
 

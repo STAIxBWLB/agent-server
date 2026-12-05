@@ -1,3 +1,6 @@
+#[path = "push/amem.rs"]
+mod amem;
+
 use std::{
     fs,
     io::{self, Read},
@@ -24,9 +27,18 @@ pub struct PushCommand {
     #[command(flatten)]
     connection: ConnectionArgs,
     #[arg(long, env = "ASRV_MACHINE_ID")]
-    machine_id: String,
-    #[arg(long, required = true, value_name = "ID:DIR")]
+    machine_id: Option<String>,
+    #[arg(
+        long,
+        value_name = "ID:DIR",
+        required_unless_present = "amem_home",
+        requires = "machine_id"
+    )]
     vmem_vault: Vec<String>,
+    #[arg(long, value_name = "DIR", requires = "amem_project")]
+    amem_home: Option<std::path::PathBuf>,
+    #[arg(long, value_name = "KEY", requires = "amem_home")]
+    amem_project: Option<String>,
     #[arg(long)]
     dry_run: bool,
     #[arg(long)]
@@ -128,7 +140,7 @@ fn snapshot(
 }
 
 pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
-    if !valid_id(&cmd.machine_id) {
+    if cmd.machine_id.as_deref().is_some_and(|id| !valid_id(id)) {
         return Err(failed("machine ID is invalid"));
     }
     let policy = match &cmd.policy_file {
@@ -147,8 +159,26 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
     let mut counts = IngestCounts::default();
     let mut deferred = false;
     let mut candidates = 0;
+    let mut skipped_sessionless = 0;
+    let mut withheld = 0;
+    if let Some((home, project)) = cmd.amem_home.as_deref().zip(cmd.amem_project.as_deref()) {
+        let push = amem::snapshot(home, project, &policy, &mut counts)?;
+        candidates += push.candidates;
+        skipped_sessionless = push.skipped_sessionless;
+        withheld = push.withheld;
+        if let Some(client) = &client {
+            match amem::send(client, push, &mut counts).await? {
+                Ok(()) => {}
+                Err(ApiError::Unreachable) if cmd.fail_open => deferred = true,
+                Err(error) => return Err(error.failure()),
+            }
+        }
+    }
     let mut vault_ids = std::collections::HashSet::new();
     for spec in &cmd.vmem_vault {
+        if deferred {
+            break;
+        }
         let Some((vault, dir)) = spec
             .split_once(':')
             .filter(|(vault, dir)| valid_id(vault) && !dir.is_empty())
@@ -161,7 +191,17 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
         let items = snapshot(Path::new(dir), &policy, &mut counts)?;
         candidates += items.len();
         if let Some(client) = &client {
-            match send(client, &cmd.machine_id, vault, items, &mut counts).await? {
+            match send(
+                client,
+                cmd.machine_id
+                    .as_deref()
+                    .expect("vmem requires a machine ID"),
+                vault,
+                items,
+                &mut counts,
+            )
+            .await?
+            {
                 Ok(()) => {}
                 Err(ApiError::Unreachable) if cmd.fail_open => {
                     deferred = true;
@@ -175,25 +215,34 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
     result["candidates"] = serde_json::json!(candidates);
     result["dryRun"] = serde_json::json!(cmd.dry_run);
     result["deferred"] = serde_json::json!(deferred);
+    if cmd.amem_home.is_some() {
+        result["skippedSessionless"] = serde_json::json!(skipped_sessionless);
+        result["withheldAmem"] = serde_json::json!(withheld);
+    }
+    let mut fields = vec![
+        ("Candidates", candidates.to_string()),
+        ("Uploaded", counts.uploaded.to_string()),
+        ("Deduped", counts.deduped.to_string()),
+        ("Dropped secrets", counts.dropped_secret.to_string()),
+        ("Dropped paths", counts.dropped_deny_path.to_string()),
+        ("Dropped PII", counts.dropped_pii.to_string()),
+        ("Queued embeddings", counts.queued_embeddings.to_string()),
+    ];
+    if cmd.amem_home.is_some() {
+        fields.push(("Skipped sessionless", skipped_sessionless.to_string()));
+        fields.push(("Withheld by amem", withheld.to_string()));
+    }
     output(
         cli,
         if cmd.dry_run {
-            "Vault push preview"
+            "Push preview"
         } else if deferred {
-            "Vault push deferred"
+            "Push deferred"
         } else {
-            "Vault push complete"
+            "Push complete"
         },
         &result,
-        &[
-            ("Candidates", candidates.to_string()),
-            ("Uploaded", counts.uploaded.to_string()),
-            ("Deduped", counts.deduped.to_string()),
-            ("Dropped secrets", counts.dropped_secret.to_string()),
-            ("Dropped paths", counts.dropped_deny_path.to_string()),
-            ("Dropped PII", counts.dropped_pii.to_string()),
-            ("Queued embeddings", counts.queued_embeddings.to_string()),
-        ],
+        &fields,
     )
 }
 
@@ -278,14 +327,18 @@ async fn send(
             Ok(report) => report,
             Err(error) => return Ok(Err(error)),
         };
-        counts.uploaded += report.uploaded;
-        counts.deduped += report.deduped;
-        counts.dropped_secret += report.dropped_secret;
-        counts.dropped_deny_path += report.dropped_deny_path;
-        counts.dropped_pii += report.dropped_pii;
-        counts.queued_embeddings += report.queued_embeddings;
+        add_counts(counts, &report);
     }
     Ok(Ok(()))
+}
+
+fn add_counts(counts: &mut IngestCounts, report: &IngestCounts) {
+    counts.uploaded += report.uploaded;
+    counts.deduped += report.deduped;
+    counts.dropped_secret += report.dropped_secret;
+    counts.dropped_deny_path += report.dropped_deny_path;
+    counts.dropped_pii += report.dropped_pii;
+    counts.queued_embeddings += report.queued_embeddings;
 }
 
 fn encode(bundle: &VmemBundle) -> Result<Vec<u8>, Failure> {

@@ -78,7 +78,7 @@ pub enum Command {
         #[command(subcommand)]
         command: crate::index_admin::IndexCommand,
     },
-    /// Push screened vmem Markdown snapshots.
+    /// Push screened amem entries and vmem snapshots.
     Push(crate::push::PushCommand),
     /// Search indexed content.
     Search(crate::search::SearchCommand),
