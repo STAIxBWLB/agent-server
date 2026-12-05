@@ -667,6 +667,24 @@ async fn mcp_http_auth_and_tool_dispatch() {
     let status: serde_json::Value =
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(status["jobs"]["deadLetter"], 0);
+    let (_, missing) = call(
+        &app,
+        &token,
+        "POST",
+        "/v1/mcp",
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{
+            "name":"asrv_lineage","arguments":{"ref":"fixture/repo#99"}
+        }}),
+    )
+    .await;
+    assert_eq!(missing["result"]["isError"], true);
+    assert_eq!(
+        missing["result"]["structuredContent"],
+        json!({
+            "status":404,"error":"lineage_ref_missing","cause":"No indexed lineage node has that reference.",
+            "nextStep":"Check the reference or push the source again."
+        })
+    );
     for args in [
         json!({"id":1,"status":"applied"}),
         json!({"id":1,"status":"pulled","reason":"fixture"}),

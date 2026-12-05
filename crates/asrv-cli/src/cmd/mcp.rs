@@ -1,12 +1,12 @@
 use std::io::{self, BufRead, Read, Write};
 
-use asrv_server::mcp::{MAX_MESSAGE, dispatch, parse_error};
+use asrv_server::mcp::{ApiFailure, MAX_MESSAGE, dispatch, parse_error, size_error};
 use clap::Args;
 use serde_json::Value;
 
 use crate::{
     Failure,
-    api_client::{ApiClient, ConnectionArgs},
+    api_client::{ApiClient, ApiError, ConnectionArgs},
 };
 
 #[derive(Args)]
@@ -29,34 +29,36 @@ pub async fn run(command: &McpCommand) -> Result<(), Failure> {
         if size == 0 {
             return Ok(());
         }
-        if size > MAX_MESSAGE {
-            return Err(Failure::new(
-                "MCP input refused",
-                "the request exceeds 64 KiB",
-                "Send smaller newline-delimited JSON-RPC requests.",
-            ));
+        if size > MAX_MESSAGE && !line.ends_with(b"\n") {
+            input.skip_until(b'\n').map_err(Failure::io)?;
         }
         let client = &client;
-        let reply = match serde_json::from_slice::<Value>(&line) {
-            Ok(message) => {
-                dispatch(message, |call| async move {
-                    let (path, query) = call
-                        .path
-                        .split_once('?')
-                        .map_or((call.path.as_str(), None), |(path, query)| {
-                            (path, Some(query))
-                        });
-                    let mut url = client.url(path).map_err(|_| ())?;
-                    url.set_query(query);
-                    match call.body {
-                        Some(body) => client.post(url, body.to_string().into_bytes()).await,
-                        None => client.get(url).await,
-                    }
-                    .map_err(|_| ())
-                })
-                .await
+        let reply = if size > MAX_MESSAGE {
+            Some(size_error())
+        } else {
+            match serde_json::from_slice::<Value>(&line) {
+                Ok(message) => {
+                    dispatch(message, |call| async move {
+                        let (path, query) = call
+                            .path
+                            .split_once('?')
+                            .map_or((call.path.as_str(), None), |(path, query)| {
+                                (path, Some(query))
+                            });
+                        let mut url = client
+                            .url(path)
+                            .map_err(|failure| ApiFailure::transport(&failure.why, failure.next))?;
+                        url.set_query(query);
+                        match call.body {
+                            Some(body) => client.post(url, body.to_string().into_bytes()).await,
+                            None => client.get(url).await,
+                        }
+                        .map_err(tool_failure)
+                    })
+                    .await
+                }
+                Err(_) => Some(parse_error()),
             }
-            Err(_) => Some(parse_error()),
         };
         if let Some(reply) = reply {
             serde_json::to_writer(&mut output, &reply)
@@ -65,5 +67,24 @@ pub async fn run(command: &McpCommand) -> Result<(), Failure> {
             writeln!(output).map_err(Failure::io)?;
             output.flush().map_err(Failure::io)?;
         }
+    }
+}
+
+fn tool_failure(error: ApiError) -> ApiFailure {
+    match error {
+        ApiError::Response {
+            status,
+            code,
+            cause,
+            next_step,
+        } => ApiFailure::response(status, code, cause, next_step),
+        ApiError::Unreachable => ApiFailure::transport(
+            "The asrv server did not respond.",
+            "Check the endpoint and server status, then retry.",
+        ),
+        ApiError::InvalidBody => ApiFailure::transport(
+            "The asrv API response was invalid or too large.",
+            "Check the server and request a smaller page.",
+        ),
     }
 }

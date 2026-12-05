@@ -33,7 +33,7 @@ fn manifest_validates_and_setup_is_print_only() {
         .validate(&manifest)
         .unwrap();
     assert_eq!(manifest["mcp"]["server"], "asrv");
-    assert_eq!(manifest["consolePlugin"]["path"], "console/plugin.ts");
+    assert!(manifest.get("consolePlugin").is_none());
     let setup = cli(home.path()).args(["setup", "--json"]).output().unwrap();
     assert!(setup.status.success());
     let setup: Value = serde_json::from_slice(&setup.stdout).unwrap();
@@ -135,4 +135,37 @@ fn mcp_stdio() {
         assert_eq!(reply["result"]["content"][0]["text"], "{\"ok\":true}");
     }
     server.join().unwrap();
+}
+
+#[test]
+fn oversized_line_is_drained_and_ping_still_answers() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = cli(home.path())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&vec![b'x'; 64 * 1024 + 256]).unwrap();
+    stdin
+        .write_all(b"\n{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}\n")
+        .unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["error"]["code"], -32600);
+    assert!(
+        replies[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("64 KiB")
+    );
+    assert_eq!(replies[1], json!({"jsonrpc":"2.0","id":42,"result":{}}));
 }

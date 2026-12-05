@@ -521,6 +521,7 @@ mod tests {
         let Err(ApiError::Response {
             status: 409,
             code: Some(code),
+            ..
         }) = result
         else {
             panic!("expected the server's revision conflict");

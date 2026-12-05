@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderMap, Request, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tower::ServiceExt;
 
@@ -20,6 +20,69 @@ const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 pub struct ApiCall {
     pub path: String,
     pub body: Option<Value>,
+}
+
+/// Bounded, actionable details for a failed tool call.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiFailure {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+    error: String,
+    cause: String,
+    next_step: String,
+}
+
+impl ApiFailure {
+    pub fn response(
+        status: u16,
+        code: Option<String>,
+        cause: Option<String>,
+        next_step: Option<String>,
+    ) -> Self {
+        let error = code.filter(|code| {
+            !code.is_empty()
+                && code.len() <= 64
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+        });
+        let fallback = error.as_ref().map_or_else(
+            || format!("The asrv API returned HTTP {status}."),
+            |code| format!("The asrv API returned HTTP {status} ({code})."),
+        );
+        let next = match status {
+            400 | 413 | 422 => "Check the tool arguments and request size.",
+            401 | 403 => "Check the bearer or Access credentials and their permissions.",
+            404 => "Check the proposal ID or lineage reference.",
+            409 => "Refresh the current server state before retrying.",
+            _ => "Check the asrv server status and retry.",
+        };
+        let bounded = |value: &String| !value.trim().is_empty() && value.len() <= 1024;
+        Self {
+            status: Some(status),
+            error: error.unwrap_or_else(|| "api_error".into()),
+            cause: cause.filter(bounded).unwrap_or(fallback),
+            next_step: next_step.filter(bounded).unwrap_or_else(|| next.into()),
+        }
+    }
+
+    pub fn transport(cause: &str, next_step: &str) -> Self {
+        Self {
+            status: None,
+            error: "transport_error".into(),
+            cause: cause.into(),
+            next_step: next_step.into(),
+        }
+    }
+}
+
+pub fn size_error() -> Value {
+    error(
+        Value::Null,
+        -32600,
+        "Request exceeds 64 KiB. Send a smaller JSON-RPC message.",
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -200,7 +263,7 @@ struct Invocation {
 pub async fn dispatch<F, Fut>(message: Value, call: F) -> Option<Value>
 where
     F: FnOnce(ApiCall) -> Fut,
-    Fut: Future<Output = Result<Value, ()>>,
+    Fut: Future<Output = Result<Value, ApiFailure>>,
 {
     let id = message.get("id").cloned();
     if message["jsonrpc"] != "2.0"
@@ -248,10 +311,14 @@ where
                     "content":[{"type":"text","text":value.to_string()}],
                     "isError":false,
                 }),
-                Err(()) => json!({
-                    "content":[{"type":"text","text":"The asrv API rejected the call or did not respond. Check the arguments, credentials and server status."}],
-                    "isError":true,
-                }),
+                Err(failure) => {
+                    let details = json!(failure);
+                    json!({
+                        "content":[{"type":"text","text":details.to_string()}],
+                        "structuredContent":details,
+                        "isError":true,
+                    })
+                }
             }
         }
         _ => return Some(error(id, -32601, "Method not found")),
@@ -283,7 +350,7 @@ pub(crate) async fn http(
     }
 }
 
-async fn forward(api: Router, incoming: HeaderMap, call: ApiCall) -> Result<Value, ()> {
+async fn forward(api: Router, incoming: HeaderMap, call: ApiCall) -> Result<Value, ApiFailure> {
     let mut request = Request::builder().uri(call.path);
     for name in [header::AUTHORIZATION.as_str(), "cf-access-jwt-assertion"] {
         for value in incoming.get_all(name) {
@@ -299,15 +366,43 @@ async fn forward(api: Router, incoming: HeaderMap, call: ApiCall) -> Result<Valu
         }
         None => Body::empty(),
     };
-    let response = api
-        .oneshot(request.body(body).map_err(|_| ())?)
-        .await
-        .map_err(|_| ())?;
-    if !response.status().is_success() {
-        return Err(());
+    let dispatch_failure = || {
+        ApiFailure::transport(
+            "The internal asrv request could not be dispatched.",
+            "Check the server logs and retry.",
+        )
+    };
+    let request = request.body(body).map_err(|_| dispatch_failure())?;
+    let response = api.oneshot(request).await.map_err(|_| dispatch_failure())?;
+    let status = response.status();
+    if !status.is_success() {
+        #[derive(Deserialize, Default)]
+        #[serde(rename_all = "camelCase")]
+        struct Details {
+            error: Option<String>,
+            cause: Option<String>,
+            next_step: Option<String>,
+        }
+        let details: Details = to_bytes(response.into_body(), 4096)
+            .await
+            .ok()
+            .and_then(|body| serde_json::from_slice(&body).ok())
+            .unwrap_or_default();
+        return Err(ApiFailure::response(
+            status.as_u16(),
+            details.error,
+            details.cause,
+            details.next_step,
+        ));
     }
+    let invalid_response = || {
+        ApiFailure::transport(
+            "The asrv API response was invalid or too large.",
+            "Check the server and request a smaller page.",
+        )
+    };
     let bytes = to_bytes(response.into_body(), MAX_RESPONSE)
         .await
-        .map_err(|_| ())?;
-    serde_json::from_slice(&bytes).map_err(|_| ())
+        .map_err(|_| invalid_response())?;
+    serde_json::from_slice(&bytes).map_err(|_| invalid_response())
 }
