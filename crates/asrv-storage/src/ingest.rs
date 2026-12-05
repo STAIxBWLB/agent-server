@@ -26,6 +26,7 @@ pub struct IngestReport {
     pub uploaded: usize,
     pub deduped: usize,
     pub queued_embeddings: usize,
+    pub blocked_purged: usize,
 }
 
 pub struct IngestCursor {

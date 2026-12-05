@@ -1,6 +1,8 @@
 use asrv_index::{HybridIndex, IndexError, IndexItem};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+use super::index_maintenance;
+
 use crate::{
     IngestCursor, IngestReport, IngestRevisionConflict, ItemKey, ItemScope, Result, SearchDetails,
     VectorDelta, VmemIngest,
@@ -50,6 +52,16 @@ pub(super) fn ingest_amem(
         if item.key.scope != ItemScope::Amem {
             return Err(IndexError::Invalid("expected an amem item").into());
         }
+        if index_maintenance::was_purged(
+            &tx,
+            "amem",
+            &item.key.scope_id,
+            &item.key.item_id,
+            item.content_sha256,
+        )? {
+            report.blocked_purged += 1;
+            continue;
+        }
         let tier = match item.privacy_tier {
             asrv_index::PrivacyTier::Standard => "standard",
             asrv_index::PrivacyTier::Private => "private",
@@ -88,7 +100,14 @@ pub(super) fn ingest_amem(
                 invalidate_embeddings(&tx, "amem", &item.key.scope_id, &item.key.item_id)?;
             }
             Some(_) => return Err(IndexError::Conflict(item.key.clone()).into()),
-            None => HybridIndex::upsert_items_in_transaction(&tx, std::slice::from_ref(item))?,
+            None => {
+                HybridIndex::upsert_items_in_transaction(&tx, std::slice::from_ref(item))?;
+                let seq = index_maintenance::advance(&tx)?;
+                tx.execute(
+                    "UPDATE amem_entries SET inserted_at_seq=?2 WHERE entry_id=?1",
+                    params![item.key.item_id, seq],
+                )?;
+            }
         }
         tx.execute(
             "INSERT INTO machines VALUES (?1, ?2) ON CONFLICT(machine_id) DO UPDATE SET
@@ -113,7 +132,7 @@ pub(super) fn ingest_amem(
     Ok(report)
 }
 
-fn invalidate_embeddings(
+pub(super) fn invalidate_embeddings(
     tx: &Transaction<'_>,
     kind: &str,
     scope_id: &str,
@@ -183,6 +202,16 @@ pub(super) fn ingest(db: &mut Connection, batch: VmemIngest<'_>, now: i64) -> Re
         params![batch.machine_id, now],
     )?;
     for item in batch.items {
+        if index_maintenance::was_purged(
+            &tx,
+            "vmem",
+            batch.vault_id,
+            &item.key.item_id,
+            item.content_sha256,
+        )? {
+            report.blocked_purged += 1;
+            continue;
+        }
         let existing: Option<(String, String)> = tx
             .query_row(
                 "SELECT content_sha256, privacy_tier FROM vmem_notes WHERE vault_id=?1 AND stem=?2",
@@ -236,20 +265,21 @@ pub(super) fn ingest(db: &mut Connection, batch: VmemIngest<'_>, now: i64) -> Re
         }
     }
     for stem in remove {
-        let id: Option<i64> = tx.query_row(
-            "DELETE FROM vmem_notes WHERE vault_id=?1 AND stem=?2 AND machine_id=?3 RETURNING id",
-            params![batch.vault_id,stem,batch.machine_id], |row| row.get(0),
-        ).optional()?;
+        let id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM vmem_notes WHERE vault_id=?1 AND stem=?2 AND machine_id=?3",
+                params![batch.vault_id, stem, batch.machine_id],
+                |row| row.get(0),
+            )
+            .optional()?;
         if let Some(id) = id {
-            tx.execute("DELETE FROM fts_items WHERE rowid=?1", [id])?;
-            tx.execute(
-                "DELETE FROM embedding_pending WHERE kind='vmem' AND source_id=?1",
-                [id],
-            )?;
-            invalidate_embeddings(&tx, "vmem", batch.vault_id, &stem)?;
-            tx.execute(
-                "DELETE FROM vector_deltas WHERE vault_id=?1 AND stem=?2",
-                params![batch.vault_id, stem],
+            index_maintenance::remove(
+                &tx,
+                crate::ProposalTarget::Vmem,
+                batch.vault_id,
+                id,
+                &stem,
+                None,
             )?;
         }
     }

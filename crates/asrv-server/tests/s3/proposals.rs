@@ -68,7 +68,7 @@ async fn enrichment_proposals_page_and_ack_without_polluting_search() {
     let app = router(AppState {
         data_dir: dir.path().to_owned(),
         load_embedding_config: asrv_providers::EmbeddingConfig::load,
-        screen_policy: asrv_index::ScreenPolicy::default(),
+        screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
         storage: Arc::clone(&storage),
         bearer: Principal::load(dir.path()).unwrap(),
         access: None,

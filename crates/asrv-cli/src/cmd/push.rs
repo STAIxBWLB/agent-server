@@ -39,6 +39,9 @@ pub struct PushCommand {
     amem_home: Option<std::path::PathBuf>,
     #[arg(long, value_name = "KEY", requires = "amem_home")]
     amem_project: Option<String>,
+    /// Withdraw entries absent from this machine's complete amem project export.
+    #[arg(long, requires_all = ["amem_home", "machine_id"])]
+    amem_reconcile: bool,
     #[arg(long)]
     dry_run: bool,
     #[arg(long)]
@@ -170,17 +173,33 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
     let mut candidates = 0;
     let mut skipped_sessionless = 0;
     let mut withheld = 0;
+    let mut removed = 0;
     if let Some((home, project)) = cmd.amem_home.as_deref().zip(cmd.amem_project.as_deref()) {
-        let push = amem::snapshot(home, project, &policy, &mut counts)?;
+        let scope = cmd
+            .amem_reconcile
+            .then(|| asrv_storage::AmemReconcileScope {
+                machine_id: cmd
+                    .machine_id
+                    .clone()
+                    .expect("clap requires a machine ID for reconciliation"),
+                project_id: project.into(),
+            });
+        let (push, result) = amem::push(
+            client.as_ref(),
+            home,
+            project,
+            scope.as_ref(),
+            &policy,
+            &mut counts,
+        )
+        .await?;
         candidates += push.candidates;
         skipped_sessionless = push.skipped_sessionless;
         withheld = push.withheld;
-        if let Some(client) = &client {
-            match amem::send(client, push, &mut counts).await? {
-                Ok(()) => {}
-                Err(ApiError::Unreachable) if cmd.fail_open => deferred = true,
-                Err(error) => return Err(push_failure(error)),
-            }
+        match result {
+            Ok(count) => removed = count,
+            Err(ApiError::Unreachable) if cmd.fail_open => deferred = true,
+            Err(error) => return Err(push_failure(error)),
         }
     }
     let mut vault_ids = std::collections::HashSet::new();
@@ -224,6 +243,9 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
     result["candidates"] = serde_json::json!(candidates);
     result["dryRun"] = serde_json::json!(cmd.dry_run);
     result["deferred"] = serde_json::json!(deferred);
+    if cmd.amem_reconcile {
+        result["reconciledRemoved"] = serde_json::json!(removed);
+    }
     if cmd.amem_home.is_some() {
         result["skippedSessionless"] = serde_json::json!(skipped_sessionless);
         result["withheldAmem"] = serde_json::json!(withheld);
@@ -237,6 +259,15 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
         ("Dropped PII", counts.dropped_pii.to_string()),
         ("Queued embeddings", counts.queued_embeddings.to_string()),
     ];
+    if cmd.amem_reconcile {
+        fields.push(("Withdrawn amem entries", removed.to_string()));
+    }
+    if counts.blocked_purged > 0 {
+        fields.push((
+            "Blocked purged revisions",
+            counts.blocked_purged.to_string(),
+        ));
+    }
     if cmd.amem_home.is_some() {
         fields.push(("Skipped sessionless", skipped_sessionless.to_string()));
         fields.push(("Withheld by amem", withheld.to_string()));
@@ -348,6 +379,7 @@ fn add_counts(counts: &mut IngestCounts, report: &IngestCounts) {
     counts.dropped_deny_path += report.dropped_deny_path;
     counts.dropped_pii += report.dropped_pii;
     counts.queued_embeddings += report.queued_embeddings;
+    counts.blocked_purged += report.blocked_purged;
 }
 
 fn encode(bundle: &VmemBundle) -> Result<Vec<u8>, Failure> {

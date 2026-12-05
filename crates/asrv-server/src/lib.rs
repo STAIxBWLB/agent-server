@@ -3,6 +3,7 @@ mod auth;
 mod embed_worker;
 mod enrichment;
 mod http;
+mod index_maintenance;
 pub mod ingest;
 mod proposals_routes;
 mod search;

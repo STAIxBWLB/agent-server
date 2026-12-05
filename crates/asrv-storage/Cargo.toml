@@ -10,6 +10,7 @@ asrv-index = { path = "../asrv-index" }
 rusqlite = "0.38"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 time = { version = "0.3", features = ["parsing"] }
 
 [dev-dependencies]

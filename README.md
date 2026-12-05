@@ -57,6 +57,14 @@ Pass each `proposal-ID-fact.json` to `vmem_enrichment_intake` with `kind: fact` 
 
 `asrv vmem-sync VAULT --namespace ID --intake` emits embedding intake inputs alongside the delta cursor. It identifies the skill as `asrv-embedding` and uses the recorded upstream response model and vector creation time. Vectors produced before recording this provenance are available in the raw delta but require regeneration in a new embedding namespace for intake export.
 
+### Index removal and reconciliation
+
+Use authenticated `DELETE /v1/index/items` with JSON fields `target` (`amem` or `vmem`), `scope` (project or vault ID), and `itemId` (entry ID or note stem). Omit `itemId` to withdraw the indexed scope. The server removes associated search, embedding and proposal data in the same transaction. A content fingerprint prevents the same deleted revision from being uploaded again. A revised vmem note can still be pushed.
+
+After an amem forget or purge, run `asrv push --amem-home DIR --amem-project KEY --machine-id MACHINE --amem-reconcile --token-file FILE`. Reconciliation requires a complete read-only export and the selected home's own machine ID. It withdraws absent entries for that authored machine and exact project key. Other machines and alias keys require their own complete reconciliation. If the upstream export refuses coverage, use authenticated index deletion for the affected scope.
+
+After editing the server's `denyPaths` or `piiPatterns`, run `asrv rescreen --token-file FILE`. The server checks stored text and recoverable note paths, removes matching rows and their derivatives, and activates the updated policy for future ingest. A successful removal waits for already dispatched provider work to finish.
+
 ## CLI reference
 
 - `asrv serve` starts the API and worker on `127.0.0.1:8790` by default. Use `--no-worker` for an API-only process.
@@ -70,6 +78,7 @@ Pass each `proposal-ID-fact.json` to `vmem_enrichment_intake` with `kind: fact` 
 - `asrv proposals export` exports pending vmem proposals.
 - `asrv proposals list` lists a page of model-derived proposals.
 - `asrv push` screens and uploads curated amem entries and changed vmem notes.
+- `asrv rescreen` re-screens stored rows and activates the current server policy.
 - `asrv search` queries the index with lexical, semantic or hybrid ranking.
 - `asrv vmem-sync` exports revision-bound vector deltas as JSON.
 - `asrv version` prints the version. `asrv --version` is also available.

@@ -1,6 +1,7 @@
 //! Storage contract shared by the server and CLI.
 
 mod embedding;
+mod index_maintenance;
 mod ingest;
 mod llm;
 mod proposals;
@@ -14,6 +15,9 @@ pub use asrv_index::{
 pub use embedding::{
     EMBED_BATCH, EmbeddingCandidate, EmbeddingItemFailure, EmbeddingOutcome, EmbeddingProgress,
     EmbeddingResult, EmbeddingStage, EmbeddingStageError, EmbeddingSwitchError,
+};
+pub use index_maintenance::{
+    AmemReconcile, AmemReconcileScope, IndexDelete, ReconcileConflict, RescreenReport,
 };
 pub use ingest::{
     IngestCursor, IngestReport, IngestRevisionConflict, SearchDetails, VectorDelta, VmemIngest,
@@ -117,6 +121,11 @@ pub trait StorageBackend: Send + Sync {
         drafts: &[NewProposal],
         now: i64,
     ) -> Result<()>;
+
+    fn delete_indexed(&self, request: &IndexDelete) -> Result<usize>;
+    fn rescreen_indexed(&self, policy: &asrv_index::ScreenPolicy) -> Result<RescreenReport>;
+    fn begin_amem_reconcile(&self, machine: &str, project: &str) -> Result<i64>;
+    fn reconcile_amem(&self, manifest: &AmemReconcile) -> Result<usize>;
 
     fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport>;
 

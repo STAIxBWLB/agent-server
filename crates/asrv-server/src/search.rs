@@ -123,16 +123,18 @@ pub(crate) async fn search(
             .into_response();
     }
     let lexical_only = matches!(input.mode, SearchMode::Lexical);
+    let policy = state.screen_policy.read().await;
     let screened = matches!(
         screen_item(
             ScreenItem {
                 text: &[&input.query],
                 paths: &[]
             },
-            &state.screen_policy
+            &policy
         ),
         ScreenOutcome::Accepted(_)
     );
+    drop(policy);
     let vector = if lexical_only || !screened {
         None
     } else {

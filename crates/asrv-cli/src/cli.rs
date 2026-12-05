@@ -80,6 +80,8 @@ pub enum Command {
     },
     /// Push screened amem entries and vmem snapshots.
     Push(crate::push::PushCommand),
+    /// Re-screen stored entries with the current server policy.
+    Rescreen(crate::api_client::ConnectionArgs),
     /// Search indexed content.
     Search(crate::search::SearchCommand),
     /// Read model-derived proposals.
