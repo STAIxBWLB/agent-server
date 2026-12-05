@@ -91,3 +91,35 @@ jobs:
           ASRV_ACCESS_TEAM=example-team ASRV_ACCESS_AUD=example-audience \
             docker compose --env-file .env.example --profile tunnel config --format json |
             jq -e 'all(.services[]; .environment.ASRV_ACCESS_TEAM == "example-team" and .environment.ASRV_ACCESS_AUD == "example-audience")'
+
+  image-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Build and verify the non-root image
+        run: |
+          set -euo pipefail
+          docker build -t asrv-ci .
+          data=$(mktemp -d)
+          sudo chown 1000:1000 "$data"
+          container=$(docker run --detach --mount "type=bind,source=$data,target=/data" asrv-ci)
+          trap 'docker rm --force "$container" >/dev/null' EXIT
+          if [[ $(docker exec "$container" id -u) != 1000 ]]; then
+            echo "asrv must run as UID 1000" >&2
+            docker logs "$container"
+            exit 1
+          fi
+          for _ in {1..30}; do
+            if docker exec "$container" asrv health --json |
+              jq -e '.ok == true and .storage == "sqlite"' >/dev/null; then
+              docker exec "$container" test -s /data/server.db
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$container"
+          exit 1
