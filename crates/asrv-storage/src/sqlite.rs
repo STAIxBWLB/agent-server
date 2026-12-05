@@ -1,6 +1,7 @@
 mod embedding;
 mod ingest;
 mod llm;
+mod proposals;
 
 use std::{
     fs, io,
@@ -9,7 +10,10 @@ use std::{
     time::Duration,
 };
 
-use crate::{IngestCursor, IngestReport, ItemKey, SearchDetails, VectorDelta, VmemIngest};
+use crate::{
+    IngestCursor, IngestReport, ItemKey, NewProposal, Proposal, ProposalAck, ProposalPage,
+    ProposalQuery, SearchDetails, VectorDelta, VmemIngest,
+};
 
 use asrv_index::{HYBRID_SCHEMA, HybridIndex};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -53,6 +57,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     ingest::SCHEMA,
     "DROP TABLE vmem_tombstones;",
     llm::SCHEMA,
+    proposals::SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -145,6 +150,21 @@ impl StorageBackend for SqliteStorageBackend {
     fn llm_usage_for_job(&self, job_id: i64) -> Result<Vec<LlmUsage>> {
         let db = self.lock()?;
         llm::usage_for_job(&db, job_id)
+    }
+
+    fn insert_proposal(&self, proposal: &NewProposal) -> Result<i64> {
+        let mut db = self.lock()?;
+        proposals::insert(&mut db, proposal)
+    }
+
+    fn list_proposals(&self, query: &ProposalQuery) -> Result<ProposalPage> {
+        let db = self.lock()?;
+        proposals::list(&db, query)
+    }
+
+    fn ack_proposal(&self, id: i64, ack: &ProposalAck) -> Result<Proposal> {
+        let mut db = self.lock()?;
+        proposals::ack(&mut db, id, ack)
     }
 
     fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport> {
@@ -496,7 +516,7 @@ mod tests {
         }
         let storage = SqliteStorageBackend::open(data.path()).unwrap();
         let storage: &dyn StorageBackend = &storage;
-        assert_eq!(storage.ping().unwrap(), 6);
+        assert_eq!(storage.ping().unwrap(), 7);
         assert_eq!(storage.stats().unwrap().machine_count, 1);
 
         let key = ItemKey {

@@ -37,6 +37,12 @@ The Rust provider API reads `llmProviders` from the data directory's `config.jso
 
 Restricted inputs abstain at an off-premises provider before prompt assembly. Structured generation validates cited source IDs and only returns output from an allowed response model. The usage ledger records job, provider, accepted model (or requested model if the response could not be attributed), token counts when available, latency, and status. Pair triage uses adec-compatible single-token logits with a configurable minimum margin.
 
+### Model-derived proposals
+
+Use `asrv proposals list --target vmem --scope VAULT --token-file FILE` to list pending proposals. For amem, set `--target amem` and pass the project ID as `--scope`. Add `--json` for the complete proposal records. Each page defaults to 20 items and can contain up to 50. Pass the returned `nextAfterId` as `--after-id` for the next page.
+
+Authenticated clients can list proposals at `GET /v1/proposals` using `target`, `scope`, and optional `status`, `limit`, and `afterId`. The pending page labels entries whose source changed or disappeared as `stale`. Acknowledge a proposal at `POST /v1/proposals/{id}/ack` with `status` set to `pulled`, `applied`, `rejected`, or `stale` and an optional `localReceiptId`. Acknowledgement updates the proposal record only. For a proposal with stale sources, the server accepts only a stale acknowledgement. Terminal acknowledgements are preserved.
+
 ## CLI reference
 
 - `asrv serve` starts the API and worker on `127.0.0.1:8790` by default. Use `--no-worker` for an API-only process.
@@ -46,6 +52,7 @@ Restricted inputs abstain at an off-premises provider before prompt assembly. St
 - `asrv status` reports storage and queue counts using an owner token supplied by `--token-file FILE`.
 - `asrv index rebuild` queues a background embedding rebuild.
 - `asrv index switch` activates a fully covered namespace.
+- `asrv proposals list` lists a page of model-derived proposals.
 - `asrv push` screens and uploads curated amem entries and changed vmem notes.
 - `asrv search` queries the index with lexical, semantic or hybrid ranking.
 - `asrv vmem-sync` exports revision-bound vector deltas as JSON.

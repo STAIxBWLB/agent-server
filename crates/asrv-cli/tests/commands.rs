@@ -336,3 +336,101 @@ fi
     assert_eq!(output["uploaded"], 0);
     assert_eq!(output["droppedDenyPath"], 1);
 }
+
+#[test]
+fn proposals_list_passes_page_filters_and_renders_json_and_text() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    let data = tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            assert_eq!(
+                line.trim_end(),
+                "GET /v1/proposals?target=amem&scope=example.test%2Fteam%2Frepo&status=pending&limit=1&afterId=4 HTTP/1.1"
+            );
+            loop {
+                line.clear();
+                request.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line.is_empty());
+            }
+            let body = r#"{"items":[{"id":5,"kind":"finding","status":"pending","origin":"model-derived","payload":{"text":"Candidate text"}}],"nextAfterId":5}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).unwrap();
+        }
+    });
+    let args = [
+        "proposals",
+        "list",
+        "--endpoint",
+        &endpoint,
+        "--target",
+        "amem",
+        "--scope",
+        "example.test/team/repo",
+        "--limit",
+        "1",
+        "--after-id",
+        "4",
+    ];
+    let json_args = [args.as_slice(), &["--json"]].concat();
+    let json_output = run(data.path(), &json_args);
+    assert!(json_output.status.success(), "{:?}", json_output.stderr);
+    let page: Value = serde_json::from_slice(&json_output.stdout).unwrap();
+    assert_eq!(page["items"][0]["origin"], "model-derived");
+    assert_eq!(page["items"][0]["payload"]["text"], "Candidate text");
+    assert_eq!(page["nextAfterId"], 5);
+
+    let text_output = run(data.path(), &args);
+    assert!(text_output.status.success(), "{:?}", text_output.stderr);
+    let text = String::from_utf8(text_output.stdout).unwrap();
+    assert!(text.contains("Proposals"));
+    assert!(text.contains("finding"));
+    assert!(text.contains("Next --after-id"));
+    server.join().unwrap();
+}
+
+#[test]
+fn proposals_list_rejects_invalid_scope_before_connecting() {
+    let data = tempdir().unwrap();
+    for (target, scope, hint) in [
+        ("vmem", "team/vault", "vault ID"),
+        ("amem", " ", "project ID"),
+    ] {
+        let invalid = run(
+            data.path(),
+            &[
+                "proposals",
+                "list",
+                "--target",
+                target,
+                "--scope",
+                scope,
+                "--endpoint",
+                "invalid",
+            ],
+        );
+        assert!(!invalid.status.success());
+        let error = String::from_utf8_lossy(&invalid.stderr);
+        assert!(error.contains("invalid --scope"), "{error}");
+        assert!(error.contains(hint), "{error}");
+    }
+}

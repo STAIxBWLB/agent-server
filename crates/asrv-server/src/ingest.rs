@@ -162,14 +162,6 @@ pub(crate) fn valid_project_id(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-fn valid_stem(stem: &str) -> bool {
-    !stem.is_empty()
-        && stem.len() <= 1024
-        && !stem.starts_with('.')
-        && !stem.contains(['/', '\\'])
-        && !stem.chars().any(char::is_control)
-}
-
 fn valid_sha(hash: &str) -> bool {
     hash.len() == 64 && is_lower_hex(hash)
 }
@@ -427,15 +419,16 @@ pub(crate) async fn ingest_vmem(
         || bundle.items.len() > MAX_INGEST_ITEMS
         || (!bundle.full_manifest && bundle.manifest_stems.is_some())
         || bundle.items.iter().any(|item| {
-            !valid_stem(&item.stem)
+            !asrv_storage::valid_vmem_stem(&item.stem)
                 || !valid_sha(&item.content_sha256)
                 || format!("{:x}", Sha256::digest(item.body.as_bytes())) != item.content_sha256
                 || !stems.insert(&item.stem)
         })
-        || bundle
-            .manifest_stems
-            .as_ref()
-            .is_some_and(|items| items.iter().any(|stem| !valid_stem(stem)))
+        || bundle.manifest_stems.as_ref().is_some_and(|items| {
+            items
+                .iter()
+                .any(|stem| !asrv_storage::valid_vmem_stem(stem))
+        })
     {
         return error(StatusCode::BAD_REQUEST, "invalid_vmem_bundle");
     }

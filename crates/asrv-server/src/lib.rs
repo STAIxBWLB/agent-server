@@ -3,6 +3,7 @@ mod auth;
 mod embed_worker;
 mod http;
 pub mod ingest;
+mod proposals_routes;
 mod search;
 
 use std::{
