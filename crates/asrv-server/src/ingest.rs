@@ -229,8 +229,9 @@ pub(crate) async fn ingest_amem(
     };
     let response = tokio::task::spawn_blocking(move || {
         let mut counts = IngestCounts::default();
-        let Some(accepted) = prepare_amem(&bundle, &state.screen_policy, &mut counts) else {
-            return Ok(None);
+        let accepted = match prepare_amem(&bundle, &state.screen_policy, &mut counts) {
+            Ok(accepted) => accepted,
+            Err(code) => return Ok(Err(code)),
         };
         let items: Vec<_> = accepted
             .iter()
@@ -247,12 +248,12 @@ pub(crate) async fn ingest_amem(
         counts.uploaded = report.uploaded;
         counts.deduped = report.deduped;
         counts.queued_embeddings = report.queued_embeddings;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some(counts))
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Ok(counts))
     })
     .await;
     match response {
-        Ok(Ok(Some(counts))) => Json(counts).into_response(),
-        Ok(Ok(None)) => error(StatusCode::BAD_REQUEST, "invalid_amem_bundle"),
+        Ok(Ok(Ok(counts))) => Json(counts).into_response(),
+        Ok(Ok(Err(code))) => error(StatusCode::BAD_REQUEST, code),
         Ok(Err(failure))
             if matches!(
                 failure.downcast_ref::<IndexError>(),
@@ -269,18 +270,25 @@ fn prepare_amem<'a>(
     bundle: &'a AmemBundle,
     policy: &ScreenPolicy,
     counts: &mut IngestCounts,
-) -> Option<Vec<(ItemKey, String, &'a AmemSnapshot)>> {
+) -> Result<Vec<(ItemKey, String, &'a AmemSnapshot)>, &'static str> {
     if !valid_id(&bundle.machine_id)
         || !valid_project_id(&bundle.project_id)
         || bundle.session_id.len() != 16
         || !is_lower_hex(&bundle.session_id)
-        || bundle.items.len() > MAX_INGEST_ITEMS
     {
-        return None;
+        return Err("amem_attribution_mismatch");
+    }
+    if bundle.items.len() > MAX_INGEST_ITEMS {
+        return Err("invalid_amem_bundle");
     }
     let mut accepted = Vec::new();
     for item in &bundle.items {
-        let body = amem_body(bundle, item)?;
+        let body = amem_body(
+            &bundle.machine_id,
+            &bundle.project_id,
+            &bundle.session_id,
+            item,
+        )?;
         match screen_amem(item, policy) {
             Ok(()) => accepted.push((
                 ItemKey {
@@ -294,18 +302,19 @@ fn prepare_amem<'a>(
             Err(dropped) => counts.add_drop(dropped),
         }
     }
-    Some(accepted)
+    Ok(accepted)
 }
 
-fn amem_body(bundle: &AmemBundle, item: &AmemSnapshot) -> Option<String> {
-    let row = item.entry.as_object()?;
+pub fn amem_body(
+    machine: &str,
+    project: &str,
+    session: &str,
+    item: &AmemSnapshot,
+) -> Result<String, &'static str> {
+    let row = item.entry.as_object().ok_or("invalid_amem_entry")?;
     let string = |key: &str| row.get(key).and_then(Value::as_str);
     if string("schema") != Some("agent-hub.memory/v1")
         || string("op") != Some("note")
-        || string("id") != Some(&item.entry_id)
-        || string("machine") != Some(&bundle.machine_id)
-        || string("project") != Some(&bundle.project_id)
-        || string("session") != Some(&bundle.session_id)
         || !matches!(string("scope"), Some("project" | "shared"))
         || !matches!(string("tier"), Some("short" | "long"))
         || !matches!(
@@ -332,23 +341,48 @@ fn amem_body(bundle: &AmemBundle, item: &AmemSnapshot) -> Option<String> {
             _ => true,
         })
     {
-        return None;
+        return Err("invalid_amem_entry");
+    }
+    if !valid_id(machine)
+        || !valid_project_id(project)
+        || session.len() != 16
+        || !is_lower_hex(session)
+        || string("machine") != Some(machine)
+        || string("project") != Some(project)
+        || string("session") != Some(session)
+    {
+        return Err("amem_attribution_mismatch");
     }
     // NoteEntry identity is the SHA-256 of the sorted, compact payload without id.
     // Preserve absent vs null fields, which have distinct authored identities.
-    let payload: BTreeMap<_, _> = row.iter().filter(|(key, _)| key.as_str() != "id").collect();
-    let sha = format!("{:x}", Sha256::digest(serde_json::to_vec(&payload).ok()?));
-    if sha != item.content_sha256 || sha[..32] != item.entry_id {
-        return None;
+    let sha = amem_hash(row, false);
+    if sha != item.content_sha256
+        || sha[..32] != item.entry_id
+        || string("id") != Some(&item.entry_id)
+    {
+        return Err("amem_hash_mismatch");
     }
-    let text = string("text")?;
-    Some(match string("title").filter(|title| !title.is_empty()) {
+    let text = string("text").ok_or("invalid_amem_entry")?;
+    Ok(match string("title").filter(|title| !title.is_empty()) {
         Some(title) => format!("{title}\n{text}"),
         None => text.to_owned(),
     })
 }
 
-fn screen_amem(item: &AmemSnapshot, policy: &ScreenPolicy) -> Result<(), DropCounts> {
+/// Hash a flat authored NoteEntry with the agent-mem canonical field ordering.
+pub fn amem_hash(row: &serde_json::Map<String, Value>, include_id: bool) -> String {
+    let payload: BTreeMap<_, _> = row
+        .iter()
+        .filter(|(key, _)| include_id || key.as_str() != "id")
+        .collect();
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&payload).expect("JSON values serialize"))
+    )
+}
+
+/// Screen an authored note after validating it with amem_body.
+pub fn screen_amem(item: &AmemSnapshot, policy: &ScreenPolicy) -> Result<(), DropCounts> {
     let row = item.entry.as_object().expect("validated authored note");
     let mut fields: Vec<_> = row.values().filter_map(Value::as_str).collect();
     let about = row["about"].as_array().expect("validated about nodes");

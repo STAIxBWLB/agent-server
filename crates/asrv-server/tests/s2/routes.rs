@@ -395,15 +395,24 @@ async fn amem_ingest_requires_authored_attribution_and_queues_each_entry_once() 
         .unwrap();
     storage.switch_embedding(&stage.namespace_id).unwrap();
 
-    let authored = r#"{"about":[],"at":"2026-01-02T03:04:05.000Z","kind":"finding","machine":"fixture","op":"note","peer":"fixture","project":"example.test/team/repo","schema":"agent-hub.memory/v1","scope":"project","session":"0123456789abcdef","source":"hub","text":"searchable memory","tier":"long","title":"Fixture title"}"#;
-    let mut row: serde_json::Value = serde_json::from_str(authored).unwrap();
+    // Generated with entryId and hashJSON from agent-mem v0.49.0 (ec602981).
+    let mut row: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/amem-v0.49.0.jsonl")).unwrap();
+    for field in ["entryId", "contentHash", "machineId"] {
+        row.as_object_mut().unwrap().remove(field);
+    }
+    let expected_id = row.as_object_mut().unwrap().remove("id").unwrap();
     let wrap = |mut entry: serde_json::Value, hash: String| {
         let id = &hash[..32];
         entry["id"] = json!(id);
         json!({"entryId":id,"contentSha256":hash,"entry":entry,"privacyTier":"standard"})
     };
-    let item = wrap(row.clone(), format!("{:x}", Sha256::digest(authored)));
-    let mut bundle = json!({"machineId":"fixture","projectId":"example.test/team/repo",
+    let item = wrap(
+        row.clone(),
+        format!("{:x}", Sha256::digest(row.to_string())),
+    );
+    assert_eq!(item["entryId"], expected_id);
+    let mut bundle = json!({"machineId":"0123456789aabbcc","projectId":"example.test/team/repo",
         "sessionId":"0123456789abcdef","items":[item]});
     let route = "/v1/ingest/amem";
     assert_eq!(
@@ -438,21 +447,39 @@ async fn amem_ingest_requires_authored_attribution_and_queues_each_entry_once() 
             bad["items"][0]["entry"]["session"] = session;
         }
         assert_eq!(
-            call(&app, &token, route, Some(bad)).await.0,
-            StatusCode::BAD_REQUEST
+            call(&app, &token, route, Some(bad)).await,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error":"amem_attribution_mismatch"})
+            )
         );
     }
     let mut bad = bundle.clone();
     bad["items"][0]["contentSha256"] = json!("a".repeat(64));
     assert_eq!(
-        call(&app, &token, route, Some(bad)).await.0,
-        StatusCode::BAD_REQUEST
+        call(&app, &token, route, Some(bad)).await,
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error":"amem_hash_mismatch"})
+        )
+    );
+    let mut bad = bundle.clone();
+    bad["items"][0]["entry"]["tier"] = json!("unknown");
+    assert_eq!(
+        call(&app, &token, route, Some(bad)).await,
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error":"invalid_amem_entry"})
+        )
     );
     let mut bad = bundle.clone();
     bad["items"] = json!(vec![item.clone(); crate::ingest::MAX_INGEST_ITEMS + 1]);
     assert_eq!(
-        call(&app, &token, route, Some(bad)).await.0,
-        StatusCode::BAD_REQUEST
+        call(&app, &token, route, Some(bad)).await,
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error":"invalid_amem_bundle"})
+        )
     );
     let mut bad = bundle.clone();
     bad["items"][0]["entry"]["text"] = json!("a".repeat(crate::ingest::MAX_INGEST_BYTES));
@@ -466,12 +493,20 @@ async fn amem_ingest_requires_authored_attribution_and_queues_each_entry_once() 
     bundle["items"]
         .as_array_mut()
         .unwrap()
+        .push(wrap(row.clone(), hash));
+    row["about"] = json!([]);
+    row["text"] = json!("TOKEN = sample-value");
+    let hash = format!("{:x}", Sha256::digest(row.to_string()));
+    bundle["items"]
+        .as_array_mut()
+        .unwrap()
         .push(wrap(row, hash));
     let (status, first) = call(&app, &token, route, Some(bundle.clone())).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(first["uploaded"], 1);
     assert_eq!(first["queuedEmbeddings"], 1);
     assert_eq!(first["droppedDenyPath"], 1);
+    assert_eq!(first["droppedSecret"], 1);
     let (status, replay) = call(&app, &token, route, Some(bundle.clone())).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replay["uploaded"], 0);
