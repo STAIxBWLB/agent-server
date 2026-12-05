@@ -137,3 +137,10 @@ Run `docker compose --env-file .env.example up -d asrv` to publish on loopback. 
 ## License
 
 MIT, STAIx Inc.
+
+
+## Agent Console plugin
+
+`console/plugin.ts` is an API 1 plugin for agent-console 0.4.1. Register it with agent-suite when it is available in your installation, or create `$AGENTHUB_HOME/console/plugins/asrv.json` with `api: 1`, `tool: "asrv"`, the absolute plugin path in `module`, and the SHA-256 of that file in `sha256`. Run `acon plugins` to verify registration.
+
+Set `ASRV_ENDPOINT` and `ASRV_TOKEN_FILE` in the console server environment. Set `ASRV_CONSOLE_AMEM_PROJECT` and/or `ASRV_CONSOLE_VMEM_VAULT` to read pending proposals from those scopes. Search displays origin and scores. Lineage displays attested links. System displays queue health and vault enrichment availability.

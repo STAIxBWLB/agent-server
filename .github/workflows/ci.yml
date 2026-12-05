@@ -78,6 +78,15 @@ jobs:
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - run: scripts/check.sh
       - if: matrix.os == 'ubuntu-latest'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - if: matrix.os == 'ubuntu-latest'
+        working-directory: console
+        run: |
+          bun install --frozen-lockfile
+          bun test
+      - if: matrix.os == 'ubuntu-latest'
         run: |
           unset ASRV_PUBLISH_HOST ASRV_ACCESS_TEAM ASRV_ACCESS_AUD
           docker compose --env-file .env.example config -q
