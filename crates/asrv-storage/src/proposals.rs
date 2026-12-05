@@ -125,6 +125,90 @@ pub struct ProposalSourceRef {
     pub sha256: String,
 }
 
+/// The assertion candidate shared by generation and reviewed export.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VmemAssertion {
+    pub subject: String,
+    pub relation: String,
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    pub evidence_quote: String,
+    pub expected_sha: String,
+}
+
+impl VmemAssertion {
+    pub fn valid_subject(subject: &str) -> bool {
+        subject.strip_prefix("s:").is_some_and(valid_assertion_id)
+    }
+
+    /// Check the v0.22.1 assertion vocabulary and limits without reading source bytes.
+    pub fn validate(&self) -> bool {
+        Self::valid_subject(&self.subject)
+            && valid_assertion_id(&self.relation)
+            && text(&self.value, 1024)
+            && !self.evidence_quote.trim().is_empty()
+            && self.evidence_quote.len() <= 2048
+            && self.valid_from.as_deref().is_none_or(valid_assertion_date)
+    }
+
+    pub fn evidence_occurs_once(&self, body: &str) -> bool {
+        let quote = self.evidence_quote.as_str();
+        if quote.is_empty() {
+            return false;
+        }
+        let Some(first) = body.find(quote) else {
+            return false;
+        };
+        // Advance just one character so overlapping occurrences count too.
+        let matched = &body[first..];
+        let next = matched.chars().next().expect("nonempty match").len_utf8();
+        !matched[next..].contains(quote)
+    }
+}
+
+fn valid_assertion_id(value: &str) -> bool {
+    let lower_or_digit = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let mut bytes = value.bytes();
+    value.len() <= 64
+        && bytes.next().is_some_and(lower_or_digit)
+        && bytes.all(|byte| lower_or_digit(byte) || byte == b'-')
+}
+
+fn valid_assertion_date(value: &str) -> bool {
+    let digits =
+        |part: &str, length| part.len() == length && part.bytes().all(|byte| byte.is_ascii_digit());
+    let mut parts = value.split('-');
+    let Some(year) = parts
+        .next()
+        .filter(|year| digits(year, 4))
+        .and_then(|year| year.parse::<i32>().ok())
+        .filter(|year| *year > 0)
+    else {
+        return false;
+    };
+    let Some(month) = parts.next() else {
+        return true;
+    };
+    let Some(month) = digits(month, 2)
+        .then(|| month.parse::<u8>().ok())
+        .flatten()
+        .and_then(|month| time::Month::try_from(month).ok())
+    else {
+        return false;
+    };
+    let Some(day) = parts.next() else {
+        return true;
+    };
+    parts.next().is_none()
+        && digits(day, 2)
+        && day
+            .parse::<u8>()
+            .ok()
+            .is_some_and(|day| time::Date::from_calendar_date(year, month, day).is_ok())
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NewProposal {

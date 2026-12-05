@@ -291,7 +291,7 @@ pub fn structured_prompt(task: LlmTaskClass) -> String {
             LlmTaskClass::AmemHygiene =>
                 "For note hygiene, artifact must have kind consolidate, supersedes, or contradicts, and text.",
             LlmTaskClass::VmemEnrich =>
-                "For vault enrichment, artifact must be kind summary with one to three sentences of text, kind infer_link with an existing target note stem and rationale, or kind assertion with subject, relation, value, optional validFrom, and evidenceQuote copied literally from the source.",
+                "For vault enrichment, artifact must be kind summary with one to three sentences of text, kind infer_link with an existing target note stem and rationale, or kind assertion with subject, relation, value, optional validFrom, and evidenceQuote. For an assertion, subject must match ^s:[a-z0-9][a-z0-9-]{0,63}$ and relation must match ^[a-z0-9][a-z0-9-]{0,63}$. If supplied, validFrom must be a real calendar date at YYYY, YYYY-MM, or YYYY-MM-DD precision. Copy evidenceQuote literally so it occurs exactly once in the source, and use at most 2048 UTF-8 bytes for it and 1024 for value.",
         }
     )
 }

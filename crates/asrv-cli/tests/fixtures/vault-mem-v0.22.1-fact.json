@@ -1,0 +1,40 @@
+{
+  "tag": "v0.22.1",
+  "commit": "13695297f8bc4e43c5c8af15a36c26f1c8c0e6c6",
+  "note": "---\ntype: insight\ndescription: A fixture.\ndomain: research\n---\n# Alpha\n\nThe project is active.\n",
+  "fact": {
+    "vault": "fixture",
+    "path": "notes/alpha.md",
+    "contentHash": "cb1d28fc0c0d9c65e0956305c3e21062b8cc7ffe6974e99edae5e1735bc462a9",
+    "kind": "fact",
+    "producer": {
+      "skill": "asrv-vmem-enrich",
+      "version": "1",
+      "model": "served-model"
+    },
+    "createdAt": "2026-01-02T03:04:05.000Z",
+    "value": [
+      {
+        "op": "declare",
+        "subject": "s:alpha"
+      },
+      {
+        "op": "assert",
+        "subject": "s:alpha",
+        "relation": "status",
+        "value": "active",
+        "kind": "state",
+        "from": "2026-01",
+        "to": "open",
+        "evidence": [
+          {
+            "source": "vault/notes/alpha.md",
+            "sha256": "cb1d28fc0c0d9c65e0956305c3e21062b8cc7ffe6974e99edae5e1735bc462a9",
+            "quote": "The project is active."
+          }
+        ]
+      }
+    ]
+  },
+  "evidenceStatus": "verified"
+}

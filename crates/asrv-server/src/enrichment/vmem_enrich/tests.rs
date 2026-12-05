@@ -144,7 +144,7 @@ async fn quote_verification_and_same_vault_links_precede_proposal_creation() {
             json!({"kind":"infer_link","target":"foreign","rationale":"A note outside this vault."})
         ),
         artifact(
-            json!({"kind":"assertion","subject":"Source","relation":"year","value":"2027","evidenceQuote":"The source says 2027."})
+            json!({"kind":"assertion","subject":"s:source","relation":"year","value":"2027","evidenceQuote":"The source says 2027."})
         ),
     ]);
     worker.queue(fixture.storage.as_ref()).unwrap();
@@ -165,7 +165,7 @@ async fn quote_verification_and_same_vault_links_precede_proposal_creation() {
         artifact(json!({"kind":"summary","text":"The note records a year."})),
         artifact(json!({"kind":"infer_link","target":"target","rationale":"Related subject."})),
         artifact(
-            json!({"kind":"assertion","subject":"Source","relation":"year","value":"2026","evidenceQuote":"says 2026.","validFrom":"2026-01-01"})
+            json!({"kind":"assertion","subject":"s:source","relation":"year","value":"2026","evidenceQuote":"says 2026.","validFrom":"2026-01-01"})
         ),
     ]);
     worker.queue(fixture.storage.as_ref()).unwrap();
@@ -479,4 +479,55 @@ async fn superseded_recipe_finishes_without_a_provider_call_or_retry() {
     assert_eq!(current_lease.attempt, 1);
     current.run(&fixture.storage, current_lease).await.unwrap();
     assert_eq!(fixture.requests.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn assertion_generation_checks_vocabulary_dates_and_quote_occurrences() {
+    let fixture = Fixture::new().await;
+    let note = VmemEnrichmentInput {
+        recipe: "fixture".into(),
+        vault: "vault".into(),
+        stem: "source".into(),
+        sha256: "a".repeat(64),
+        body: "Repeated ababa. The project is active.".into(),
+        privacy_tier: PrivacyTier::Private,
+    };
+    let producer = ProposalProducer {
+        provider: "fixture".into(),
+        model: "fixture".into(),
+        version: "1".into(),
+        prompt_sha256: "b".repeat(64),
+        created_at: "2026-01-02T03:04:05.000Z".into(),
+    };
+    let generate = |subject: &str, relation: &str, date: Option<&str>, quote: &str| {
+        draft(
+            fixture.storage.as_ref(),
+            &note,
+            &producer,
+            GeneratedArtifact::Assertion {
+                subject: subject.into(),
+                relation: relation.into(),
+                value: "active".into(),
+                valid_from: date.map(str::to_owned),
+                evidence_quote: quote.into(),
+            },
+        )
+        .unwrap()
+    };
+    let valid_quote = "The project is active.";
+    for date in [None, Some("2026"), Some("2026-01"), Some("2024-02-29")] {
+        assert!(generate("s:project", "status", date, valid_quote).is_some());
+    }
+    for (subject, relation, date, quote) in [
+        ("project", "status", Some("2026"), valid_quote),
+        ("s:project", "Bad-Relation", Some("2026"), valid_quote),
+        ("s:project", "status", Some("2026-02-29"), valid_quote),
+        ("s:project", "status", Some("0000"), valid_quote),
+        ("s:project", "status", Some("2026-1"), valid_quote),
+        ("s:project", "status", None, "aba"),
+        ("s:project", "status", None, "Nonexistent"),
+        ("s:project", "status", None, ""),
+    ] {
+        assert!(generate(subject, relation, date, quote).is_none());
+    }
 }
