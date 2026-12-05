@@ -55,6 +55,15 @@ fn failed(why: impl Into<String>) -> Failure {
     )
 }
 
+fn push_failure(error: ApiError) -> Failure {
+    let unreachable = matches!(error, ApiError::Unreachable);
+    let mut failure = error.failure();
+    if unreachable {
+        failure.next = "Check the endpoint and server status, then re-run asrv push.";
+    }
+    failure
+}
+
 fn note(path: &Path, stem: String) -> io::Result<VmemSnapshot> {
     let mut bytes = Vec::new();
     fs::File::open(path)?
@@ -170,7 +179,7 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
             match amem::send(client, push, &mut counts).await? {
                 Ok(()) => {}
                 Err(ApiError::Unreachable) if cmd.fail_open => deferred = true,
-                Err(error) => return Err(error.failure()),
+                Err(error) => return Err(push_failure(error)),
             }
         }
     }
@@ -207,7 +216,7 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
                     deferred = true;
                     break;
                 }
-                Err(error) => return Err(error.failure()),
+                Err(error) => return Err(push_failure(error)),
             }
         }
     }
