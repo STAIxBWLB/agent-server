@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
 use asrv_storage::{
     AmemReconcile, AmemReconcileScope, IndexDelete, ProposalTarget, ReconcileConflict,
@@ -144,6 +144,22 @@ pub(crate) async fn begin(
     }
 }
 
+fn valid_manifest_ids(request: &AmemReconcile) -> bool {
+    let count = request
+        .entry_ids
+        .len()
+        .saturating_add(request.screened_entry_ids.len());
+    if count > MAX_INGEST_BYTES / 32 {
+        return false;
+    }
+    let mut ids = HashSet::with_capacity(count);
+    request
+        .entry_ids
+        .iter()
+        .chain(&request.screened_entry_ids)
+        .all(|id| valid_entry_id(id) && ids.insert(id))
+}
+
 pub(crate) async fn reconcile(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Authenticated>,
@@ -158,8 +174,7 @@ pub(crate) async fn reconcile(
     }
     if !valid_amem_scope(&request.machine_id, &request.project_id)
         || request.barrier < 1
-        || request.entry_ids.len() > MAX_INGEST_BYTES / 32
-        || request.entry_ids.iter().any(|id| !valid_entry_id(id))
+        || !valid_manifest_ids(&request)
     {
         return error(StatusCode::BAD_REQUEST, "invalid_amem_manifest");
     }

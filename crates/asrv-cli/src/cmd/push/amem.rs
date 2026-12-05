@@ -20,6 +20,7 @@ pub(super) struct AmemPush {
     pub(super) withheld: usize,
     batches: Vec<Vec<u8>>,
     entry_ids: Vec<String>,
+    screened_entry_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -186,11 +187,16 @@ fn parse_export_for_scope(
             privacy_tier: WirePrivacy::Private,
         };
         amem_body(&machine, &project, &session, &item).map_err(source_error)?;
+        let in_scope =
+            scope.is_some_and(|scope| scope.machine_id == machine && scope.project_id == project);
         if let Err(dropped) = screen_amem(&item, policy) {
+            if in_scope {
+                push.screened_entry_ids.push(item.entry_id);
+            }
             counts.add_drop(dropped);
             continue;
         }
-        if scope.is_some_and(|scope| scope.machine_id == machine && scope.project_id == project) {
+        if in_scope {
             push.entry_ids.push(item.entry_id.clone());
         }
         push.candidates += 1;
@@ -345,6 +351,7 @@ pub(super) async fn push(
             project_id: scope.project_id.clone(),
             barrier,
             entry_ids: std::mem::take(&mut push.entry_ids),
+            screened_entry_ids: std::mem::take(&mut push.screened_entry_ids),
         };
         let url = client.url("/v1/ingest/amem/reconcile")?;
         let body = serde_json::to_vec(&manifest).expect("amem manifest serializes");
