@@ -44,11 +44,16 @@ JOIN jobs j ON j.id=s.job_id CROSS JOIN vmem_notes v WHERE j.state IN ('queued',
 pub(super) fn ingest_amem(
     db: &mut Connection,
     items: &[IndexItem<'_>],
+    authored: &[&str],
     now: i64,
 ) -> Result<IngestReport> {
+    if !authored.is_empty() && authored.len() != items.len() {
+        return Err(IndexError::Invalid("authored timestamps do not align with amem items").into());
+    }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut report = IngestReport::default();
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
+        let authored_at = authored.get(index).copied();
         if item.key.scope != ItemScope::Amem {
             return Err(IndexError::Invalid("expected an amem item").into());
         }
@@ -84,6 +89,10 @@ pub(super) fn ingest_amem(
             .optional()?;
         match existing.as_ref() {
             Some((true, previous)) if previous == tier => {
+                if let Some(at) = authored_at {
+                    tx.execute("UPDATE amem_entries SET authored_at=?2 WHERE entry_id=?1 AND authored_at IS NULL",
+                        params![item.key.item_id, at])?;
+                }
                 report.deduped += 1;
                 continue;
             }
@@ -94,8 +103,8 @@ pub(super) fn ingest_amem(
                 ) =>
             {
                 tx.execute(
-                    "UPDATE amem_entries SET privacy_tier=?2 WHERE entry_id=?1",
-                    params![item.key.item_id, tier],
+                    "UPDATE amem_entries SET privacy_tier=?2, authored_at=coalesce(authored_at,?3) WHERE entry_id=?1",
+                    params![item.key.item_id, tier, authored_at],
                 )?;
                 invalidate_embeddings(&tx, "amem", &item.key.scope_id, &item.key.item_id)?;
             }
@@ -104,8 +113,8 @@ pub(super) fn ingest_amem(
                 HybridIndex::upsert_items_in_transaction(&tx, std::slice::from_ref(item))?;
                 let seq = index_maintenance::advance(&tx)?;
                 tx.execute(
-                    "UPDATE amem_entries SET inserted_at_seq=?2 WHERE entry_id=?1",
-                    params![item.key.item_id, seq],
+                    "UPDATE amem_entries SET inserted_at_seq=?2, authored_at=?3 WHERE entry_id=?1",
+                    params![item.key.item_id, seq, authored_at],
                 )?;
             }
         }

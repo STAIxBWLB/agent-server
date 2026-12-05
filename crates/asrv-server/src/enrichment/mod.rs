@@ -1,3 +1,4 @@
+pub(crate) mod amem_hygiene;
 pub(crate) mod vmem_enrich;
 
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};

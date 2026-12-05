@@ -314,6 +314,10 @@ async fn work_loop(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_config_error = None;
+    let mut last_hygiene_error = None;
+    let mut hygiene_after = 0;
+    let mut hygiene_skipped = 0usize;
+    let mut last_hygiene_skipped = 0usize;
     loop {
         tick.tick().await;
         let read_storage = Arc::clone(&storage);
@@ -347,10 +351,57 @@ async fn work_loop(
             }
             Err(_) => None,
         };
+        let hygiene_storage = Arc::clone(&storage);
+        let hygiene_dir = data_dir.clone();
+        let hygiene = tokio::task::spawn_blocking(move || {
+            let worker = crate::enrichment::amem_hygiene::AmemHygiene::load(&hygiene_dir)?;
+            let scan = worker
+                .as_ref()
+                .and_then(|worker| worker.scan(hygiene_storage.as_ref(), hygiene_after).ok());
+            Ok::<_, asrv_providers::ProviderError>((worker, scan))
+        })
+        .await;
+        let hygiene = match hygiene {
+            Ok(Ok((worker, scan))) => {
+                last_hygiene_error = None;
+                if let Some(scan) = scan {
+                    let previous = hygiene_after;
+                    hygiene_after = scan.next_after;
+                    hygiene_skipped = hygiene_skipped.saturating_add(scan.skipped_missing_time);
+                    if previous > 0 && hygiene_after == 0 {
+                        if hygiene_skipped != last_hygiene_skipped {
+                            eprintln!(
+                                "amem hygiene skipped {hygiene_skipped} neighbor checks without authored time. Re-push the original entries to restore their authored timestamps."
+                            );
+                            last_hygiene_skipped = hygiene_skipped;
+                        }
+                        hygiene_skipped = 0;
+                    }
+                }
+                worker
+            }
+            Ok(Err(error)) => {
+                let cause = error.to_string();
+                if last_hygiene_error.as_deref() != Some(cause.as_str()) {
+                    eprintln!(
+                        "amem hygiene configuration failed: {cause}. Check activeAmemHygiene and llmProviders in config.json."
+                    );
+                    last_hygiene_error = Some(cause);
+                }
+                None
+            }
+            Err(_) => None,
+        };
+        let allow_hygiene = hygiene.is_some();
         let allow_vmem = enricher.is_some();
         let Ok(Some(job)) = tokio::task::spawn_blocking(move || {
             read_storage
-                .lease_worker_job(crate::unix_seconds().ok()?, JOB_LEASE, allow_vmem)
+                .lease_configured_job(
+                    crate::unix_seconds().ok()?,
+                    JOB_LEASE,
+                    allow_vmem,
+                    allow_hygiene,
+                )
                 .ok()
                 .flatten()
         })
@@ -372,6 +423,12 @@ async fn work_loop(
             }
         } else if job.kind == asrv_storage::VMEM_ENRICH {
             let worker = enricher.expect("enrichment leases require a loaded enricher");
+            match worker.run(&storage, job.clone()).await {
+                Ok(()) => continue,
+                Err(error) => error.job_class(),
+            }
+        } else if job.kind == asrv_storage::AMEM_HYGIENE {
+            let worker = hygiene.expect("hygiene leases require a loaded provider");
             match worker.run(&storage, job.clone()).await {
                 Ok(()) => continue,
                 Err(error) => error.job_class(),

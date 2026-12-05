@@ -30,6 +30,7 @@ pub struct LlmConfig {
     #[serde(default)]
     llm_providers: BTreeMap<String, LlmProviderConfig>,
     active_vmem_enrichment: Option<String>,
+    active_amem_hygiene: Option<String>,
 }
 
 impl LlmConfig {
@@ -45,6 +46,13 @@ impl LlmConfig {
 
     pub fn vmem_enrichment(&self) -> Result<Option<LlmProvider>, ProviderError> {
         self.active_vmem_enrichment
+            .as_deref()
+            .map(|name| self.provider(name))
+            .transpose()
+    }
+
+    pub fn amem_hygiene(&self) -> Result<Option<LlmProvider>, ProviderError> {
+        self.active_amem_hygiene
             .as_deref()
             .map(|name| self.provider(name))
             .transpose()
@@ -289,7 +297,7 @@ pub fn structured_prompt(task: LlmTaskClass) -> String {
             LlmTaskClass::DistillSession =>
                 "For a session, artifact must have kind decision, finding, contract, or fail, and text.",
             LlmTaskClass::AmemHygiene =>
-                "For note hygiene, artifact must have kind consolidate, supersedes, or contradicts, and text.",
+                "For note hygiene, compare both indexed notes, cite both exact input IDs and return at most one artifact. Use kind consolidate with merged text for redundant notes, supersedes with evidence where one state replaces another, or contradicts with the competing evidence and no chosen winner. Return an empty items array if none applies.",
             LlmTaskClass::VmemEnrich =>
                 "For vault enrichment, artifact must be kind summary with one to three sentences of text, kind infer_link with an existing target note stem and rationale, or kind assertion with subject, relation, value, optional validFrom, and evidenceQuote. For an assertion, subject must match ^s:[a-z0-9][a-z0-9-]{0,63}$ and relation must match ^[a-z0-9][a-z0-9-]{0,63}$. If supplied, validFrom must be a real calendar date at YYYY, YYYY-MM, or YYYY-MM-DD precision. Copy evidenceQuote literally so it occurs exactly once in the source, and use at most 2048 UTF-8 bytes for it and 1024 for value.",
         }

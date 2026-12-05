@@ -1,6 +1,7 @@
 //! Storage contract shared by the server and CLI.
 
 mod embedding;
+mod hygiene;
 mod index_maintenance;
 mod ingest;
 mod llm;
@@ -18,6 +19,7 @@ pub use embedding::{
     EMBED_BATCH, EmbeddingCandidate, EmbeddingItemFailure, EmbeddingOutcome, EmbeddingProgress,
     EmbeddingResult, EmbeddingStage, EmbeddingStageError, EmbeddingSwitchError,
 };
+pub use hygiene::{AMEM_HYGIENE, HygieneEntry, HygienePair, HygieneScan};
 pub use index_maintenance::{
     AmemReconcile, AmemReconcileScope, IndexDelete, ReconcileConflict, RescreenReport,
 };
@@ -145,7 +147,19 @@ pub trait StorageBackend: Send + Sync {
     fn begin_amem_reconcile(&self, machine: &str, project: &str) -> Result<i64>;
     fn reconcile_amem(&self, manifest: &AmemReconcile) -> Result<usize>;
 
-    fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport>;
+    fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport> {
+        self.ingest_amem_with_times(items, &[], now)
+    }
+    fn ingest_amem_with_times(
+        &self,
+        items: &[IndexItem<'_>],
+        authored: &[&str],
+        now: i64,
+    ) -> Result<IngestReport>;
+    fn scan_amem_hygiene(&self, recipe: &str, after: i64, now: i64) -> Result<HygieneScan>;
+    fn amem_hygiene_input(&self, lease: &JobLease, now: i64) -> Result<Option<HygienePair>>;
+    fn finish_amem_hygiene(&self, lease: &JobLease, drafts: &[NewProposal], now: i64)
+    -> Result<()>;
 
     fn ingest_vmem(&self, batch: VmemIngest<'_>, now: i64) -> Result<IngestReport>;
     fn ingest_cursors(&self, machine_id: &str) -> Result<Vec<IngestCursor>>;
@@ -220,6 +234,15 @@ pub trait StorageBackend: Send + Sync {
         now: i64,
         lease_for: Duration,
         allow_vmem: bool,
+    ) -> Result<Option<JobLease>> {
+        self.lease_configured_job(now, lease_for, allow_vmem, false)
+    }
+    fn lease_configured_job(
+        &self,
+        now: i64,
+        lease_for: Duration,
+        allow_vmem: bool,
+        allow_hygiene: bool,
     ) -> Result<Option<JobLease>>;
     /// Return false if this lease has expired or been superseded.
     fn complete_job(&self, lease: &JobLease, now: i64) -> Result<bool>;

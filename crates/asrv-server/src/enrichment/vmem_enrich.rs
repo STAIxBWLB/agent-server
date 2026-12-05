@@ -26,7 +26,7 @@ pub(crate) struct VmemEnricher {
 pub(crate) enum EnrichmentError {
     #[error(transparent)]
     Provider(#[from] ProviderError),
-    #[error("vmem enrichment storage failed")]
+    #[error("enrichment storage failed")]
     Storage,
 }
 
