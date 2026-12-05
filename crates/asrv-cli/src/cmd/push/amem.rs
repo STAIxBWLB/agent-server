@@ -4,6 +4,7 @@ use std::{
 };
 
 use asrv_server::ingest::{AmemBundle, AmemSnapshot, amem_body, amem_hash, screen_amem};
+use asrv_storage::{AmemReconcile, AmemReconcileScope};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -18,6 +19,7 @@ pub(super) struct AmemPush {
     pub(super) skipped_sessionless: usize,
     pub(super) withheld: usize,
     batches: Vec<Vec<u8>>,
+    entry_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -79,11 +81,12 @@ fn supported_version(version: &[u8]) -> bool {
     parts.is_some_and(|parts| matches!(parts.as_slice(), [major, minor, patch] if (*major, *minor, *patch) >= (0, 49, 0)))
 }
 
-pub(super) fn snapshot(
+fn snapshot(
     home: &Path,
     project: &str,
     policy: &ScreenPolicy,
     counts: &mut IngestCounts,
+    scope: Option<&AmemReconcileScope>,
 ) -> Result<AmemPush, Failure> {
     if !home
         .to_str()
@@ -115,13 +118,23 @@ pub(super) fn snapshot(
         ],
         MAX_EXPORT_BYTES,
     )?;
-    parse_export(&bytes, policy, counts)
+    parse_export_for_scope(&bytes, policy, counts, scope)
 }
 
+#[cfg(test)]
 fn parse_export(
     bytes: &[u8],
     policy: &ScreenPolicy,
     counts: &mut IngestCounts,
+) -> Result<AmemPush, Failure> {
+    parse_export_for_scope(bytes, policy, counts, None)
+}
+
+fn parse_export_for_scope(
+    bytes: &[u8],
+    policy: &ScreenPolicy,
+    counts: &mut IngestCounts,
+    scope: Option<&AmemReconcileScope>,
 ) -> Result<AmemPush, Failure> {
     let invalid = || source_error("invalid read-only export");
     let export = std::str::from_utf8(bytes).map_err(|_| invalid())?;
@@ -176,6 +189,9 @@ fn parse_export(
         if let Err(dropped) = screen_amem(&item, policy) {
             counts.add_drop(dropped);
             continue;
+        }
+        if scope.is_some_and(|scope| scope.machine_id == machine && scope.project_id == project) {
+            push.entry_ids.push(item.entry_id.clone());
         }
         push.candidates += 1;
         groups
@@ -233,13 +249,13 @@ fn encode_amem(bundle: &AmemBundle) -> Result<Vec<u8>, Failure> {
     Ok(bytes)
 }
 
-pub(super) async fn send(
+async fn send(
     client: &ApiClient,
-    push: AmemPush,
+    batches: Vec<Vec<u8>>,
     counts: &mut IngestCounts,
 ) -> Result<Result<(), ApiError>, Failure> {
     let url = client.url("/v1/ingest/amem")?;
-    for body in push.batches {
+    for body in batches {
         let report: IngestCounts = match client.post(url.clone(), body).await {
             Ok(report) => report,
             Err(error) => return Ok(Err(error)),
@@ -247,6 +263,105 @@ pub(super) async fn send(
         add_counts(counts, &report);
     }
     Ok(Ok(()))
+}
+
+#[derive(Deserialize)]
+struct Barrier {
+    barrier: i64,
+}
+
+#[derive(Deserialize)]
+struct Removed {
+    removed: usize,
+}
+
+fn check_machine(home: &Path, scope: &AmemReconcileScope) -> Result<(), Failure> {
+    let invalid = || {
+        Failure::new(
+            "could not reconcile amem entries",
+            "the selected machine ID does not match the memory home",
+            "Pass this amem home's machine ID and the exact project key.",
+        )
+    };
+    let path = home.join("machine.json");
+    let metadata = fs::symlink_metadata(&path).map_err(|_| invalid())?;
+    if !metadata.is_file() || scope.project_id.trim() != scope.project_id || metadata.len() > 4096 {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(4097).read_to_end(&mut bytes))
+        .map_err(|_| invalid())?;
+    let identity: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if bytes.len() > 4096
+        || identity["id"].as_str() != Some(&scope.machine_id)
+        || scope.machine_id.len() != 16
+        || !scope
+            .machine_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+type PushResult = (AmemPush, Result<usize, ApiError>);
+
+pub(super) async fn push(
+    client: Option<&ApiClient>,
+    home: &Path,
+    project: &str,
+    scope: Option<&AmemReconcileScope>,
+    policy: &ScreenPolicy,
+    counts: &mut IngestCounts,
+) -> Result<PushResult, Failure> {
+    if let Some(scope) = scope {
+        check_machine(home, scope)?;
+    }
+    let barrier = if let Some((client, scope)) = client.zip(scope) {
+        let url = client.url("/v1/ingest/amem/reconcile/begin")?;
+        let body = serde_json::to_vec(scope).expect("scope strings serialize");
+        match client.post::<Barrier>(url, body).await {
+            Ok(value) => Some(value.barrier),
+            Err(error) => return Ok((AmemPush::default(), Err(error))),
+        }
+    } else {
+        None
+    };
+    let mut push = snapshot(home, project, policy, counts, scope)?;
+    if let Some(scope) = scope {
+        check_machine(home, scope)?;
+    }
+    let Some(client) = client else {
+        return Ok((push, Ok(0)));
+    };
+    if let Err(error) = send(client, std::mem::take(&mut push.batches), counts).await? {
+        return Ok((push, Err(error)));
+    }
+    if let Some((scope, barrier)) = scope.zip(barrier) {
+        let manifest = AmemReconcile {
+            machine_id: scope.machine_id.clone(),
+            project_id: scope.project_id.clone(),
+            barrier,
+            entry_ids: std::mem::take(&mut push.entry_ids),
+        };
+        let url = client.url("/v1/ingest/amem/reconcile")?;
+        let body = serde_json::to_vec(&manifest).expect("amem manifest serializes");
+        if body.len() > MAX_INGEST_BYTES {
+            return Err(source_error(
+                "amem reconciliation manifest exceeds the upload bound",
+            ));
+        }
+        return Ok((
+            push,
+            client
+                .post::<Removed>(url, body)
+                .await
+                .map(|reply| reply.removed),
+        ));
+    }
+    Ok((push, Ok(0)))
 }
 
 #[cfg(test)]

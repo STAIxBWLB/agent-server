@@ -44,6 +44,16 @@ impl ApiError {
             {
                 "Check the source with amem project export and retry with a supported amem version."
             }
+            Self::Response {
+                code: Some(code), ..
+            } if code == "amem_reconciliation_superseded" => {
+                "Re-run asrv push --amem-reconcile for a fresh export."
+            }
+            Self::Response {
+                code: Some(code), ..
+            } if code == "invalid_screen_policy" => {
+                "Correct denyPaths and piiPatterns in the server's config.json, then re-run asrv rescreen."
+            }
             _ => "Check the endpoint, authentication and server status.",
         };
         let why = match self {

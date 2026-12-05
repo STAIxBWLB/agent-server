@@ -1,4 +1,5 @@
 mod embedding;
+mod index_maintenance;
 mod ingest;
 mod llm;
 mod proposals;
@@ -60,6 +61,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     llm::SCHEMA,
     proposals::SCHEMA,
     vmem_enrichment::SCHEMA,
+    index_maintenance::SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -206,6 +208,26 @@ impl StorageBackend for SqliteStorageBackend {
     ) -> Result<()> {
         let mut db = self.lock()?;
         vmem_enrichment::finish(&mut db, lease, drafts, now)
+    }
+
+    fn delete_indexed(&self, request: &crate::IndexDelete) -> Result<usize> {
+        let mut db = self.lock()?;
+        index_maintenance::delete(&mut db, request)
+    }
+
+    fn rescreen_indexed(&self, policy: &asrv_index::ScreenPolicy) -> Result<crate::RescreenReport> {
+        let mut db = self.lock()?;
+        index_maintenance::rescreen(&mut db, policy)
+    }
+
+    fn begin_amem_reconcile(&self, machine: &str, project: &str) -> Result<i64> {
+        let mut db = self.lock()?;
+        index_maintenance::begin(&mut db, machine, project)
+    }
+
+    fn reconcile_amem(&self, manifest: &crate::AmemReconcile) -> Result<usize> {
+        let mut db = self.lock()?;
+        index_maintenance::reconcile(&mut db, manifest)
     }
 
     fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport> {
@@ -604,7 +626,7 @@ mod tests {
         }
         let storage = SqliteStorageBackend::open(data.path()).unwrap();
         let storage: &dyn StorageBackend = &storage;
-        assert_eq!(storage.ping().unwrap(), 8);
+        assert_eq!(storage.ping().unwrap(), 9);
         assert_eq!(storage.stats().unwrap().machine_count, 1);
 
         let key = ItemKey {

@@ -715,3 +715,22 @@ fn reviewed_assertion_export_refuses_whole_batch_and_ack_leaves_pending() {
     );
     server.join().unwrap();
 }
+
+#[test]
+fn amem_reconciliation_requires_an_explicit_project() {
+    let dir = tempdir().unwrap();
+    let result = run(
+        dir.path(),
+        &[
+            "push",
+            "--amem-home",
+            dir.path().to_str().unwrap(),
+            "--machine-id",
+            "0123456789abcdef",
+            "--amem-reconcile",
+            "--dry-run",
+        ],
+    );
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--amem-project"));
+}

@@ -87,6 +87,25 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
     match &cli.command {
         Command::Proposals { command } => proposals::run(cli, command).await,
         Command::Push(command) => push::run(cli, command).await,
+        Command::Rescreen(connection) => {
+            let client = api_client::ApiClient::new(connection)?;
+            let url = client.url("/v1/index/rescreen")?;
+            let report: serde_json::Value = client
+                .post(url, b"{}".to_vec())
+                .await
+                .map_err(|error| error.failure())?;
+            output(
+                cli,
+                "Index re-screened",
+                &report,
+                &[
+                    ("Removed", report["removed"].to_string()),
+                    ("Dropped secrets", report["droppedSecret"].to_string()),
+                    ("Dropped paths", report["droppedDenyPath"].to_string()),
+                    ("Dropped PII", report["droppedPii"].to_string()),
+                ],
+            )
+        }
         Command::Search(command) => search::run(cli, command).await,
         Command::VmemSync(command) => vmem_sync::run(command).await,
         Command::Index { command, data_dir } => index_admin::run(cli, command, data_dir),

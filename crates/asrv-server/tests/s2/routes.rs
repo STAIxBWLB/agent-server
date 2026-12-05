@@ -51,7 +51,9 @@ async fn ingest_auth_attribution_screening_cursors_and_delta() {
     let app = router(AppState {
         data_dir: dir.path().to_path_buf(),
         load_embedding_config: file_config,
-        screen_policy: crate::ingest::load_screen_policy(&config_path).unwrap(),
+        screen_policy: Arc::new(RwLock::new(
+            crate::ingest::load_screen_policy(&config_path).unwrap(),
+        )),
         storage: Arc::clone(&storage),
         bearer: Principal::load(dir.path()).unwrap(),
         access: None,
@@ -268,7 +270,7 @@ async fn hybrid_search_degrades_on_503_and_timeout_and_provider_rejects_alias() 
     let app = router(AppState {
         data_dir: dir.path().to_path_buf(),
         load_embedding_config: file_config,
-        screen_policy: asrv_index::ScreenPolicy::default(),
+        screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
         storage: Arc::clone(&storage),
         bearer: Principal::load(dir.path()).unwrap(),
         access: None,
@@ -380,7 +382,9 @@ async fn amem_ingest_requires_authored_attribution_and_queues_each_entry_once() 
     let app = router(AppState {
         data_dir: dir.path().to_path_buf(),
         load_embedding_config: file_config,
-        screen_policy: asrv_index::ScreenPolicy::new(&["restricted"], &[]).unwrap(),
+        screen_policy: Arc::new(RwLock::new(
+            asrv_index::ScreenPolicy::new(&["restricted"], &[]).unwrap(),
+        )),
         storage: Arc::clone(&storage),
         bearer: Principal::load(dir.path()).unwrap(),
         access: None,

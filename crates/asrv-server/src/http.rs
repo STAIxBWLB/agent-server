@@ -17,14 +17,14 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     serve::Listener,
 };
 use serde_json::json;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, RwLock, Semaphore},
     time::{MissedTickBehavior, Sleep, sleep},
 };
 
@@ -41,7 +41,8 @@ pub(crate) struct AppState {
         fn(
             &std::path::Path,
         ) -> Result<asrv_providers::EmbeddingConfig, asrv_providers::ProviderError>,
-    pub(crate) screen_policy: asrv_index::ScreenPolicy,
+    // Readers may dispatch provider requests; destructive writes wait for those readers.
+    pub(crate) screen_policy: Arc<RwLock<asrv_index::ScreenPolicy>>,
     pub(crate) storage: Arc<dyn StorageBackend>,
     bearer: Option<Principal>,
     access: Option<AccessVerifier>,
@@ -73,8 +74,14 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         lifetime: CONNECTION_LIFETIME,
     };
-    let worker = (!config.no_worker)
-        .then(|| tokio::spawn(work_loop(Arc::clone(&storage), config.data_dir.clone())));
+    let screen_policy = Arc::new(RwLock::new(screen_policy));
+    let worker = (!config.no_worker).then(|| {
+        tokio::spawn(work_loop(
+            Arc::clone(&storage),
+            config.data_dir.clone(),
+            Arc::clone(&screen_policy),
+        ))
+    });
     let result = axum::serve(
         listener,
         router(AppState {
@@ -122,6 +129,23 @@ fn router(state: AppState) -> Router {
         .route(
             "/v1/ingest/vmem",
             post(crate::ingest::ingest_vmem)
+                .layer(DefaultBodyLimit::max(crate::ingest::MAX_INGEST_BYTES)),
+        )
+        .route(
+            "/v1/index/items",
+            delete(crate::index_maintenance::delete_indexed).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/v1/index/rescreen",
+            post(crate::index_maintenance::rescreen),
+        )
+        .route(
+            "/v1/ingest/amem/reconcile/begin",
+            post(crate::index_maintenance::begin).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/v1/ingest/amem/reconcile",
+            post(crate::index_maintenance::reconcile)
                 .layer(DefaultBodyLimit::max(crate::ingest::MAX_INGEST_BYTES)),
         )
         .route("/v1/ingest/cursors", get(crate::ingest::cursors))
@@ -265,7 +289,11 @@ fn unavailable() -> Response<Body> {
         .into_response()
 }
 
-async fn work_loop(storage: Arc<dyn StorageBackend>, data_dir: PathBuf) {
+async fn work_loop(
+    storage: Arc<dyn StorageBackend>,
+    data_dir: PathBuf,
+    policy: Arc<RwLock<asrv_index::ScreenPolicy>>,
+) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_config_error = None;
@@ -313,6 +341,7 @@ async fn work_loop(storage: Arc<dyn StorageBackend>, data_dir: PathBuf) {
         else {
             continue;
         };
+        let _dispatch_guard = policy.read().await;
         let error = if job.kind == EMBED_BATCH {
             match crate::embed_worker::run_embed_batch(
                 Arc::clone(&storage),
@@ -489,7 +518,7 @@ mod tests {
         let app = router(AppState {
             data_dir: dir.path().to_path_buf(),
             load_embedding_config: asrv_providers::EmbeddingConfig::load,
-            screen_policy: asrv_index::ScreenPolicy::default(),
+            screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
             storage: Arc::new(SqliteStorageBackend::open(dir.path()).unwrap()),
             bearer: Principal::load(dir.path()).unwrap(),
             access: None,
@@ -586,3 +615,7 @@ mod s2_tests;
 #[cfg(test)]
 #[path = "../tests/s3/proposals.rs"]
 mod proposal_tests;
+
+#[cfg(test)]
+#[path = "../tests/s4/index_maintenance.rs"]
+mod index_maintenance_tests;

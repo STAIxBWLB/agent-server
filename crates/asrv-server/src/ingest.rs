@@ -93,6 +93,12 @@ pub struct IngestCounts {
     pub dropped_deny_path: usize,
     pub dropped_pii: usize,
     pub queued_embeddings: usize,
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub blocked_purged: usize,
+}
+
+fn zero_count(count: &usize) -> bool {
+    *count == 0
 }
 
 impl IngestCounts {
@@ -219,9 +225,10 @@ pub(crate) async fn ingest_amem(
         }
         Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_amem_bundle"),
     };
+    let policy = Arc::clone(&state.screen_policy).read_owned().await;
     let response = tokio::task::spawn_blocking(move || {
         let mut counts = IngestCounts::default();
-        let accepted = match prepare_amem(&bundle, &state.screen_policy, &mut counts) {
+        let accepted = match prepare_amem(&bundle, &policy, &mut counts) {
             Ok(accepted) => accepted,
             Err(code) => return Ok(Err(code)),
         };
@@ -240,6 +247,7 @@ pub(crate) async fn ingest_amem(
         counts.uploaded = report.uploaded;
         counts.deduped = report.deduped;
         counts.queued_embeddings = report.queued_embeddings;
+        counts.blocked_purged = report.blocked_purged;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Ok(counts))
     })
     .await;
@@ -437,12 +445,15 @@ pub(crate) async fn ingest_vmem(
     };
     let fingerprint = Sha256::digest(encoded).into();
     let storage = Arc::clone(&state.storage);
+    // ponytail: a vmem manifest may remove notes, so wait for in-flight dispatch.
+    // The write-preferring guard can also briefly park search and amem ingest.
+    let policy = Arc::clone(&state.screen_policy).write_owned().await;
     let response = tokio::task::spawn_blocking(move || {
         let mut counts = IngestCounts::default();
         let mut accepted = Vec::new();
         let mut remove = Vec::new();
         for item in &bundle.items {
-            match screen_snapshot(item, &state.screen_policy) {
+            match screen_snapshot(item, &policy) {
                 Ok(()) => accepted.push((
                     ItemKey {
                         scope: ItemScope::Vmem,
@@ -488,6 +499,7 @@ pub(crate) async fn ingest_vmem(
         counts.uploaded = report.uploaded;
         counts.deduped = report.deduped;
         counts.queued_embeddings = report.queued_embeddings;
+        counts.blocked_purged = report.blocked_purged;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(counts)
     })
     .await;
