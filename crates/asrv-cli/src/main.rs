@@ -129,44 +129,38 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
                 "Check `asrv serve --help` for configuration.",
             )
         }),
-        Command::Token {
-            command: TokenCommand::Create { out, data_dir },
-        } => {
-            if out.is_none() && !io::stdout().is_terminal() {
-                return Err(Failure::new(
-                    "could not print the bearer token",
-                    "raw credentials can only be displayed on a terminal",
-                    "asrv token create --out FILE",
-                ));
+        Command::Token { command } => match command {
+            TokenCommand::Create { out, data_dir } => {
+                token_destination(out.as_deref())?;
+                let created = create_token(data_dir, out.as_deref()).map_err(token_failure)?;
+                output_token(cli, "Token created", created)
             }
-            let created = create_token(data_dir, out.as_deref()).map_err(|error| {
-                Failure::new(
-                    "could not create the bearer token",
-                    error.to_string(),
-                    "Check data and output file permissions.",
+            TokenCommand::Rotate {
+                label,
+                machine_id,
+                out,
+                data_dir,
+            } => {
+                token_destination(out.as_deref())?;
+                let created = asrv_server::rotate_token(
+                    data_dir,
+                    label,
+                    machine_id.as_deref(),
+                    out.as_deref(),
                 )
-            })?;
-            if let Some(token) = created.token {
-                let written = if cli.json {
-                    output_json(&json!({ "keyId": created.key_id, "token": token }))
-                } else {
-                    writeln!(io::stdout().lock(), "{token}").map_err(Failure::io)
-                };
-                written
-                    .and_then(|()| io::stdout().lock().flush().map_err(Failure::io))
-                    .map_err(|failure| Failure {
-                        next: "If you did not receive the token, remove auth/principal.json from the selected data directory and retry with --out FILE.",
-                        ..failure
-                    })
-            } else {
+                .map_err(token_failure)?;
+                output_token(cli, "Successor token created", created)
+            }
+            TokenCommand::Revoke { key_id, data_dir } => {
+                asrv_server::revoke_token(data_dir, key_id).map_err(token_failure)?;
                 output(
                     cli,
-                    "Token created",
-                    &json!({ "keyId": created.key_id }),
-                    &[("Key ID", created.key_id.clone())],
+                    "Token revoked",
+                    &json!({"keyId":key_id}),
+                    &[("Key ID", key_id.clone())],
                 )
             }
-        }
+        },
         Command::Backup { out, data_dir } => {
             let backup_error = |_| {
                 Failure::new(
@@ -193,8 +187,8 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
                 &[("File", out.display().to_string())],
             )
         }
-        Command::Health { endpoint } => {
-            let health: probe::Health = probe::get(endpoint, "/v1/health", None).await?;
+        Command::Health { endpoint, access } => {
+            let health: probe::Health = probe::get(endpoint, "/v1/health", None, access).await?;
             if !health.ok || health.storage != "sqlite" {
                 return Err(Failure::new(
                     "health probe failed",
@@ -216,6 +210,7 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
         Command::Status {
             endpoint,
             token_file,
+            access,
         } => {
             let token = token_file
                 .as_deref()
@@ -229,7 +224,7 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
                     )
                 })?;
             let status: probe::Status =
-                probe::get(endpoint, "/v1/status", token.as_deref()).await?;
+                probe::get(endpoint, "/v1/status", token.as_deref(), access).await?;
             let mut fields = vec![
                 ("Uptime (seconds)", status.uptime_seconds.to_string()),
                 ("Schema version", status.schema_version.to_string()),
@@ -258,6 +253,60 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
             &[("Version", VERSION.to_owned())],
         ),
     }
+}
+
+fn token_destination(out: Option<&std::path::Path>) -> Result<(), Failure> {
+    if out.is_none() && !io::stdout().is_terminal() {
+        return Err(Failure::new(
+            "could not print the bearer token",
+            "raw credentials can only be displayed on a terminal",
+            "Supply --out FILE.",
+        ));
+    }
+    Ok(())
+}
+
+fn token_failure(error: asrv_server::ServerError) -> Failure {
+    let next = match error {
+        asrv_server::ServerError::PrincipalExists => {
+            "Use asrv token rotate to create a successor key."
+        }
+        asrv_server::ServerError::PrincipalKeyInvalid
+        | asrv_server::ServerError::PrincipalKeyMissing => {
+            "Check the key ID, label and machine ID."
+        }
+        _ => "Check data and output file permissions.",
+    };
+    Failure::new(
+        "could not update the bearer registry",
+        error.to_string(),
+        next,
+    )
+}
+
+fn output_token(cli: &Cli, title: &str, created: asrv_server::CreatedToken) -> Result<(), Failure> {
+    let Some(token) = created.token else {
+        return output(
+            cli,
+            title,
+            &json!({"keyId":created.key_id}),
+            &[("Key ID", created.key_id.clone())],
+        );
+    };
+    let written = if cli.json {
+        output_json(&json!({"keyId":created.key_id,"token":token}))
+    } else {
+        writeln!(io::stdout().lock(), "{token}").map_err(Failure::io)
+    };
+    written
+        .and_then(|()| io::stdout().lock().flush().map_err(Failure::io))
+        .map_err(|_| {
+            Failure::new(
+                "could not print the bearer token",
+                format!("delivery failed for key {}", created.key_id),
+                "Revoke the undelivered key, then use asrv token rotate --label LABEL --out FILE to create its replacement.",
+            )
+        })
 }
 
 fn env_value(key: &str) -> Option<String> {

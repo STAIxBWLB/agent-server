@@ -44,7 +44,7 @@ fn app(dir: &std::path::Path) -> (Router, String, Arc<dyn StorageBackend>) {
         load_embedding_config: asrv_providers::EmbeddingConfig::load,
         screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
         storage: Arc::clone(&storage),
-        bearer: Principal::load(dir).unwrap(),
+
         access: None,
         started: Instant::now(),
     });
@@ -318,4 +318,78 @@ async fn rescreen_reloads_policy_and_removes_disallowed_indexed_notes() {
     let (_, reply) = call(&app, &token, "POST", action, bundle(3, vec![blocked])).await;
     assert_eq!(reply["uploaded"], 1);
     assert!(reply.get("blockedPurged").is_none());
+}
+
+#[tokio::test]
+async fn machine_keys_have_scoped_reconciliation_and_live_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, owner, _) = app(dir.path());
+    let key =
+        crate::rotate_token(dir.path(), "fixture machine", Some("machine-one"), None).unwrap();
+    let machine = key.token.as_deref().unwrap();
+    let delete = json!({"target":"vmem","scope":"vault"});
+    for (method, route, body) in [
+        ("DELETE", "/v1/index/items", delete.clone()),
+        ("POST", "/v1/index/rescreen", json!({})),
+    ] {
+        assert_eq!(
+            call(&app, machine, method, route, body.clone()).await,
+            (StatusCode::FORBIDDEN, json!({"error":"owner_required"}))
+        );
+        assert_eq!(
+            call(&app, &owner, method, route, body).await.0,
+            StatusCode::OK
+        );
+    }
+    let begin = "/v1/ingest/amem/reconcile/begin";
+    let finish = "/v1/ingest/amem/reconcile";
+    let (status, reply) = call(
+        &app,
+        machine,
+        "POST",
+        begin,
+        json!({"machineId":"machine-one","projectId":"fixture"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        call(
+            &app,
+            machine,
+            "POST",
+            begin,
+            json!({"machineId":"other-machine","projectId":"fixture"})
+        )
+        .await,
+        (
+            StatusCode::FORBIDDEN,
+            json!({"error":"reconcile_machine_forbidden"})
+        )
+    );
+    let mut manifest = json!({
+        "machineId":"other-machine","projectId":"fixture","barrier":reply["barrier"],"entryIds":[],
+    });
+    assert_eq!(
+        call(&app, machine, "POST", finish, manifest.clone()).await,
+        (
+            StatusCode::FORBIDDEN,
+            json!({"error":"reconcile_machine_forbidden"})
+        )
+    );
+    manifest["machineId"] = json!("machine-one");
+    assert_eq!(
+        call(&app, machine, "POST", finish, manifest).await.0,
+        StatusCode::OK
+    );
+    crate::revoke_token(dir.path(), &key.key_id).unwrap();
+    assert_eq!(
+        call(&app, machine, "GET", "/v1/status", json!(null))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&app, &owner, "GET", "/v1/status", json!(null)).await.0,
+        StatusCode::OK
+    );
 }

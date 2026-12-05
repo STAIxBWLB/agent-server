@@ -511,6 +511,7 @@ mod tests {
         let client = ApiClient::new(&ConnectionArgs {
             endpoint,
             token_file: None,
+            access: Default::default(),
         })
         .unwrap_or_else(|failure| panic!("{}", failure.why));
         let mut first_counts = IngestCounts::default();

@@ -47,7 +47,7 @@ pub enum Command {
         #[arg(long)]
         no_worker: bool,
     },
-    /// Manage the single-owner bearer credential.
+    /// Manage bearer credentials.
     Token {
         #[command(subcommand)]
         command: TokenCommand,
@@ -63,6 +63,8 @@ pub enum Command {
     Health {
         #[arg(long, default_value = "http://127.0.0.1:8790")]
         endpoint: String,
+        #[command(flatten)]
+        access: crate::api_client::AccessArgs,
     },
     /// Probe the authenticated status endpoint.
     Status {
@@ -70,6 +72,8 @@ pub enum Command {
         endpoint: String,
         #[arg(long, env = "ASRV_TOKEN_FILE")]
         token_file: Option<PathBuf>,
+        #[command(flatten)]
+        access: crate::api_client::AccessArgs,
     },
     /// Manage embedding namespaces.
     Index {
@@ -101,6 +105,25 @@ pub enum TokenCommand {
     Create {
         #[arg(long)]
         out: Option<PathBuf>,
+        #[arg(long, env = "ASRV_HOME", default_value = "./data")]
+        data_dir: PathBuf,
+    },
+    /// Create a successor key while existing keys remain valid.
+    Rotate {
+        #[arg(long)]
+        label: String,
+        /// Bind the credential to a machine for reconciliation.
+        #[arg(long)]
+        machine_id: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, env = "ASRV_HOME", default_value = "./data")]
+        data_dir: PathBuf,
+    },
+    /// Revoke a key by its ID without changing other credentials.
+    Revoke {
+        #[arg(long)]
+        key_id: String,
         #[arg(long, env = "ASRV_HOME", default_value = "./data")]
         data_dir: PathBuf,
     },

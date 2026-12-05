@@ -28,7 +28,12 @@ use tokio::{
     time::{MissedTickBehavior, Sleep, sleep},
 };
 
-use crate::{ServerConfig, ServerError, access_jwt::AccessVerifier, auth::Principal, read_token};
+use crate::{
+    ServerConfig, ServerError,
+    access_jwt::AccessVerifier,
+    auth::{Authenticated, Principal},
+    read_token,
+};
 
 const MAX_CONNECTIONS: usize = 128;
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(30);
@@ -44,7 +49,6 @@ pub(crate) struct AppState {
     // Readers may dispatch provider requests; destructive writes wait for those readers.
     pub(crate) screen_policy: Arc<RwLock<asrv_index::ScreenPolicy>>,
     pub(crate) storage: Arc<dyn StorageBackend>,
-    bearer: Option<Principal>,
     access: Option<AccessVerifier>,
     started: Instant,
 }
@@ -54,14 +58,17 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
     if let Some(path) = config.token_file {
         let principal = bearer.as_ref().ok_or(ServerError::PrincipalMissing)?;
         let token = read_token(&path)?;
-        if !principal.matches(&token) {
+        if principal.authenticate(&token).is_none() {
             return Err(ServerError::TokenMismatch);
         }
     }
     let access = AccessVerifier::from_env().await?;
     let screen_policy = crate::ingest::load_screen_policy(&config.data_dir.join("config.json"))
         .map_err(ServerError::ScreenPolicy)?;
-    if !config.address.ip().is_loopback() && bearer.is_none() && access.is_none() {
+    if !config.address.ip().is_loopback()
+        && !bearer.as_ref().is_some_and(Principal::has_keys)
+        && access.is_none()
+    {
         return Err(ServerError::AuthenticationRequired);
     }
 
@@ -89,7 +96,6 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
             load_embedding_config: asrv_providers::EmbeddingConfig::load,
             screen_policy,
             storage,
-            bearer,
             access,
             started: Instant::now(),
         }),
@@ -179,10 +185,11 @@ fn router(state: AppState) -> Router {
 
 async fn require_auth(
     State(state): State<Arc<AppState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    if authenticated(&state, request.headers()).await {
+    if let Some(identity) = authenticated(&state, request.headers()).await {
+        request.extensions_mut().insert(identity);
         next.run(request).await
     } else {
         (
@@ -219,7 +226,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !authenticated(&state, &headers).await {
+    if authenticated(&state, &headers).await.is_none() {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -254,31 +261,40 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     .into_response()
 }
 
-async fn authenticated(state: &AppState, headers: &HeaderMap) -> bool {
+async fn authenticated(state: &AppState, headers: &HeaderMap) -> Option<Authenticated> {
+    let access_ok = if let Some(verifier) = &state.access {
+        let mut claims = headers.get_all("cf-access-jwt-assertion").iter();
+        if let Some(assertion) = claims.next() {
+            if claims.next().is_some() || !verifier.verifies(assertion.to_str().ok()?).await {
+                return None;
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        // A tunnel can forward an assertion even when this origin uses bearer auth only.
+        false
+    };
     let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
     if let Some(value) = authorization.next() {
         if authorization.next().is_some() {
-            return false;
+            return None;
         }
-        let Some((scheme, token)) = value.to_str().ok().and_then(|value| value.split_once(' '))
-        else {
-            return false;
-        };
-        return scheme.eq_ignore_ascii_case("Bearer")
-            && state
-                .bearer
-                .as_ref()
-                .is_some_and(|principal| principal.matches(token));
-    }
-    if let Some(verifier) = &state.access {
-        let mut access = headers.get_all("cf-access-jwt-assertion").iter();
-        if let Some(token) = access.next().and_then(|value| value.to_str().ok())
-            && access.next().is_none()
-        {
-            return verifier.verifies(token).await;
+        let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case("Bearer") || token.len() != 64 {
+            return None;
         }
+        let dir = state.data_dir.clone();
+        let token = token.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            Principal::load(&dir).ok().flatten()?.authenticate(&token)
+        })
+        .await
+        .ok()
+        .flatten();
     }
-    false
+    access_ok.then_some(Authenticated::Access)
 }
 
 fn unavailable() -> Response<Body> {
@@ -520,7 +536,6 @@ mod tests {
             load_embedding_config: asrv_providers::EmbeddingConfig::load,
             screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
             storage: Arc::new(SqliteStorageBackend::open(dir.path()).unwrap()),
-            bearer: Principal::load(dir.path()).unwrap(),
             access: None,
             started: Instant::now(),
         });
@@ -591,6 +606,25 @@ mod tests {
                 .contains("activeVmemEnrichment")
         );
         assert!(!diagnostic.to_string().contains("fixture:latest"));
+
+        // A proxy-supplied assertion is ignored on a bearer-only origin.
+        for (bearer, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(&token), StatusCode::OK),
+        ] {
+            let mut request = axum::http::Request::builder()
+                .uri("/v1/status")
+                .header("cf-access-jwt-assertion", "fixture-forwarded-assertion");
+            if let Some(token) = bearer {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
 
         let response = app
             .oneshot(

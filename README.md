@@ -15,7 +15,7 @@ For a release, update the workspace version, Compose default image tag, README s
 - **Local-first and fail-open**: every family tool continues to run standalone when `asrv` is unconfigured or unreachable. `asrv` never sits on the synchronous `amem hook` capture path; clients push screened bundles asynchronously.
 - **Reusable Rust index core**: `crates/asrv-index` encapsulates bundled SQLite WAL + FTS5 + namespaced Float32 vector search + RRF fusion + deterministic secret/deny screening with zero HTTP/server dependencies so `agent-suite` and local family services can embed the exact same index engine over local files/UDS. Local adoption is deferred until after `S2` ships and a local indexing bottleneck is measured.
 - **Proposal-only writeback**: canonical task boards (`ahub`), memory segments (`amem`), vault Markdown files (`vmem`), and research records (`ares`) remain single-writer on the client. `asrv` serves derived indexes (hybrid BM25 + Float32 vector search, cross-store lineage, operational metrics) and emits content-hash-bound proposals (`vmem` proposals and enrichment intakes, `amem` review candidates) with explicit `model-derived` provenance.
-- **Single-owner multi-machine baseline**: initial scope unifies one owner's workstations, remote dev containers, and repositories behind a hashed bearer principal and optional Access JWT verification. Multi-tenant RBAC is out of scope for v0.x.
+- **Single-owner multi-machine baseline**: one owner can use separately revocable bearer keys with optional machine binding and Cloudflare Access JWT verification. Multi-tenant RBAC is out of scope for v0.x.
 - **On-prem default + optional BYOK**: model and embedding providers use OpenAI-compatible HTTP endpoints (self-hosted `vLLM`, `SGLang`, `TEI`, `Ollama`, or an on-prem gateway by default; external APIs optional). Records flagged `pii` or `private` are hard-fenced to `onPrem: true` providers before request construction.
 - **Single-container Compose start**: ships as one minimal non-root OCI image (`asrv` Rust binary + bundled SQLite WAL + embedded vector index + persistent SQLite job queue) with a single `/data` volume and a generic `compose.yaml`, isolated behind a `StorageBackend` trait for a `PostgreSQL + pgvector` adapter (`S5`).
 
@@ -65,10 +65,20 @@ After an amem forget or purge, run `asrv push --amem-home DIR --amem-project KEY
 
 After editing the server's `denyPaths` or `piiPatterns`, run `asrv rescreen --token-file FILE`. The server checks stored text and recoverable note paths, removes matching rows and their derivatives, and activates the updated policy for future ingest. A removed revision can be pushed again if a later policy permits it. amem `about` paths are discarded at ingest, so use authenticated index deletion for an affected project when a policy change concerns those paths. A successful removal waits for already dispatched provider work to finish.
 
+### Bearer rotation and Access service tokens
+
+Run `asrv token rotate --label LABEL --machine-id MACHINE --out NEW_TOKEN` against the server data directory to add a machine key. Omit `--machine-id` to add an owner key. Deploy the new token, then run `asrv token revoke --key-id OLD_ID` to revoke the old key. The server reads the bearer registry on each request, so rotation and revocation take effect without restarting it. The existing single-token file is read as an owner credential and moves to the multi-key format on the first rotation or revocation.
+
+Index deletion and rescreen require an owner bearer key. A machine bearer key may reconcile only its own machine ID. An owner bearer key can reconcile any machine. An Access identity alone can authenticate ordinary requests.
+
+Set `ASRV_ACCESS_SUBJECTS` on the server to an optional comma-separated list of exact email addresses or Access service-token Client IDs. The server checks the identity in the signed Access JWT. Supply `--access-client-id-file` and `--access-client-secret-file` together on the client, or set `ASRV_ACCESS_CLIENT_ID_FILE` and `ASRV_ACCESS_CLIENT_SECRET_FILE`. Use the Access HTTPS endpoint. Commands that need owner or machine authorization also take the corresponding `--token-file`.
+
 ## CLI reference
 
 - `asrv serve` starts the API and worker on `127.0.0.1:8790` by default. Use `--no-worker` for an API-only process.
 - `asrv token create` initializes the owner principal. Use `--out FILE` to write the raw token to a new file with mode `0600`.
+- `asrv token rotate` adds a successor bearer key.
+- `asrv token revoke` revokes one bearer key by ID.
 - `asrv backup` writes an online SQLite snapshot to a new path given by `--out FILE`.
 - `asrv health` probes the public health endpoint.
 - `asrv status` reports storage and queue counts using an owner token supplied by `--token-file FILE`.

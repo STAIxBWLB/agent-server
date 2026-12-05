@@ -72,8 +72,13 @@ pub async fn get<T: DeserializeOwned>(
     endpoint: &str,
     route: &str,
     token: Option<&str>,
+    access: &crate::api_client::AccessArgs,
 ) -> Result<T, Failure> {
     let url = endpoint_url(endpoint, route)?;
+    let headers = access.headers()?;
+    if token.is_some() || !headers.is_empty() {
+        crate::api_client::require_secure_url(&url)?;
+    }
     // Direct probes must never forward a bearer credential via a process proxy
     // or an endpoint-controlled redirect.
     let client = reqwest::Client::builder()
@@ -82,7 +87,7 @@ pub async fn get<T: DeserializeOwned>(
         .redirect(Policy::none())
         .build()
         .map_err(|_| endpoint_failure("could not initialize the HTTP client"))?;
-    let mut request = client.get(url);
+    let mut request = client.get(url).headers(headers);
     if let Some(token) = token {
         request = request.bearer_auth(token);
     }
@@ -94,7 +99,7 @@ pub async fn get<T: DeserializeOwned>(
         return Err(Failure::new(
             "probe failed",
             "the server rejected authentication",
-            "Supply a valid --token-file.",
+            "Check the bearer token and any configured Access service-token files.",
         ));
     }
     if response.status() != StatusCode::OK {

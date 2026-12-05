@@ -1,7 +1,16 @@
-use std::{path::PathBuf, time::Duration};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use clap::Args;
-use reqwest::{Client, Response, Url, redirect::Policy};
+use reqwest::{
+    Client, Response, Url,
+    header::{HeaderMap, HeaderValue},
+    redirect::Policy,
+};
 use serde::de::DeserializeOwned;
 
 use crate::{Failure, probe::endpoint_url};
@@ -12,12 +21,90 @@ pub struct ConnectionArgs {
     pub endpoint: String,
     #[arg(long, env = "ASRV_TOKEN_FILE")]
     pub token_file: Option<PathBuf>,
+    #[command(flatten)]
+    pub access: AccessArgs,
+}
+
+#[derive(Args, Default)]
+pub struct AccessArgs {
+    #[arg(
+        long,
+        env = "ASRV_ACCESS_CLIENT_ID_FILE",
+        requires = "access_client_secret_file"
+    )]
+    access_client_id_file: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "ASRV_ACCESS_CLIENT_SECRET_FILE",
+        requires = "access_client_id_file"
+    )]
+    access_client_secret_file: Option<PathBuf>,
+}
+
+impl AccessArgs {
+    pub(crate) fn headers(&self) -> Result<HeaderMap, Failure> {
+        let mut headers = HeaderMap::new();
+        match (&self.access_client_id_file, &self.access_client_secret_file) {
+            (None, None) => {}
+            (Some(id), Some(secret)) => {
+                headers.insert("cf-access-client-id", access_header(id)?);
+                headers.insert("cf-access-client-secret", access_header(secret)?);
+            }
+            _ => return Err(access_failure()),
+        }
+        Ok(headers)
+    }
+}
+
+fn access_failure() -> Failure {
+    Failure::new(
+        "could not read Cloudflare Access credentials",
+        "the service-token pair is incomplete or a credential file is invalid",
+        "Supply readable --access-client-id-file and --access-client-secret-file.",
+    )
+}
+
+fn access_header(path: &Path) -> Result<HeaderValue, Failure> {
+    let file = File::open(path).map_err(|_| access_failure())?;
+    if !file.metadata().map_err(|_| access_failure())?.is_file() {
+        return Err(access_failure());
+    }
+    let mut raw = String::new();
+    file.take(2049)
+        .read_to_string(&mut raw)
+        .map_err(|_| access_failure())?;
+    let value = raw.trim_end_matches(['\r', '\n']);
+    if raw.len() > 2048 || value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(access_failure());
+    }
+    let mut header = HeaderValue::from_str(value).map_err(|_| access_failure())?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+pub(crate) fn require_secure_url(url: &Url) -> Result<(), Failure> {
+    let loopback = url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    if url.scheme() == "http" && !loopback {
+        return Err(Failure::new(
+            "invalid server endpoint",
+            "plain HTTP is limited to loopback",
+            "Use an HTTPS endpoint.",
+        ));
+    }
+    Ok(())
 }
 
 pub struct ApiClient {
     endpoint: String,
     client: Client,
     token: Option<String>,
+    access: HeaderMap,
 }
 
 pub enum ApiError {
@@ -101,25 +188,13 @@ impl ApiClient {
             endpoint: args.endpoint.clone(),
             client,
             token,
+            access: args.access.headers()?,
         })
     }
 
     pub fn url(&self, route: &str) -> Result<Url, Failure> {
         let url = endpoint_url(&self.endpoint, route)?;
-        let loopback = url.host_str().is_some_and(|host| {
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        });
-        if url.scheme() == "http" && !loopback {
-            return Err(Failure::new(
-                "invalid server endpoint",
-                "plain HTTP is limited to loopback",
-                "Use an HTTPS endpoint.",
-            ));
-        }
+        require_secure_url(&url)?;
         Ok(url)
     }
 
@@ -144,7 +219,11 @@ impl ApiClient {
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
-        let response = request.send().await.map_err(|_| ApiError::Unreachable)?;
+        let response = request
+            .headers(self.access.clone())
+            .send()
+            .await
+            .map_err(|_| ApiError::Unreachable)?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let code = read_body::<ErrorBody>(response, 4096)
