@@ -176,16 +176,16 @@ pub fn prepare(
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
-        if matches!(
-            screen_item(
-                ScreenItem {
-                    text: &fields,
-                    paths: &row.paths
-                },
-                policy
-            ),
-            ScreenOutcome::Dropped(_)
+        if let ScreenOutcome::Dropped(counts) = screen_item(
+            ScreenItem {
+                text: &fields,
+                paths: &row.paths,
+            },
+            policy,
         ) {
+            if upstream_only && counts.pii > 0 {
+                return Err(CAPTURE_PII_LOCAL_ONLY);
+            }
             withheld += 1;
             continue;
         }

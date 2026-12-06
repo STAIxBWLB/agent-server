@@ -90,6 +90,34 @@ esac
     assert_eq!(receipt["uploaded"], 0);
     assert_eq!(endpoint.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 
+    let policy = root.path().join("policy.json");
+    fs::write(&policy, r#"{"piiPatterns":["local fixture contract"]}"#).unwrap();
+    let policy_ref = policy.to_str().unwrap();
+    let refused = run(root.path(), &url, &["--policy-file", policy_ref]);
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(error.contains("session contains PII rows"), "{error}");
+    assert_eq!(endpoint.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+    let invalid_machine = run(root.path(), &url, &["--machine-id", "../bad"]);
+    let missing_policy = run(root.path(), &url, &["--policy-file", "missing.json"]);
+    fs::write(&policy, "{").unwrap();
+    let invalid_policy = run(root.path(), &url, &["--policy-file", policy_ref]);
+    for (output, flag) in [
+        (invalid_machine, "--machine-id"),
+        (missing_policy, "--policy-file"),
+        (invalid_policy, "--policy-file"),
+    ] {
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("could not push") && error.contains(flag),
+            "{error}"
+        );
+        assert!(!error.contains("--vmem-vault"), "{error}");
+    }
+    assert_eq!(endpoint.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
     let mut lines = FIXTURE.lines();
     let mut row: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     row["privacyTier"] = serde_json::json!("pii");

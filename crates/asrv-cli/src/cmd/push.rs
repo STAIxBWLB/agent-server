@@ -210,14 +210,27 @@ async fn push_capture(
 
 pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
     if cmd.machine_id.as_deref().is_some_and(|id| !valid_id(id)) {
-        return Err(failed("machine ID is invalid"));
+        return Err(Failure::new(
+            "could not push",
+            "machine ID is invalid",
+            "Supply a valid --machine-id.",
+        ));
     }
     let policy = match &cmd.policy_file {
         Some(path) if !path.is_file() => {
-            return Err(failed("screening policy file is unavailable"));
+            return Err(Failure::new(
+                "could not push",
+                "screening policy file is unavailable",
+                "Supply a readable file with --policy-file.",
+            ));
         }
-        Some(path) => asrv_server::ingest::load_screen_policy(path)
-            .map_err(|_| failed("invalid screening policy"))?,
+        Some(path) => asrv_server::ingest::load_screen_policy(path).map_err(|why| {
+            Failure::new(
+                "could not push",
+                why,
+                "Check the screening policy JSON and literals in --policy-file.",
+            )
+        })?,
         None => ScreenPolicy::default(),
     };
     let client = if cmd.dry_run {
