@@ -30,7 +30,9 @@ printf '%s\n' '{"storage":{"driver":"postgres","url":"postgres://asrv@asrv-postg
 printf '%s\n' "$password" |
   docker run --rm -i --mount "$mount" --entrypoint sh "$image" -ec 'umask 077; cat >/data/pg-password'
 docker run --rm --mount "$mount" "$image" token create --data-dir /data --out /data/token >/dev/null
-token=$(docker run --rm --mount "$mount" --entrypoint cat "$image" /data/token)
+docker run --rm --mount "$mount" "$image" token rotate --data-dir /data \
+  --label fixture --machine-id fixture --out /data/machine-token >/dev/null
+token=$(docker run --rm --mount "$mount" --entrypoint cat "$image" /data/machine-token)
 
 docker run -d --name "$db" --network "$network" --network-alias asrv-postgres \
   -e POSTGRES_DB=asrv -e POSTGRES_USER=asrv -e "POSTGRES_PASSWORD=$password" \

@@ -9,6 +9,7 @@ mod llm;
 mod postgres;
 mod proposals;
 mod sqlite;
+mod vault;
 mod vmem_enrichment;
 
 pub use asrv_index::lineage::{LineageEdge, LineageGraph, LineageNode, LineageScope, ScopeKind};
@@ -34,6 +35,7 @@ pub use llm::{LlmTaskClass, LlmUsage, LlmUsageStatus};
 pub use postgres::{PostgresStorageBackend, StorageError};
 pub use proposals::*;
 pub use sqlite::SqliteStorageBackend;
+pub use vault::{VaultOwnershipError, VaultTakeover};
 pub use vmem_enrichment::{VMEM_ENRICH, VmemEnrichmentInput, VmemEnrichmentRecipe};
 
 use std::{error::Error, path::Path, time::Duration};
@@ -147,6 +149,8 @@ pub trait StorageBackend: Send + Sync {
     ) -> Result<()>;
 
     fn delete_indexed(&self, request: &IndexDelete) -> Result<usize>;
+    fn delete_vault_as_machine(&self, request: &IndexDelete, machine: &str) -> Result<usize>;
+    fn take_over_vault(&self, vault: &str, machine: &str, now: i64) -> Result<VaultTakeover>;
     fn rescreen_indexed(&self, policy: &asrv_index::ScreenPolicy) -> Result<RescreenReport>;
     fn begin_amem_reconcile(&self, machine: &str, project: &str) -> Result<i64>;
     fn reconcile_amem(&self, manifest: &AmemReconcile) -> Result<usize>;
@@ -254,3 +258,7 @@ pub trait StorageBackend: Send + Sync {
     fn fail_job(&self, lease: &JobLease, now: i64, error: JobErrorClass) -> Result<bool>;
     fn list_dead_letter_jobs(&self, limit: u32) -> Result<Vec<DeadLetter>>;
 }
+
+#[cfg(test)]
+#[path = "../tests/suite/legacy_vault.rs"]
+mod legacy_vault;

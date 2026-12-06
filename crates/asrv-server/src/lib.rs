@@ -10,6 +10,7 @@ pub mod mcp;
 mod proposals_routes;
 mod search;
 mod storage_config;
+mod vault;
 
 use std::{
     net::SocketAddr,
@@ -22,6 +23,7 @@ pub use embed_worker::stage_embedding;
 pub use http::serve;
 pub use search::{DeltaResponse, SearchMode, SearchRequest, SearchScope};
 pub use storage_config::require_sqlite_storage;
+pub use vault::VaultTakeoverRequest;
 
 #[derive(Debug)]
 pub struct ServerConfig {

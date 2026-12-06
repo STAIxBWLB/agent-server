@@ -65,6 +65,7 @@ macro_rules! advanced_cases {
             inserts_proposal_with_binding_and_scope,
             lineage_filters_scopes_and_deletes_edges,
             lineage_bounds_depth_and_node_count_including_cycles,
+            vmem_ownership_fences_regression_and_propagates_takeover_manifest,
         );
     };
 }

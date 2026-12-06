@@ -90,6 +90,11 @@ pub enum Command {
     },
     /// Push screened amem entries and vmem snapshots.
     Push(crate::push::PushCommand),
+    /// Administer vmem vault ownership.
+    Vault {
+        #[command(subcommand)]
+        command: crate::vault::VaultCommand,
+    },
     /// Re-screen stored entries with the current server policy.
     Rescreen(crate::api_client::ConnectionArgs),
     /// Trace attested relationships between indexed references.

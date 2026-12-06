@@ -18,6 +18,8 @@ mod push;
 mod search;
 #[path = "cmd/setup.rs"]
 mod setup;
+#[path = "cmd/vault.rs"]
+mod vault;
 #[path = "cmd/vmem_sync.rs"]
 mod vmem_sync;
 
@@ -119,6 +121,7 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
         Command::Setup => setup::run(cli),
         Command::Lineage(command) => lineage::run(cli, command).await,
         Command::Search(command) => search::run(cli, command).await,
+        Command::Vault { command } => vault::run(cli, command).await,
         Command::VmemSync(command) => vmem_sync::run(command).await,
         Command::Index { command, data_dir } => index_admin::run(cli, command, data_dir),
         Command::Serve {

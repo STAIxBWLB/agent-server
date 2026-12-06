@@ -8,6 +8,7 @@ use crate::LineageLookup;
 #[cfg(test)]
 mod migration_tests;
 mod proposals;
+mod vault;
 mod vmem_enrichment;
 
 use std::{
@@ -70,6 +71,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     lineage::SCHEMA,
     hygiene::SCHEMA,
     CJK_LEXICAL_SCHEMA,
+    vault::SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -250,6 +252,35 @@ impl StorageBackend for SqliteStorageBackend {
     fn delete_indexed(&self, request: &crate::IndexDelete) -> Result<usize> {
         let mut db = self.lock()?;
         index_maintenance::delete(&mut db, request)
+    }
+
+    fn delete_vault_as_machine(
+        &self,
+        request: &crate::IndexDelete,
+        machine: &str,
+    ) -> Result<usize> {
+        if request.target != crate::ProposalTarget::Vmem {
+            return Err(crate::VaultOwnershipError::WrongMachine.into());
+        }
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        vault::authorize(&tx, &request.scope, machine)?;
+        let removed = index_maintenance::delete_in_transaction(&tx, request)?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    fn take_over_vault(
+        &self,
+        vault: &str,
+        machine: &str,
+        now: i64,
+    ) -> Result<crate::VaultTakeover> {
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let audit = vault::takeover(&tx, vault, machine, now)?;
+        tx.commit()?;
+        Ok(audit)
     }
 
     fn rescreen_indexed(&self, policy: &asrv_index::ScreenPolicy) -> Result<crate::RescreenReport> {

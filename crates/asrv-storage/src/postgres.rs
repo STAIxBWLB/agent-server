@@ -21,10 +21,12 @@ mod maintenance;
 mod proposals;
 mod search;
 mod usage;
+mod vault;
 
 const MIGRATIONS: &[&str] = &[
     include_str!("postgres/schema.sql"),
     include_str!("postgres/advanced.sql"),
+    include_str!("postgres/vault.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -337,6 +339,20 @@ impl StorageBackend for PostgresStorageBackend {
 
     fn delete_indexed(&self, request: &IndexDelete) -> Result<usize> {
         self.write(|tx| maintenance::delete(tx, request))
+    }
+
+    fn delete_vault_as_machine(&self, request: &IndexDelete, machine: &str) -> Result<usize> {
+        if request.target != ProposalTarget::Vmem {
+            return Err(VaultOwnershipError::WrongMachine.into());
+        }
+        self.write(|tx| {
+            vault::authorize(tx, &request.scope, machine)?;
+            maintenance::delete(tx, request)
+        })
+    }
+
+    fn take_over_vault(&self, vault: &str, machine: &str, now: i64) -> Result<VaultTakeover> {
+        self.write(|tx| vault::takeover(tx, vault, machine, now))
     }
 
     fn rescreen_indexed(&self, policy: &asrv_index::ScreenPolicy) -> Result<RescreenReport> {

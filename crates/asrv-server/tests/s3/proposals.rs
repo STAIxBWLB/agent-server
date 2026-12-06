@@ -59,7 +59,8 @@ fn vmem_proposal(hash: &str) -> NewProposal {
 #[tokio::test]
 async fn enrichment_proposals_page_and_ack_without_polluting_search() {
     let dir = tempfile::tempdir().unwrap();
-    let token = crate::create_token(dir.path(), None)
+    crate::create_token(dir.path(), None).unwrap();
+    let token = crate::rotate_token(dir.path(), "fixture", Some("fixture"), None)
         .unwrap()
         .token
         .unwrap();

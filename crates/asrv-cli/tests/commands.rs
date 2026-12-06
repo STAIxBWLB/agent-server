@@ -1157,7 +1157,25 @@ async fn serve_selects_postgres_and_routes_ingest_search_and_status() {
         .status
         .success()
     );
-    let token = fs::read_to_string(token_path).unwrap();
+    let client_token = dir.path().join("machine-token");
+    assert!(
+        run(
+            dir.path(),
+            &[
+                "token",
+                "rotate",
+                "--label",
+                "fixture",
+                "--machine-id",
+                "fixture",
+                "--out",
+                client_token.to_str().unwrap()
+            ]
+        )
+        .status
+        .success()
+    );
+    let token = fs::read_to_string(client_token).unwrap();
 
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
@@ -1257,5 +1275,29 @@ async fn serve_selects_postgres_and_routes_ingest_search_and_status() {
         .await
         .unwrap();
     assert_eq!(status["storage"], "postgres");
+    let takeover = run(
+        dir.path(),
+        &[
+            "vault",
+            "takeover",
+            "--vault",
+            &fixture,
+            "--machine",
+            "other",
+            "--endpoint",
+            &base,
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        takeover.status.success(),
+        "{}",
+        String::from_utf8_lossy(&takeover.stderr)
+    );
+    let audit: Value = serde_json::from_slice(&takeover.stdout).unwrap();
+    assert_eq!(audit["previousMachineId"], "fixture");
+    assert_eq!(audit["machineId"], "other");
     assert!(!dir.path().join("server.db").exists());
 }
