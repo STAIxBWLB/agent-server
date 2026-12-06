@@ -578,7 +578,7 @@ impl StorageBackend for SqliteStorageBackend {
                     THEN 'transient' ELSE error_class END,
                 state = CASE WHEN state IN ('queued', 'failed') AND attempts >= ?1
                     THEN 'dead_letter' ELSE state END
-             WHERE kind IN (?2, ?3) AND (max_attempts > ?1
+             WHERE kind IN (?2, ?3) AND ((max_attempts > ?1 AND attempts < ?1)
                 OR (state IN ('queued', 'failed') AND attempts >= ?1)
                 OR (state = 'dead_letter' AND error_class IS NULL AND enrichment_error_class IS NULL))",
             params![

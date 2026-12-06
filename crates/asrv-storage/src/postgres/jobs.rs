@@ -46,7 +46,7 @@ pub(super) fn lease(
     let ceiling = i64::from(crate::MAX_TOTAL_ATTEMPTS);
     tx.execute(
         "WITH stale AS (
-            SELECT id FROM jobs WHERE kind IN ('vmem_enrich','amem_hygiene') AND (max_attempts>$1
+            SELECT id FROM jobs WHERE kind IN ('vmem_enrich','amem_hygiene') AND ((max_attempts>$1 AND attempts<$1)
               OR (state IN ('queued','failed') AND attempts>=$1)
               OR (state='dead_letter' AND error_class IS NULL))
             ORDER BY id FOR UPDATE SKIP LOCKED
@@ -69,7 +69,9 @@ pub(super) fn lease(
                           WHEN kind='vmem_enrich' AND attempts>0 THEN 2 ELSE 1 END,available_at,id
             LIMIT 1 FOR UPDATE SKIP LOCKED
          )
-         UPDATE jobs j SET state='leased',attempts=attempts+1,leased_until=$2
+         UPDATE jobs j SET state='leased',attempts=attempts+1,leased_until=$2,
+           max_attempts=CASE WHEN kind IN ('vmem_enrich','amem_hygiene')
+             THEN GREATEST(attempts+1,LEAST(max_attempts,$5)) ELSE max_attempts END
          FROM next WHERE j.id=next.id RETURNING j.id,j.kind,j.attempts",
         &[&now, &expires, &allow_vmem, &allow_hygiene, &ceiling],
     )?;

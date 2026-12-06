@@ -697,6 +697,48 @@ pub fn clamps_enrichment_budgets_persisted_by_older_versions(factory: Factory) {
     assert_eq!(dead[0].attempts, asrv_storage::MAX_TOTAL_ATTEMPTS);
 }
 
+pub fn dead_letters_an_expired_legacy_lease_at_the_ceiling(factory: Factory) {
+    let data = tempdir().unwrap();
+    let storage = factory(&data);
+    storage
+        .enqueue_job(
+            NewJob {
+                dedupe_key: "legacy-crash",
+                kind: asrv_storage::VMEM_ENRICH,
+                max_attempts: 90,
+            },
+            0,
+        )
+        .unwrap();
+    let mut now = 0;
+    for _ in 1..asrv_storage::MAX_TOTAL_ATTEMPTS {
+        now += 1000;
+        let lease = storage
+            .lease_configured_job(now, LEASE, true, false)
+            .unwrap()
+            .unwrap();
+        storage
+            .fail_job(&lease, now, JobErrorClass::Transient)
+            .unwrap();
+    }
+    now += 1000;
+    let last = storage
+        .lease_configured_job(now, LEASE, true, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(last.attempt, asrv_storage::MAX_TOTAL_ATTEMPTS);
+    now += 1000;
+    assert!(
+        storage
+            .lease_configured_job(now, LEASE, true, false)
+            .unwrap()
+            .is_none()
+    );
+    let dead = storage.list_dead_letter_jobs(5).unwrap();
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].error, JobErrorClass::LeaseExpired);
+}
+
 pub fn extending_a_lease_never_shortens_it(factory: Factory) {
     let data = tempdir().unwrap();
     let storage = factory(&data);
