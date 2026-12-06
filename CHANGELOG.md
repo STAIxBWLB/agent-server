@@ -5,7 +5,7 @@
 ## 0.3.0
 
 - Store data in PostgreSQL 17 with pgvector as an alternative to SQLite. Select it with `storage.driver` and `storage.url` (or `ASRV_STORAGE_URL` and an optional password file), with certificate- and hostname-verified TLS for remote servers. Server images include the PostgreSQL driver and Compose adds a `pg` profile; CLI release archives keep the default SQLite build.
-- Move an existing SQLite archive to an empty PostgreSQL database with `asrv storage migrate` in the PostgreSQL-enabled image, which verifies table counts, SHA-256 manifests and vectors in one transaction. `asrv index rebuild` and `asrv index switch` run on the selected driver.
+- Move an existing SQLite archive to an empty PostgreSQL database with `asrv storage migrate` in the PostgreSQL-enabled image. The source must be at SQLite schema 13: back up a 0.2.0 archive and start 0.3.0 on the SQLite driver once before cutover. The command verifies table counts, SHA-256 manifests and vectors in one transaction. `asrv index rebuild` and `asrv index switch` run on the selected driver.
 - Match Korean, Chinese and Japanese text in lexical search on both backends with NFC-normalized CJK bigrams. Latin-only queries keep their existing scores and order.
 - Each vault has one owning machine. Vmem pushes, manifest removals and machine-scoped deletes require the owning machine key, and `asrv vault takeover` records an owner-authorized change of machine. Migration quarantines vaults that several machines already wrote, and keeps their reads.
 - Vmem pushes now require a machine bearer key. Create one with `asrv token rotate --machine-id MACHINE --label LABEL --out FILE`, then use that token file with `asrv push`.
