@@ -1,6 +1,6 @@
 //! SQLite primitives for local and server indexes.
 
-mod cjk;
+pub mod cjk;
 pub use cjk::CJK_LEXICAL_SCHEMA;
 
 mod backup;

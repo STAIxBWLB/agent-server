@@ -379,14 +379,32 @@ impl<'a> HybridIndex<'a> {
              ORDER BY (f.rowid IN (SELECT rowid FROM fts_items WHERE fts_items MATCH ?7)) DESC,
                score DESC, f.kind, f.scope_id, f.item_id LIMIT ?5",
         )?;
+        let grams = terms
+            .runs
+            .iter()
+            .map(|run| {
+                let mut phrase = String::from("\"");
+                crate::cjk::append_bigrams(&mut phrase, run);
+                phrase.push('"');
+                phrase
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let quoted = |terms: &[String]| {
+            terms
+                .iter()
+                .map(|term| crate::cjk::quote(term))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        };
         let mut rows = stmt.query(params![
-            terms.runs.join(" AND "),
+            grams,
             filter.scope.map(ItemScope::sql),
             filter.project_id,
             filter.vault_id,
             i64::try_from(limit).unwrap_or(i64::MAX),
-            terms.tokens.join(" AND "),
-            terms.exact_runs.join(" AND "),
+            quoted(&terms.tokens),
+            quoted(&terms.runs),
         ])?;
         let mut hits = Vec::new();
         while let Some(row) = rows.next()? {

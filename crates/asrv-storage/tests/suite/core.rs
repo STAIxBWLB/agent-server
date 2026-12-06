@@ -583,3 +583,78 @@ pub fn rejects_blank_ingest_attribution(factory: Factory) {
             .is_empty()
     );
 }
+
+pub fn cjk_search_preserves_runs_and_latin_ranking(factory: Factory) {
+    use asrv_storage::{
+        IndexDelete, IndexItem, ItemKey, ItemScope, PrivacyTier, ProposalTarget, SearchFilter,
+    };
+
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let write = |id: &str, body: &str, sha: &str| {
+        storage
+            .upsert_items(&[IndexItem {
+                key: &ItemKey {
+                    scope: ItemScope::Vmem,
+                    scope_id: "vault".into(),
+                    item_id: id.into(),
+                },
+                machine_id: "fixture",
+                session_id: None,
+                content_sha256: sha,
+                body,
+                privacy_tier: PrivacyTier::Standard,
+            }])
+            .unwrap();
+    };
+    let search = |query| {
+        storage
+            .lexical_search(query, SearchFilter::default(), 10)
+            .unwrap()
+    };
+    let ids = |query| {
+        search(query)
+            .into_iter()
+            .map(|hit| hit.key.item_id)
+            .collect::<Vec<_>>()
+    };
+    let first = "a".repeat(64);
+    let second = "b".repeat(64);
+    write("a-inflected", "archive archive 사업단은 보고서", &first);
+    write("b-exact", "archive 사업단", &first);
+    write("c-separated", "archive 사업 업단", &first);
+    write("d-repeated", &format!("{}나", "가".repeat(301)), &first);
+
+    assert_eq!(ids("사업단"), ["b-exact", "a-inflected"]);
+    assert_eq!(ids("사업단 archive"), ["b-exact", "a-inflected"]);
+    assert!(ids("사업단 absent").is_empty());
+    assert_eq!(ids("사업단 보고서"), ["a-inflected"]);
+    assert_eq!(ids("가가나"), ["d-repeated"]);
+    // Both individual grams occur in c-separated, but the complete run does not.
+    assert!(ids("사업 업단").contains(&"c-separated".to_owned()));
+    assert!(!ids("사업단").contains(&"c-separated".to_owned()));
+
+    let latin = |query| {
+        search(query)
+            .into_iter()
+            .map(|hit| (hit.key, hit.score.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    let baseline = latin("archive");
+    assert_eq!(baseline[0].0.item_id, "a-inflected");
+    write("b-exact", "archive 신규", &second);
+    assert_eq!(latin("archive"), baseline);
+    assert_eq!(ids("사업단"), ["a-inflected"]);
+    assert_eq!(ids("신규"), ["b-exact"]);
+    assert_eq!(
+        storage
+            .delete_indexed(&IndexDelete {
+                target: ProposalTarget::Vmem,
+                scope: "vault".into(),
+                item_id: Some("a-inflected".into()),
+            })
+            .unwrap(),
+        1
+    );
+    assert!(ids("사업단").is_empty());
+}
