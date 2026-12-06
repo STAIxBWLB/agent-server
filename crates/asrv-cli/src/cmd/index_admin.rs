@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use asrv_server::stage_embedding;
-use asrv_storage::{EmbeddingProgress, EmbeddingSwitchError, SqliteStorageBackend, StorageBackend};
+use asrv_server::{ServerError, stage_embedding, switch_embedding};
+use asrv_storage::EmbeddingProgress;
 use clap::Subcommand;
 use serde_json::json;
 
@@ -23,30 +23,23 @@ pub enum IndexCommand {
     },
 }
 
-pub fn run(cli: &Cli, command: &IndexCommand, data_dir: &Path) -> Result<(), Failure> {
-    asrv_server::require_sqlite_storage(data_dir).map_err(|error| {
-        Failure::new(
-            "could not administer the SQLite index",
-            error.to_string(),
-            if matches!(error, asrv_server::ServerError::SqliteFileRequired) {
-                "Choose a SQLite data directory for this command."
-            } else {
-                "Check the data directory and its storage configuration."
-            },
-        )
-    })?;
+pub async fn run(cli: &Cli, command: &IndexCommand, data_dir: &Path) -> Result<(), Failure> {
+    let data_dir = data_dir.to_path_buf();
     match command {
         IndexCommand::Rebuild { provider } => {
+            let provider = provider.clone();
             let (namespace, job_id, progress) =
-                stage_embedding(data_dir, provider).map_err(|error| {
-                    Failure::new(
-                        "could not queue the embedding rebuild",
-                        error.to_string(),
-                        error
-                            .schema_upgrade_hint()
-                            .unwrap_or("Check config.json and the data directory."),
-                    )
-                })?;
+                storage_operation(move || stage_embedding(&data_dir, &provider))
+                    .await
+                    .map_err(|error| {
+                        Failure::new(
+                            "could not queue the embedding rebuild",
+                            error.to_string(),
+                            error
+                                .schema_upgrade_hint()
+                                .unwrap_or("Check config.json and the data directory."),
+                        )
+                    })?;
             report_progress(
                 cli,
                 "Embedding rebuild queued",
@@ -56,28 +49,20 @@ pub fn run(cli: &Cli, command: &IndexCommand, data_dir: &Path) -> Result<(), Fai
             )
         }
         IndexCommand::Switch { namespace, .. } => {
-            if !data_dir.join("server.db").is_file() {
-                return Err(Failure::new(
-                    "could not switch the embedding namespace",
-                    "the data directory has no server database",
-                    "Check --data-dir or start asrv serve first.",
-                ));
-            }
-            let progress = SqliteStorageBackend::open(data_dir)
-                .and_then(|storage| storage.switch_embedding(namespace))
+            let namespace_id = namespace.clone();
+            let progress = storage_operation(move || switch_embedding(&data_dir, &namespace_id))
+                .await
                 .map_err(|error| {
+                    let next = match &error {
+                        ServerError::EmbeddingSwitchCause(refusal) => refusal.next,
+                        _ => error.schema_upgrade_hint().unwrap_or(
+                            "Check the data directory and the selected storage configuration.",
+                        ),
+                    };
                     Failure::new(
                         "could not switch the embedding namespace",
                         error.to_string(),
-                        error
-                            .downcast_ref::<asrv_storage::SchemaTooNew>()
-                            .map(|_| asrv_storage::SchemaTooNew::NEXT)
-                            .or_else(|| {
-                                error
-                                    .downcast_ref::<EmbeddingSwitchError>()
-                                    .map(|refusal| refusal.next)
-                            })
-                            .unwrap_or("Check the data directory and storage permissions."),
+                        next,
                     )
                 })?;
             report_progress(
@@ -89,6 +74,14 @@ pub fn run(cli: &Cli, command: &IndexCommand, data_dir: &Path) -> Result<(), Fai
             )
         }
     }
+}
+
+async fn storage_operation<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, ServerError> + Send + 'static,
+) -> Result<T, ServerError> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|_| ServerError::Storage)?
 }
 
 fn report_progress(

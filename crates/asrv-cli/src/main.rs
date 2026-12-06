@@ -128,7 +128,7 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
         Command::Storage { command } => storage_migrate::run(cli, command),
         Command::Vault { command } => vault::run(cli, command).await,
         Command::VmemSync(command) => vmem_sync::run(command).await,
-        Command::Index { command, data_dir } => index_admin::run(cli, command, data_dir),
+        Command::Index { command, data_dir } => index_admin::run(cli, command, data_dir).await,
         Command::Serve {
             host,
             port,
