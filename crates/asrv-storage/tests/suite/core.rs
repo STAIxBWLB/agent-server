@@ -377,3 +377,209 @@ pub fn put_vectors_keeps_namespaces_separate(factory: Factory) {
         assert!((hits[0].score - 1.0).abs() <= 1e-6);
     }
 }
+
+pub fn amem_dedupe_preserves_attribution_and_fences_tier_changes(factory: Factory) {
+    use asrv_storage::{
+        EmbeddingNamespace, EmbeddingStage, IndexError, IndexItem, ItemKey, ItemScope, ItemVector,
+        PrivacyTier, SearchFilter,
+    };
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let key = ItemKey {
+        scope: ItemScope::Amem,
+        scope_id: "fixture".into(),
+        item_id: "a".repeat(32),
+    };
+    let sha = "b".repeat(64);
+    let item = |machine_id, privacy_tier| IndexItem {
+        key: &key,
+        machine_id,
+        session_id: Some("fixture-session"),
+        content_sha256: &sha,
+        body: "fixture private evidence",
+        privacy_tier,
+    };
+    assert_eq!(
+        storage
+            .ingest_amem(&[item("fixture", PrivacyTier::Standard)], 100)
+            .unwrap()
+            .uploaded,
+        1
+    );
+    assert_eq!(
+        storage
+            .ingest_amem(&[item("fixture", PrivacyTier::Standard)], 101)
+            .unwrap()
+            .deduped,
+        1
+    );
+    let error = storage
+        .ingest_amem(&[item("different", PrivacyTier::Standard)], 102)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error.downcast_ref::<IndexError>(), Some(IndexError::Conflict(found)) if found==&key)
+    );
+    let namespace = EmbeddingNamespace {
+        model: "emb-fixture",
+        version: "1",
+        dimensions: 2,
+    };
+    storage
+        .put_vectors(
+            &namespace,
+            &[ItemVector {
+                key: &key,
+                expected_sha256: &sha,
+                values: &[1.0, 0.0],
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        storage
+            .vector_search(&namespace, &[1.0, 0.0], SearchFilter::default(), 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        storage
+            .ingest_amem(&[item("fixture", PrivacyTier::Private)], 103)
+            .unwrap()
+            .uploaded,
+        1
+    );
+    assert!(
+        storage
+            .vector_search(&namespace, &[1.0, 0.0], SearchFilter::default(), 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        storage
+            .ingest_amem(&[item("fixture", PrivacyTier::Standard)], 104)
+            .is_err()
+    );
+    let stage = EmbeddingStage::new("fixture".into(), &namespace, false);
+    storage.stage_embedding(&stage, 105).unwrap();
+    let candidates = storage.embedding_candidates(&stage, 10).unwrap();
+    let [candidate] = candidates.as_slice() else {
+        panic!("expected the tightened item");
+    };
+    assert_eq!(candidate.key, key);
+    assert_eq!(candidate.privacy_tier, PrivacyTier::Private);
+    assert!(candidate.body.is_empty());
+}
+
+pub fn ingests_large_bodies_and_preserves_embedding_input(factory: Factory) {
+    use std::fmt::Write;
+
+    use asrv_storage::{
+        EmbeddingNamespace, EmbeddingStage, IndexItem, ItemKey, ItemScope, PrivacyTier,
+        SearchFilter, VmemIngest,
+    };
+
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let key = ItemKey {
+        scope: ItemScope::Vmem,
+        scope_id: "vault".into(),
+        item_id: "large".into(),
+    };
+    let sha = "b".repeat(64);
+    // Distinct lexemes exceed the PostgreSQL tsvector budget without a prefix
+    // bound. Repeating a single token would not exercise that failure.
+    let mut body = "fixturelead ".to_owned();
+    for index in 0..90_000 {
+        write!(body, "uniquelexeme{index:08} ").unwrap();
+    }
+    body.push_str("fixturetail");
+    assert!(body.len() > 1024 * 1024);
+    let items = [IndexItem {
+        key: &key,
+        machine_id: "fixture",
+        session_id: None,
+        content_sha256: &sha,
+        body: &body,
+        privacy_tier: PrivacyTier::Standard,
+    }];
+    let report = storage
+        .ingest_vmem(
+            VmemIngest {
+                machine_id: "fixture",
+                vault_id: "vault",
+                revision: 1,
+                fingerprint: [1; 32],
+                items: &items,
+                manifest: None,
+                remove: &[],
+            },
+            100,
+        )
+        .unwrap();
+    assert_eq!(report.uploaded, 1);
+    let lexical = storage
+        .lexical_search("fixturelead", SearchFilter::default(), 10)
+        .unwrap();
+    assert_eq!(lexical.len(), 1);
+    assert_eq!(lexical[0].key, key);
+    let namespace = EmbeddingNamespace {
+        model: "emb-fixture",
+        version: "1",
+        dimensions: 2,
+    };
+    let stage = EmbeddingStage::new("fixture".into(), &namespace, true);
+    storage.stage_embedding(&stage, 101).unwrap();
+    let candidates = storage.embedding_candidates(&stage, 10).unwrap();
+    let [candidate] = candidates.as_slice() else {
+        panic!("expected large indexed item");
+    };
+    assert_eq!(candidate.body, body);
+    assert_eq!(candidate.content_sha256, sha);
+}
+
+pub fn rejects_blank_ingest_attribution(factory: Factory) {
+    use asrv_storage::{IndexError, IndexItem, ItemKey, ItemScope, PrivacyTier, SearchFilter};
+
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let sha = "b".repeat(64);
+    for (scope_id, item_id, machine_id) in [
+        ("fixture", " \t", "machine"),
+        (" \n", "entry", "machine"),
+        ("fixture", "entry", " \t"),
+    ] {
+        let key = ItemKey {
+            scope: ItemScope::Amem,
+            scope_id: scope_id.into(),
+            item_id: item_id.into(),
+        };
+        let error = storage
+            .ingest_amem(
+                &[IndexItem {
+                    key: &key,
+                    machine_id,
+                    session_id: Some("fixture-session"),
+                    content_sha256: &sha,
+                    body: "fixture",
+                    privacy_tier: PrivacyTier::Standard,
+                }],
+                100,
+            )
+            .err()
+            .expect("blank attribution must be refused");
+        assert!(matches!(
+            error.downcast_ref::<IndexError>(),
+            Some(IndexError::Invalid(
+                "scope, item, and machine IDs are required"
+            ))
+        ));
+    }
+    assert_eq!(storage.stats().unwrap().machine_count, 0);
+    assert!(
+        storage
+            .lexical_search("fixture", SearchFilter::default(), 10)
+            .unwrap()
+            .is_empty()
+    );
+}

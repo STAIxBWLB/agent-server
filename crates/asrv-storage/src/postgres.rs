@@ -1,0 +1,511 @@
+//! Synchronous pooled PostgreSQL storage. Invoke this backend on blocking threads.
+
+use std::{io, path::Path, time::Duration};
+
+use ::postgres::{Client, Config, NoTls, Transaction};
+use r2d2::{Pool, PooledConnection};
+use r2d2_postgres::PostgresConnectionManager;
+
+use crate::*;
+
+mod embedding;
+mod ingest;
+mod jobs;
+mod search;
+
+const MIGRATIONS: &[&str] = &[include_str!("postgres/schema.sql")];
+type Manager = PostgresConnectionManager<NoTls>;
+
+#[derive(Debug)]
+pub enum StorageError {
+    PostgresUnsupported(&'static str),
+    PostgresDimensions,
+    PostgresSchemaTooNew { found: i32, supported: i32 },
+}
+
+impl std::fmt::Display for StorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PostgresUnsupported(operation) => write!(f,
+                "{operation} is not yet supported on postgres. Use the sqlite storage driver."),
+            Self::PostgresDimensions => f.write_str("PostgreSQL supports at most 16000 embedding dimensions. Choose a smaller embedding model or use the sqlite driver."),
+            Self::PostgresSchemaTooNew { found, supported } => write!(f,
+                "PostgreSQL schema {found} is newer than supported schema {supported}. Upgrade asrv before opening this schema."),
+        }
+    }
+}
+impl Error for StorageError {}
+
+pub struct PostgresStorageBackend {
+    pool: Pool<Manager>,
+    schema: String,
+}
+
+impl PostgresStorageBackend {
+    pub fn connect(url: &str, schema: &str) -> Result<Self> {
+        if schema.is_empty()
+            || schema.len() > 63
+            || !schema.as_bytes()[0].is_ascii_lowercase()
+            || !schema
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+            || matches!(schema, "public" | "information_schema")
+            || schema.starts_with("pg_")
+        {
+            return Err(io::Error::other(
+                "Invalid PostgreSQL schema name. Choose a dedicated lowercase storage schema.",
+            )
+            .into());
+        }
+        let mut config: Config = url.parse()?;
+        config.connect_timeout(Duration::from_secs(5));
+        config.options(&format!("-c search_path=\"{schema}\",public"));
+        let mut client = config.connect(NoTls)?;
+        let mut tx = client.transaction()?;
+        // Extension installation and version inspection must be serialized across initializers.
+        tx.query_one("SELECT pg_advisory_xact_lock(137817231)", &[])?;
+        tx.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\""))?;
+        tx.batch_execute(&format!(
+            "CREATE TABLE IF NOT EXISTS \"{schema}\".schema_version (version integer NOT NULL)"
+        ))?;
+        let version_sql = format!("SELECT version FROM \"{schema}\".schema_version");
+        let version: i32 = tx.query_opt(&version_sql, &[])?.map_or(0, |row| row.get(0));
+        let supported = MIGRATIONS.len() as i32;
+        if version > supported {
+            return Err(StorageError::PostgresSchemaTooNew {
+                found: version,
+                supported,
+            }
+            .into());
+        }
+        if version < 0 {
+            return Err(io::Error::other(
+                "Invalid PostgreSQL schema version. Restore a verified database backup.",
+            )
+            .into());
+        }
+        tx.batch_execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")?;
+        for (index, migration) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+            tx.batch_execute(migration)?;
+            tx.execute(&format!("DELETE FROM \"{schema}\".schema_version"), &[])?;
+            tx.execute(
+                &format!("INSERT INTO \"{schema}\".schema_version VALUES ($1)"),
+                &[&((index + 1) as i32)],
+            )?;
+        }
+        tx.commit()?;
+        drop(client);
+        let pool = Pool::builder()
+            .max_size(8)
+            .min_idle(Some(0))
+            .connection_timeout(Duration::from_secs(5))
+            .build(PostgresConnectionManager::new(config, NoTls))?;
+        Ok(Self {
+            pool,
+            schema: schema.into(),
+        })
+    }
+
+    fn client(&self) -> Result<PooledConnection<Manager>> {
+        Ok(self.pool.get()?)
+    }
+
+    fn write<T>(&self, operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut client = self.client()?;
+        let mut tx = client.transaction()?;
+        tx.query_one("SELECT singleton FROM index_writer FOR UPDATE", &[])?;
+        let value = operation(&mut tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+}
+
+fn unsupported<T>(operation: &'static str) -> Result<T> {
+    Err(StorageError::PostgresUnsupported(operation).into())
+}
+
+fn kind(scope: ItemScope) -> &'static str {
+    match scope {
+        ItemScope::Amem => "amem",
+        ItemScope::Vmem => "vmem",
+    }
+}
+fn scope(value: &str) -> Result<ItemScope> {
+    match value {
+        "amem" => Ok(ItemScope::Amem),
+        "vmem" => Ok(ItemScope::Vmem),
+        _ => Err(IndexError::Corrupt("unknown item scope").into()),
+    }
+}
+fn tier(value: PrivacyTier) -> &'static str {
+    match value {
+        PrivacyTier::Standard => "standard",
+        PrivacyTier::Private => "private",
+        PrivacyTier::Pii => "pii",
+    }
+}
+fn privacy(value: &str) -> Result<PrivacyTier> {
+    match value {
+        "standard" => Ok(PrivacyTier::Standard),
+        "private" => Ok(PrivacyTier::Private),
+        "pii" => Ok(PrivacyTier::Pii),
+        _ => Err(IndexError::Corrupt("unknown item privacy").into()),
+    }
+}
+
+fn invalid(message: &'static str) -> Box<dyn Error + Send + Sync> {
+    IndexError::Invalid(message).into()
+}
+
+impl StorageBackend for PostgresStorageBackend {
+    fn open(_data_dir: &Path) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        unsupported("open by local data directory")
+    }
+
+    fn close(self) -> Result<()>
+    where
+        Self: Sized,
+    {
+        drop(self);
+        Ok(())
+    }
+
+    fn ping(&self) -> Result<u32> {
+        Ok(u32::try_from(
+            self.client()?
+                .query_one("SELECT version FROM schema_version", &[])?
+                .get::<_, i32>(0),
+        )?)
+    }
+
+    fn stats(&self) -> Result<Stats> {
+        let mut db = self.client()?;
+        let r=db.query_one(
+            "SELECT (SELECT version FROM schema_version),(SELECT count(*) FROM machines),
+             coalesce((SELECT sum(pg_total_relation_size(c.oid))::bigint FROM pg_class c
+               JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='r'),0),
+             count(*) FILTER(WHERE state='queued'),count(*) FILTER(WHERE state='leased'),
+             count(*) FILTER(WHERE state='failed'),count(*) FILTER(WHERE state='dead_letter') FROM jobs",
+             &[&self.schema],
+        )?;
+        Ok(Stats {
+            schema_version: u32::try_from(r.get::<_, i32>(0))?,
+            machine_count: u64::try_from(r.get::<_, i64>(1))?,
+            storage_size_bytes: u64::try_from(r.get::<_, i64>(2))?,
+            jobs: JobCounts {
+                queued: u64::try_from(r.get::<_, i64>(3))?,
+                leased: u64::try_from(r.get::<_, i64>(4))?,
+                failed: u64::try_from(r.get::<_, i64>(5))?,
+                dead_letter: u64::try_from(r.get::<_, i64>(6))?,
+            },
+        })
+    }
+
+    fn backup(&self, _destination: &Path) -> Result<()> {
+        unsupported("backup")
+    }
+
+    fn upsert_lineage_edge(&self, _edge: &LineageEdge) -> Result<()> {
+        unsupported("upsert_lineage_edge")
+    }
+
+    fn delete_lineage_edge(&self, _edge: &LineageEdge) -> Result<()> {
+        unsupported("delete_lineage_edge")
+    }
+
+    fn lineage(
+        &self,
+        _reference: &str,
+        _groups: &[std::collections::BTreeSet<LineageScope>],
+        _extra: &[LineageScope],
+    ) -> Result<LineageLookup> {
+        unsupported("lineage")
+    }
+
+    fn record_llm_usage(&self, _entry: &LlmUsage) -> Result<()> {
+        unsupported("record_llm_usage")
+    }
+
+    fn llm_usage_for_job(&self, _job_id: i64) -> Result<Vec<LlmUsage>> {
+        unsupported("llm_usage_for_job")
+    }
+
+    fn insert_proposal(&self, _proposal: &NewProposal) -> Result<i64> {
+        unsupported("insert_proposal")
+    }
+
+    fn list_proposals(&self, _query: &ProposalQuery) -> Result<ProposalPage> {
+        unsupported("list_proposals")
+    }
+
+    fn ack_proposal(&self, _id: i64, _ack: &ProposalAck) -> Result<Proposal> {
+        unsupported("ack_proposal")
+    }
+
+    fn queue_vmem_enrichment(&self, _recipe: &VmemEnrichmentRecipe<'_>, _now: i64) -> Result<()> {
+        unsupported("queue_vmem_enrichment")
+    }
+
+    fn vmem_enrichment_input(
+        &self,
+        _lease: &JobLease,
+        _now: i64,
+    ) -> Result<Option<VmemEnrichmentInput>> {
+        unsupported("vmem_enrichment_input")
+    }
+
+    fn vmem_current_hash(&self, vault: &str, stem: &str) -> Result<Option<String>> {
+        Ok(self
+            .client()?
+            .query_opt(
+                "SELECT content_sha256 FROM items WHERE kind='vmem' AND scope_id=$1 AND item_id=$2",
+                &[&vault, &stem],
+            )?
+            .map(|r| r.get(0)))
+    }
+
+    fn finish_vmem_enrichment(
+        &self,
+        _lease: &JobLease,
+        _drafts: &[NewProposal],
+        _now: i64,
+    ) -> Result<()> {
+        unsupported("finish_vmem_enrichment")
+    }
+
+    fn delete_indexed(&self, _request: &IndexDelete) -> Result<usize> {
+        unsupported("delete_indexed")
+    }
+
+    fn rescreen_indexed(&self, _policy: &asrv_index::ScreenPolicy) -> Result<RescreenReport> {
+        unsupported("rescreen_indexed")
+    }
+
+    fn begin_amem_reconcile(&self, _machine: &str, _project: &str) -> Result<i64> {
+        unsupported("begin_amem_reconcile")
+    }
+
+    fn reconcile_amem(&self, _manifest: &AmemReconcile) -> Result<usize> {
+        unsupported("reconcile_amem")
+    }
+
+    fn ingest_amem_with_times(
+        &self,
+        items: &[IndexItem<'_>],
+        authored: &[&str],
+        now: i64,
+    ) -> Result<IngestReport> {
+        self.write(|tx| ingest::amem(tx, items, authored, now))
+    }
+
+    fn scan_amem_hygiene(&self, _recipe: &str, _after: i64, _now: i64) -> Result<HygieneScan> {
+        unsupported("scan_amem_hygiene")
+    }
+
+    fn amem_hygiene_input(&self, _lease: &JobLease, _now: i64) -> Result<Option<HygienePair>> {
+        unsupported("amem_hygiene_input")
+    }
+
+    fn finish_amem_hygiene(
+        &self,
+        _lease: &JobLease,
+        _drafts: &[NewProposal],
+        _now: i64,
+    ) -> Result<()> {
+        unsupported("finish_amem_hygiene")
+    }
+
+    fn ingest_vmem(&self, batch: VmemIngest<'_>, now: i64) -> Result<IngestReport> {
+        self.write(|tx| ingest::vmem(tx, batch, now))
+    }
+
+    fn ingest_cursors(&self, machine_id: &str) -> Result<Vec<IngestCursor>> {
+        ingest::cursors(&mut *self.client()?, machine_id)
+    }
+
+    fn vmem_hashes(&self, vault_id: &str) -> Result<Vec<(String, String)>> {
+        Ok(self.client()?.query("SELECT item_id,content_sha256 FROM items WHERE kind='vmem' AND scope_id=$1 ORDER BY item_id COLLATE \"C\"",&[&vault_id])?
+            .into_iter().map(|r| (r.get(0),r.get(1))).collect())
+    }
+
+    fn enrichment_delta(
+        &self,
+        vault: &str,
+        namespace: &str,
+        since: i64,
+        limit: u32,
+    ) -> Result<Vec<VectorDelta>> {
+        search::delta(&mut *self.client()?, vault, namespace, since, limit)
+    }
+
+    fn search_details(&self, key: &ItemKey, hash: &str) -> Result<Option<SearchDetails>> {
+        search::details(&mut *self.client()?, key, hash)
+    }
+
+    fn active_embedding_stage(&self) -> Result<Option<EmbeddingStage>> {
+        embedding::active_stage(&mut *self.client()?)
+    }
+
+    fn upsert_items(&self, items: &[IndexItem<'_>]) -> Result<()> {
+        self.write(|tx| ingest::upsert(tx, items))
+    }
+
+    fn put_vectors(
+        &self,
+        namespace: &EmbeddingNamespace<'_>,
+        vectors: &[ItemVector<'_>],
+    ) -> Result<PutReport> {
+        self.write(|tx| search::put(tx, namespace, vectors))
+    }
+
+    fn lexical_search(
+        &self,
+        query: &str,
+        filter: SearchFilter<'_>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        search::lexical(&mut *self.client()?, query, filter, limit)
+    }
+
+    fn vector_search(
+        &self,
+        namespace: &EmbeddingNamespace<'_>,
+        query: &[f32],
+        filter: SearchFilter<'_>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        search::vector(&mut *self.client()?, namespace, query, filter, limit)
+    }
+
+    fn stage_embedding(&self, stage: &EmbeddingStage, now: i64) -> Result<i64> {
+        self.write(|tx| embedding::stage(tx, stage, now))
+    }
+
+    fn embedding_stage(&self, job_id: i64) -> Result<Option<EmbeddingStage>> {
+        embedding::load(&mut *self.client()?, job_id)
+    }
+
+    fn embedding_candidates(
+        &self,
+        stage: &EmbeddingStage,
+        limit: u32,
+    ) -> Result<Vec<EmbeddingCandidate>> {
+        embedding::candidates(&mut *self.client()?, stage, limit)
+    }
+
+    fn finish_embedding_batch(
+        &self,
+        lease: &JobLease,
+        namespace: &EmbeddingNamespace<'_>,
+        results: &[EmbeddingResult<'_>],
+        now: i64,
+    ) -> Result<()> {
+        self.write(|tx| embedding::finish(tx, lease, namespace, results, now))
+    }
+
+    fn embedding_progress(&self, namespace_id: &str) -> Result<EmbeddingProgress> {
+        embedding::progress(&mut *self.client()?, namespace_id)
+    }
+
+    fn switch_embedding(&self, namespace_id: &str) -> Result<EmbeddingProgress> {
+        self.write(|tx| embedding::switch(tx, namespace_id))
+    }
+
+    fn active_embedding_namespace(&self) -> Result<Option<String>> {
+        Ok(self
+            .active_embedding_stage()?
+            .map(|stage| stage.namespace_id))
+    }
+
+    fn upsert_machine(&self, meta: MachineMeta<'_>) -> Result<()> {
+        ingest::machine(&mut *self.client()?, meta.machine_id, meta.last_seen_at)
+    }
+
+    fn get_cursor(&self, machine_id: &str, stream: &str, scope_id: &str) -> Result<Option<u64>> {
+        ingest::cursor(&mut *self.client()?, machine_id, stream, scope_id)
+    }
+
+    fn advance_cursor(
+        &self,
+        machine_id: &str,
+        stream: &str,
+        scope_id: &str,
+        cursor: u64,
+    ) -> Result<()> {
+        ingest::advance(
+            &mut *self.client()?,
+            machine_id,
+            stream,
+            scope_id,
+            &cursor.to_be_bytes(),
+        )
+    }
+
+    fn enqueue_job(&self, job: NewJob<'_>, now: i64) -> Result<i64> {
+        jobs::enqueue(&mut *self.client()?, job, now)
+    }
+
+    fn lease_configured_job(
+        &self,
+        now: i64,
+        lease_for: Duration,
+        allow_vmem: bool,
+        allow_hygiene: bool,
+    ) -> Result<Option<JobLease>> {
+        jobs::lease(
+            &mut *self.client()?,
+            now,
+            lease_for,
+            allow_vmem,
+            allow_hygiene,
+        )
+    }
+
+    fn complete_job(&self, lease: &JobLease, now: i64) -> Result<bool> {
+        jobs::complete(&mut *self.client()?, lease, now)
+    }
+
+    fn fail_job(&self, lease: &JobLease, now: i64, error: JobErrorClass) -> Result<bool> {
+        jobs::fail(&mut *self.client()?, lease, now, error)
+    }
+
+    fn list_dead_letter_jobs(&self, limit: u32) -> Result<Vec<DeadLetter>> {
+        jobs::dead(&mut *self.client()?, limit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn refuses_a_newer_postgres_schema() {
+        let Ok(url) = std::env::var("ASRV_TEST_PG_URL") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(dir.path().as_os_str().as_encoded_bytes())
+        );
+        let schema = format!("asrv_test_{}", &hash[..24]);
+        let db = PostgresStorageBackend::connect(&url, &schema).unwrap();
+        db.client()
+            .unwrap()
+            .execute("UPDATE schema_version SET version=999", &[])
+            .unwrap();
+        let err = PostgresStorageBackend::connect(&url, &schema)
+            .err()
+            .expect("newer schema");
+        assert!(matches!(
+            err.downcast_ref::<StorageError>(),
+            Some(StorageError::PostgresSchemaTooNew { found: 999, .. })
+        ));
+        assert!(err.to_string().contains("Upgrade asrv"));
+        assert_eq!(db.ping().unwrap(), 999);
+    }
+}

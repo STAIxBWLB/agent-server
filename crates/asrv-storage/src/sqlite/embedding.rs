@@ -121,8 +121,9 @@ pub(super) fn stage(db: &mut Connection, stage: &EmbeddingStage, now: i64) -> Re
 pub(super) fn load(db: &Connection, job_id: i64) -> Result<Option<EmbeddingStage>> {
     Ok(db
         .query_row(
-            "SELECT namespace_id, provider, on_prem, upstream_model
-             FROM embedding_stages WHERE job_id = ?1",
+            "SELECT s.namespace_id, s.provider, s.on_prem, s.upstream_model, n.dimensions
+             FROM embedding_stages s LEFT JOIN embedding_namespaces n ON n.id=s.namespace_id
+             WHERE s.job_id = ?1",
             [job_id],
             |row| {
                 Ok(EmbeddingStage {
@@ -130,6 +131,9 @@ pub(super) fn load(db: &Connection, job_id: i64) -> Result<Option<EmbeddingStage
                     provider: row.get(1)?,
                     on_prem: row.get(2)?,
                     upstream_model: row.get(3)?,
+                    dimensions: row
+                        .get::<_, Option<i64>>(4)?
+                        .and_then(|value| usize::try_from(value).ok()),
                 })
             },
         )
