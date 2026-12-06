@@ -1,5 +1,6 @@
 use asrv_server::ingest::capture::{
-    CaptureExport, MAX_CAPTURE_EXPORT_BYTES, parse_export, prepare, valid_request,
+    CAPTURE_PII_LOCAL_ONLY, CaptureExport, MAX_CAPTURE_EXPORT_BYTES, parse_export, prepare,
+    valid_request,
 };
 
 use super::*;
@@ -55,7 +56,17 @@ pub(super) fn snapshot(
             "capture machine does not match the requested machine",
         ));
     }
-    let accepted = prepare(&export, policy, true).map_err(error)?;
+    let accepted = prepare(&export, policy, true).map_err(|why| {
+        if why == CAPTURE_PII_LOCAL_ONLY {
+            Failure::new(
+                "could not upload finished-session capture",
+                "session contains PII rows; PII sessions are not uploaded",
+                "Keep this session local and choose another session to upload.",
+            )
+        } else {
+            error(why)
+        }
+    })?;
     let ids = accepted
         .session
         .rows
@@ -69,4 +80,20 @@ pub(super) fn snapshot(
         (!export.rows.is_empty()).then_some(export),
         withheld.saturating_add(accepted.withheld),
     ))
+}
+
+pub(super) fn encode_upload(export: &CaptureExport) -> Result<Vec<u8>, Failure> {
+    let failure = |why| {
+        Failure::new(
+            "could not upload finished-session capture",
+            why,
+            "Inspect the local export with amem capture export KEY --session HASH --format jsonl --read-only.",
+        )
+    };
+    let bytes =
+        serde_json::to_vec(export).map_err(|_| failure("could not encode capture bundle"))?;
+    if bytes.len() > MAX_CAPTURE_EXPORT_BYTES {
+        return Err(failure("capture bundle exceeds the upload bound"));
+    }
+    Ok(bytes)
 }

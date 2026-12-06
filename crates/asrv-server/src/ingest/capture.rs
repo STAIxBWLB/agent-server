@@ -105,6 +105,8 @@ struct Authored<'a> {
     privacy_tier: ProposalPrivacyTier,
 }
 
+pub const CAPTURE_PII_LOCAL_ONLY: &str = "capture_pii_local_only";
+
 pub fn prepare(
     export: &CaptureExport,
     policy: &ScreenPolicy,
@@ -156,9 +158,11 @@ pub fn prepare(
             || time::OffsetDateTime::parse(row.at, &time::format_description::well_known::Rfc3339)
                 .is_err()
             || row.privacy_tier == ProposalPrivacyTier::Public
-            || (upstream_only && row.privacy_tier != ProposalPrivacyTier::Private)
         {
             return Err("capture_attribution_mismatch");
+        }
+        if upstream_only && row.privacy_tier == ProposalPrivacyTier::Pii {
+            return Err(CAPTURE_PII_LOCAL_ONLY);
         }
         agent = Some(raw["agent"].as_str().expect("validated agent"));
         let fields = [

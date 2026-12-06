@@ -177,10 +177,7 @@ async fn push_capture(
     let mut receipt = serde_json::json!({"uploaded": 0, "deduped": 0, "withheld": 0});
     let mut deferred = false;
     if let (Some(export), Some(client)) = (export, client) {
-        let bytes = serde_json::to_vec(&export).map_err(|_| failed("invalid capture bundle"))?;
-        if bytes.len() > asrv_storage::MAX_CAPTURE_BYTES + 1024 {
-            return Err(failed("capture bundle exceeds the upload bound"));
-        }
+        let bytes = capture::encode_upload(&export)?;
         let url = client.url("/v1/ingest/amem/capture")?;
         match client.post(url, bytes).await {
             Ok(result) => receipt = result,

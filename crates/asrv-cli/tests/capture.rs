@@ -60,7 +60,7 @@ esac
     fs::write(&export, FIXTURE.lines().next().unwrap()).unwrap();
     assert!(!run(root.path(), &url, &[]).status.success());
     assert_eq!(endpoint.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-    fs::write(export, FIXTURE).unwrap();
+    fs::write(&export, FIXTURE).unwrap();
     let output = run(root.path(), &url, &["--dry-run"]);
     assert!(
         output.status.success(),
@@ -70,5 +70,25 @@ esac
     let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(receipt["candidates"], 2);
     assert_eq!(receipt["uploaded"], 0);
+    assert_eq!(endpoint.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+    let mut lines = FIXTURE.lines();
+    let mut row: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    row["privacyTier"] = serde_json::json!("pii");
+    let mut authored = row.as_object().unwrap().clone();
+    for key in ["schema", "type", "rowId", "contentHash"] {
+        authored.remove(key);
+    }
+    row["contentHash"] = asrv_server::ingest::amem_hash(&authored, true).into();
+    fs::write(
+        &export,
+        format!("{row}\n{}\n", lines.collect::<Vec<_>>().join("\n")),
+    )
+    .unwrap();
+    let refused = run(root.path(), &url, &[]);
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(error.contains("session contains PII rows"), "{error}");
+    assert!(error.contains("Keep this session local"), "{error}");
     assert_eq!(endpoint.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
