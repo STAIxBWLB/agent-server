@@ -457,52 +457,37 @@ async fn work_loop(
         else {
             continue;
         };
-        // Only LLM-backed jobs wait on a slow provider, so only they get its longer lease.
-        let slow = if job.kind == asrv_storage::VMEM_ENRICH {
-            enricher.as_ref().map(|worker| worker.job_lease())
-        } else if job.kind == asrv_storage::AMEM_HYGIENE {
-            hygiene.as_ref().map(|worker| worker.job_lease())
-        } else {
-            None
-        };
-        if let Some(slow) = slow.filter(|slow| *slow > JOB_LEASE) {
-            let (held, lease) = (Arc::clone(&storage), job.clone());
-            // A job whose longer lease was not granted is left to expire and retry, not run on 30s.
-            let extended = tokio::task::spawn_blocking(move || {
-                let now = crate::unix_seconds().ok()?;
-                held.extend_job_lease(&lease, now, slow).ok()
-            })
-            .await;
-            if !matches!(extended, Ok(Some(true))) {
-                continue;
+        let slow = slow_lease(
+            &job.kind,
+            enricher.as_ref().map(|worker| worker.job_lease()),
+            hygiene.as_ref().map(|worker| worker.job_lease()),
+        );
+        let outcome = dispatch_leased(&storage, &job, slow, || async {
+            let _dispatch_guard = policy.read().await;
+            if job.kind == EMBED_BATCH {
+                crate::embed_worker::run_embed_batch(
+                    Arc::clone(&storage),
+                    data_dir.clone(),
+                    job.clone(),
+                )
+                .await
+                .err()
+                .map(|error| crate::embed_worker::failure_class(&error))
+            } else if job.kind == asrv_storage::VMEM_ENRICH {
+                let worker = enricher.expect("enrichment leases require a loaded enricher");
+                let result = worker.run(&storage, job.clone()).await;
+                result.err().map(|error| error.job_class())
+            } else if job.kind == asrv_storage::AMEM_HYGIENE {
+                let worker = hygiene.expect("hygiene leases require a loaded provider");
+                let result = worker.run(&storage, job.clone()).await;
+                result.err().map(|error| error.job_class())
+            } else {
+                Some(JobErrorClass::UnsupportedKind)
             }
-        }
-        let _dispatch_guard = policy.read().await;
-        let error = if job.kind == EMBED_BATCH {
-            match crate::embed_worker::run_embed_batch(
-                Arc::clone(&storage),
-                data_dir.clone(),
-                job.clone(),
-            )
-            .await
-            {
-                Ok(()) => continue,
-                Err(error) => crate::embed_worker::failure_class(&error),
-            }
-        } else if job.kind == asrv_storage::VMEM_ENRICH {
-            let worker = enricher.expect("enrichment leases require a loaded enricher");
-            match worker.run(&storage, job.clone()).await {
-                Ok(()) => continue,
-                Err(error) => error.job_class(),
-            }
-        } else if job.kind == asrv_storage::AMEM_HYGIENE {
-            let worker = hygiene.expect("hygiene leases require a loaded provider");
-            match worker.run(&storage, job.clone()).await {
-                Ok(()) => continue,
-                Err(error) => error.job_class(),
-            }
-        } else {
-            JobErrorClass::UnsupportedKind
+        })
+        .await;
+        let Some(Some(error)) = outcome else {
+            continue;
         };
         let storage = Arc::clone(&storage);
         let _ = tokio::task::spawn_blocking(move || {
@@ -512,6 +497,54 @@ async fn work_loop(
         })
         .await;
     }
+}
+
+/// Only LLM-backed jobs wait on a slow provider, so only they get its longer lease.
+fn slow_lease(kind: &str, vmem: Option<Duration>, hygiene: Option<Duration>) -> Option<Duration> {
+    let slow = if kind == asrv_storage::VMEM_ENRICH {
+        vmem
+    } else if kind == asrv_storage::AMEM_HYGIENE {
+        hygiene
+    } else {
+        None
+    };
+    slow.filter(|slow| *slow > JOB_LEASE)
+}
+
+/// Whether the job may be dispatched. A job whose longer lease was not granted is left to
+/// expire and retry, not run on the short default lease.
+async fn hold_slow_lease(
+    storage: &Arc<dyn StorageBackend>,
+    job: &asrv_storage::JobLease,
+    slow: Option<Duration>,
+) -> bool {
+    let Some(slow) = slow else {
+        return true;
+    };
+    let (held, lease) = (Arc::clone(storage), job.clone());
+    let extended = tokio::task::spawn_blocking(move || {
+        let now = crate::unix_seconds().ok()?;
+        held.extend_job_lease(&lease, now, slow).ok()
+    })
+    .await;
+    matches!(extended, Ok(Some(true)))
+}
+
+/// Runs `handler` only once any longer lease the job needs has been granted.
+async fn dispatch_leased<F, Fut>(
+    storage: &Arc<dyn StorageBackend>,
+    job: &asrv_storage::JobLease,
+    slow: Option<Duration>,
+    handler: F,
+) -> Option<Fut::Output>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future,
+{
+    if !hold_slow_lease(storage, job, slow).await {
+        return None;
+    }
+    Some(handler().await)
 }
 
 struct BoundedListener {
@@ -608,6 +641,77 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[test]
+    fn slow_lease_matches_each_job_kind_to_its_own_worker() {
+        let (vmem, hygiene) = (Duration::from_secs(120), Duration::from_secs(300));
+        let pick = |kind| slow_lease(kind, Some(vmem), Some(hygiene));
+        assert_eq!(pick(asrv_storage::VMEM_ENRICH), Some(vmem));
+        assert_eq!(pick(asrv_storage::AMEM_HYGIENE), Some(hygiene));
+        assert_eq!(pick(EMBED_BATCH), None);
+        assert_eq!(pick("unknown"), None);
+        // A worker lease no longer than the default needs no extension.
+        assert_eq!(
+            slow_lease(asrv_storage::VMEM_ENRICH, Some(JOB_LEASE), Some(hygiene)),
+            None
+        );
+        assert_eq!(
+            slow_lease(asrv_storage::AMEM_HYGIENE, Some(vmem), None),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_lease_extension_blocks_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StorageBackend> =
+            Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+        let now = crate::unix_seconds().unwrap();
+        storage
+            .enqueue_job(
+                asrv_storage::NewJob {
+                    dedupe_key: "job",
+                    kind: asrv_storage::VMEM_ENRICH,
+                    max_attempts: 3,
+                },
+                now - 1000,
+            )
+            .unwrap();
+        let slow = Some(Duration::from_secs(600));
+        let expired = storage
+            .lease_next_job(now - 1000, Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert!(!hold_slow_lease(&storage, &expired, slow).await);
+        let live = storage.lease_next_job(now, JOB_LEASE).unwrap().unwrap();
+        assert_eq!(live.id, expired.id);
+        assert_eq!(
+            dispatch_leased(&storage, &live, None, || async { 1 }).await,
+            Some(1)
+        );
+        assert_eq!(
+            dispatch_leased(&storage, &live, slow, || async { 2 }).await,
+            Some(2)
+        );
+        // The stale attempt stays fenced after the live one is extended, and its
+        // handler never runs.
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let refused = dispatch_leased(&storage, &expired, slow, || async {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+        .await;
+        assert!(refused.is_none());
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        // The granted extension outlasts the default lease.
+        let after_default = now + JOB_LEASE.as_secs() as i64 + 1;
+        assert!(
+            storage
+                .lease_next_job(after_default, JOB_LEASE)
+                .unwrap()
+                .is_none()
+        );
+        assert!(storage.complete_job(&live, after_default).unwrap());
+    }
 
     #[tokio::test]
     async fn incomplete_connections_expire_and_release_all_slots() {

@@ -635,7 +635,7 @@ impl StorageBackend for SqliteStorageBackend {
     }
 
     fn extend_job_lease(&self, lease: &JobLease, now: i64, lease_for: Duration) -> Result<bool> {
-        let until = now.saturating_add(i64::try_from(lease_for.as_secs())?);
+        let until = crate::lease_deadline(now, lease_for)?;
         Ok(self.lock()?.execute(
             "UPDATE jobs SET leased_until = max(leased_until, ?4)
              WHERE id = ?1 AND attempts = ?2 AND state = 'leased' AND leased_until > ?3",

@@ -3,6 +3,31 @@ use tempfile::TempDir;
 
 type Factory = fn(&TempDir) -> Box<dyn StorageBackend>;
 
+/// A `jobs` row as an older version could have written it.
+pub struct LegacyRow {
+    key: &'static str,
+    kind: &'static str,
+    state: &'static str,
+    attempts: i64,
+    max_attempts: i64,
+    leased_until: Option<i64>,
+}
+
+/// `(state, attempts, max_attempts, error_class)` of one job.
+type JobRow = (String, i64, i64, Option<String>);
+
+/// Raw-driver fixture access, for legacy rows the storage API can no longer produce.
+pub struct RawJobs {
+    seed: fn(&TempDir, &[LegacyRow]),
+    read: fn(&TempDir, &str) -> JobRow,
+}
+
+const INSERT_LEGACY: &str =
+    "INSERT INTO jobs(dedupe_key, kind, state, available_at, leased_until, attempts, max_attempts)
+     VALUES ($1, $2, $3, 0, $4, $5, $6)";
+const READ_JOB: &str =
+    "SELECT state, attempts, max_attempts, error_class FROM jobs WHERE dedupe_key = $1";
+
 #[path = "suite/advanced.rs"]
 mod advanced;
 #[path = "suite/core.rs"]
@@ -32,6 +57,8 @@ macro_rules! core_cases {
             terminalizes_legacy_rows_at_the_ceiling_including_held_leases,
             recovers_many_expired_legacy_leases_concurrently,
             extending_a_lease_never_shortens_it,
+            dead_letters_failed_legacy_rows_at_the_ceiling,
+            extend_job_lease_rejects_invalid_durations,
             advances_scoped_cursors_monotonically,
             ingests_vmem_with_replay_and_revision_fences,
             embeds_exact_float32_vectors_with_stable_ties,
@@ -84,6 +111,44 @@ mod sqlite_backend {
         core_cases!(sqlite, true);
     }
 
+    fn connection(data: &TempDir) -> rusqlite::Connection {
+        rusqlite::Connection::open(data.path().join("server.db")).unwrap()
+    }
+
+    #[test]
+    fn normalizes_seeded_legacy_rows_identically() {
+        crate::core::normalizes_seeded_legacy_rows_identically(
+            sqlite,
+            RawJobs {
+                seed: |data, rows| {
+                    let connection = connection(data);
+                    for row in rows {
+                        connection
+                            .execute(
+                                INSERT_LEGACY,
+                                rusqlite::params![
+                                    row.key,
+                                    row.kind,
+                                    row.state,
+                                    row.leased_until,
+                                    row.attempts,
+                                    row.max_attempts
+                                ],
+                            )
+                            .unwrap();
+                    }
+                },
+                read: |data, key| {
+                    connection(data)
+                        .query_row(READ_JOB, [key], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                        })
+                        .unwrap()
+                },
+            },
+        );
+    }
+
     mod advanced {
         use super::sqlite;
         advanced_cases!(sqlite, true);
@@ -103,13 +168,8 @@ mod postgres_backend {
     fn postgres(data: &TempDir) -> Box<dyn StorageBackend> {
         let url =
             std::env::var("ASRV_TEST_PG_URL").expect("postgres tests require ASRV_TEST_PG_URL");
-        let hash = format!(
-            "{:x}",
-            Sha256::digest(data.path().as_os_str().as_encoded_bytes())
-        );
-        let schema = format!("asrv_test_{}", &hash[..24]);
         Box::new(
-            PostgresStorageBackend::connect(&url, &schema)
+            PostgresStorageBackend::connect(&url, &schema(data))
                 .unwrap_or_else(|error| panic!("open PostgreSQL fixture: {error}")),
         )
     }
@@ -117,6 +177,57 @@ mod postgres_backend {
     mod core {
         use super::{enabled, postgres};
         core_cases!(postgres, enabled());
+    }
+
+    fn schema(data: &TempDir) -> String {
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(data.path().as_os_str().as_encoded_bytes())
+        );
+        format!("asrv_test_{}", &hash[..24])
+    }
+
+    fn client(data: &TempDir) -> ::postgres::Client {
+        let url = std::env::var("ASRV_TEST_PG_URL").unwrap();
+        let mut client = ::postgres::Client::connect(&url, ::postgres::NoTls).unwrap();
+        client
+            .batch_execute(&format!("SET search_path = \"{}\", public", schema(data)))
+            .unwrap();
+        client
+    }
+
+    #[test]
+    fn normalizes_seeded_legacy_rows_identically() {
+        if !enabled() {
+            return;
+        }
+        crate::core::normalizes_seeded_legacy_rows_identically(
+            postgres,
+            RawJobs {
+                seed: |data, rows| {
+                    let mut client = client(data);
+                    for row in rows {
+                        client
+                            .execute(
+                                INSERT_LEGACY,
+                                &[
+                                    &row.key,
+                                    &row.kind,
+                                    &row.state,
+                                    &row.leased_until,
+                                    &row.attempts,
+                                    &row.max_attempts,
+                                ],
+                            )
+                            .unwrap();
+                    }
+                },
+                read: |data, key| {
+                    let row = client(data).query_one(READ_JOB, &[&key]).unwrap();
+                    (row.get(0), row.get(1), row.get(2), row.get(3))
+                },
+            },
+        );
     }
 
     mod advanced {
