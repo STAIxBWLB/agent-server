@@ -41,12 +41,12 @@ pub(crate) async fn takeover(
     Extension(identity): Extension<Authenticated>,
     request: Result<Json<VaultTakeoverRequest>, JsonRejection>,
 ) -> Response {
-    if !matches!(identity, Authenticated::Owner | Authenticated::Access) {
+    if identity != Authenticated::Owner {
         return json_error(
             StatusCode::FORBIDDEN,
             "owner_required",
-            "A machine key cannot transfer vault ownership.",
-            "Use an owner bearer key or an authenticated Access owner.",
+            "Vault takeover requires an owner bearer credential.",
+            "Supply the owner bearer token to asrv vault takeover.",
         );
     }
     let Ok(Json(request)) = request else {

@@ -37,6 +37,13 @@ async fn call(
 }
 
 fn app(dir: &std::path::Path) -> (Router, String, Arc<dyn StorageBackend>) {
+    app_with_access(dir, None)
+}
+
+fn app_with_access(
+    dir: &std::path::Path,
+    access: Option<crate::access_jwt::AccessVerifier>,
+) -> (Router, String, Arc<dyn StorageBackend>) {
     let token = crate::create_token(dir, None).unwrap().token.unwrap();
     let storage: Arc<dyn StorageBackend> = Arc::new(SqliteStorageBackend::open(dir).unwrap());
     let app = router(AppState {
@@ -45,7 +52,7 @@ fn app(dir: &std::path::Path) -> (Router, String, Arc<dyn StorageBackend>) {
         screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
         storage: Arc::clone(&storage),
 
-        access: None,
+        access,
         started: Instant::now(),
         hygiene_status: Default::default(),
         storage_driver: Default::default(),
@@ -785,4 +792,67 @@ async fn vault_takeover_requires_admin_and_changes_machine_delete_authority() {
         call(&app, &second, "DELETE", delete, request).await,
         (StatusCode::OK, json!({"removed":1}))
     );
+}
+
+#[tokio::test]
+async fn access_service_identity_alone_cannot_administer_vaults() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/access-subjects.json")).unwrap();
+    let (verifier, jwks) = crate::access_jwt::tests::verifier_fixture(&fixture, None).await;
+    let assertion = fixture["tokens"]["other_service"].as_str().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, owner, _) = app_with_access(dir.path(), Some(verifier));
+    let writer = machine_token(dir.path(), "fixture");
+    let created = call(
+        &app,
+        &writer,
+        "POST",
+        "/v1/ingest/vmem",
+        bundle(1, vec![note("note", "fixture")]),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::OK);
+
+    let request = |method, path, body: serde_json::Value, bearer: Option<&str>| {
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("cf-access-jwt-assertion", assertion);
+        if let Some(bearer) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        app.clone()
+            .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+    };
+    let ordinary = request("GET", "/v1/status", json!(null), None)
+        .await
+        .unwrap();
+    assert_eq!(ordinary.status(), StatusCode::OK);
+    for (method, path, body) in [
+        (
+            "POST",
+            "/v1/vaults/takeover",
+            json!({"vaultId":"vault","machineId":"other"}),
+        ),
+        (
+            "DELETE",
+            "/v1/index/items",
+            json!({"target":"vmem","scope":"vault","itemId":"note"}),
+        ),
+    ] {
+        let denied = request(method, path, body.clone(), None).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let response = axum::body::to_bytes(denied.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(error["error"], "owner_required");
+        assert!(error["cause"].is_string());
+        assert!(error["nextStep"].as_str().unwrap().contains("owner bearer"));
+
+        let allowed = request(method, path, body, Some(&owner)).await.unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+    }
+    jwks.abort();
 }

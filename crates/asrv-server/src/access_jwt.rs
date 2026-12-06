@@ -279,17 +279,15 @@ fn valid_rsa_components(modulus: &str, exponent: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use axum::{Json, Router, routing::get};
+    use serde_json::Value;
 
-    #[tokio::test]
-    async fn verifies_signed_access_claims_against_loopback_jwks() {
-        use axum::{Json, Router, routing::get};
-        use serde_json::Value;
-
-        // The fixture contains only a public key and synthetic signatures.
-        let fixture: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/access-jwt.json")).unwrap();
+    pub(crate) async fn verifier_fixture(
+        fixture: &Value,
+        subjects: Option<HashSet<String>>,
+    ) -> (AccessVerifier, tokio::task::JoinHandle<std::io::Result<()>>) {
         let jwks = fixture["jwks"].clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/certs", listener.local_addr().unwrap());
@@ -304,10 +302,19 @@ mod tests {
             Url::parse(&endpoint).unwrap(),
             "https://fixture-team.cloudflareaccess.com",
             "fixture-audience",
-            None,
+            subjects,
         )
         .await
         .unwrap();
+        (verifier, server)
+    }
+
+    #[tokio::test]
+    async fn verifies_signed_access_claims_against_loopback_jwks() {
+        // The fixture contains only a public key and synthetic signatures.
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/access-jwt.json")).unwrap();
+        let (verifier, server) = verifier_fixture(&fixture, None).await;
         let tokens = &fixture["tokens"];
         assert!(verifier.verifies(tokens["valid"].as_str().unwrap()).await);
         for name in ["wrong_audience", "wrong_issuer", "expired", "unknown_key"] {
@@ -321,27 +328,10 @@ mod tests {
 
     #[tokio::test]
     async fn access_allowlist_uses_only_the_verified_identity_claim() {
-        use axum::{Json, Router, routing::get};
-        let fixture: serde_json::Value =
+        let fixture: Value =
             serde_json::from_str(include_str!("../tests/fixtures/access-subjects.json")).unwrap();
-        let jwks = fixture["jwks"].clone();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/certs", listener.local_addr().unwrap());
-        let app = Router::new().route("/certs", get(move || async { Json(jwks) }));
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let verifier = AccessVerifier::new(
-            Client::builder()
-                .no_proxy()
-                .timeout(FETCH_TIMEOUT)
-                .build()
-                .unwrap(),
-            Url::parse(&endpoint).unwrap(),
-            "https://fixture-team.cloudflareaccess.com",
-            "fixture-audience",
-            Some(parse_subjects("allowed@example.test,fixture-client.access").unwrap()),
-        )
-        .await
-        .unwrap();
+        let subjects = parse_subjects("allowed@example.test,fixture-client.access").unwrap();
+        let (verifier, server) = verifier_fixture(&fixture, Some(subjects)).await;
         for (name, accepted) in [
             ("allowed_email", true),
             ("other_email", false),

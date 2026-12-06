@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Vmem pushes now require a machine bearer key. Create one with `asrv token rotate --machine-id MACHINE --label LABEL --out FILE`, then use that token file with `asrv push`.
+
 ## 0.2.0
 
 - Delete indexed items, propagate amem forget and purge during reconciliation, and rescreen stored content after policy changes. Locally screened entries can be pushed again when policy permits.

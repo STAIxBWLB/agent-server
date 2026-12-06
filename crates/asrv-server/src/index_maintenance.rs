@@ -59,8 +59,16 @@ pub(crate) async fn delete_indexed(
         Err(error) => return error.into_response(),
     };
     let machine = match (&identity, request.target) {
-        (Authenticated::Owner, _) | (Authenticated::Access, ProposalTarget::Vmem) => None,
+        (Authenticated::Owner, _) => None,
         (Authenticated::Machine(machine), ProposalTarget::Vmem) => Some(machine.clone()),
+        (Authenticated::Access, _) => {
+            return crate::vault::json_error(
+                StatusCode::FORBIDDEN,
+                "owner_required",
+                "An Access assertion alone does not authorize index deletion.",
+                "Supply an owner bearer credential, or use the owning machine key for vault deletion.",
+            );
+        }
         _ => return error(StatusCode::FORBIDDEN, "owner_required"),
     };
     if !request.target.valid_scope(&request.scope)
