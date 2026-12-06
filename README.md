@@ -131,7 +131,7 @@ Use `pg_dump` and the PostgreSQL restore tooling for database backups. `asrv bac
 
 ### Cut over from SQLite to PostgreSQL
 
-The source must be at SQLite schema 13. Upgrade a 0.2.0 archive first: stop the 0.2.0 instance, back the archive up, then start 0.3.0 `asrv serve` once on the SQLite driver against the existing data directory (its `--data-dir`, `ASRV_HOME` or Compose volume mount), not the default `./data`. The commands below mount `ASRV_DATA_DIR` at `/data`: use the deployment's own env file, or export `ASRV_DATA_DIR` to the upgraded directory, for the preview, the confirmed import and the PostgreSQL-backed startup. Stop asrv and any other writers to the SQLite database. Preserve a backup of the database, auth registry and config. Start only the target PostgreSQL service. Use a fresh database with an empty asrv schema, and keep PostgreSQL credentials in the Compose secret.
+The source must be at SQLite schema 13. Upgrade a 0.2.0 archive first: stop the 0.2.0 instance, back the archive up, then start 0.3.0 `asrv serve` once on the SQLite driver against the existing data directory (its `--data-dir`, `ASRV_HOME` or Compose volume mount), not the default `./data`. The commands below mount `ASRV_DATA_DIR` at `/data` and target the bundled `asrv-postgres` service: export `ASRV_DATA_DIR` to the upgraded directory and leave `ASRV_STORAGE_URL` unset for every command, including the PostgreSQL-backed startup. Stop asrv and any other writers to the SQLite database. Preserve a backup of the database, auth registry and config. Start only the target PostgreSQL service. Use a fresh database with an empty asrv schema, and keep PostgreSQL credentials in the Compose secret.
 
 ```sh
 docker compose --env-file .env.example stop asrv asrv-tunnel asrv-pg
