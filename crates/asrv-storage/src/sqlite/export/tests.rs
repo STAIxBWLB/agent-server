@@ -196,6 +196,39 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
         )
         .unwrap();
     storage
+        .ingest_arev(
+            &crate::ArevIngest {
+                machine_id: "fixture",
+                project_id: "example/demo",
+                source: "arev:example/demo",
+                reviews: &[crate::ArevReview {
+                    packet_id: "pkt-1",
+                    head_sha: "1111111111111111111111111111111111111111",
+                    record_id: "rec-1",
+                    pr: Some(7),
+                    verdict: "approved",
+                    at: "2026-12-01T00:01:00.000Z",
+                    content_sha256: HASH,
+                    row: "{}",
+                }],
+                resolutions: &[crate::ArevResolution {
+                    finding_id: "bugs:fixture",
+                    head_sha: "1111111111111111111111111111111111111111",
+                    at: "2026-12-01T00:02:00.000Z",
+                    disposition: "fixed",
+                    pr: None,
+                    content_sha256: HASH,
+                    row: "{}",
+                }],
+                cursor: Some(crate::ArevCursorAdvance {
+                    expected: None,
+                    next: "cursor-1",
+                }),
+            },
+            109,
+        )
+        .unwrap();
+    storage
 }
 
 fn item_for_machine<'a>(key: &'a ItemKey, machine_id: &'a str) -> IndexItem<'a> {

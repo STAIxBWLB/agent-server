@@ -1,3 +1,4 @@
+mod arev;
 mod embedding;
 #[cfg(feature = "postgres")]
 pub(crate) mod export;
@@ -76,6 +77,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     vault::SCHEMA,
     llm::ATTEMPT_TIMES,
     proposals::LIFECYCLE_SCHEMA,
+    arev::SCHEMA,
     "ALTER TABLE proposals ADD COLUMN privacy_tier TEXT
         GENERATED ALWAYS AS (json_extract(draft, '$.privacyTier')) VIRTUAL
         CHECK (privacy_tier IS NULL OR
@@ -749,6 +751,14 @@ impl StorageBackend for SqliteStorageBackend {
     fn llm_usage_summary(&self, since: i64) -> Result<Vec<crate::UsageSummary>> {
         let connection = self.lock()?;
         llm::summary(&connection, since)
+    }
+
+    fn ingest_arev(&self, batch: &crate::ArevIngest<'_>, now: i64) -> Result<IngestReport> {
+        arev::ingest(&mut *self.lock()?, batch, now)
+    }
+
+    fn arev_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {
+        arev::cursor(&*self.lock()?, machine_id, source)
     }
 }
 

@@ -95,6 +95,11 @@ pub(crate) const PROJECTIONS: &[Projection] = &[
     table!("vault_owners","vault_id,machine_id","SELECT vault_id,machine_id FROM vault_owners"),
     table!("vault_takeovers","id,vault_id,previous_machine_id,machine_id,changed_at",
         "SELECT id,vault_id,previous_machine_id,machine_id,changed_at FROM vault_takeovers",identity),
+    table!("arev_reviews","project_id,packet_id,head_sha,record_id,machine_id,pr,verdict,at,content_sha256,row,ingested_at",
+        "SELECT project_id,packet_id,head_sha,record_id,machine_id,pr,verdict,at,content_sha256,row,ingested_at FROM arev_reviews"),
+    table!("arev_resolutions","project_id,finding_id,head_sha,at,machine_id,disposition,pr,content_sha256,row,ingested_at",
+        "SELECT project_id,finding_id,head_sha,at,machine_id,disposition,pr,content_sha256,row,ingested_at FROM arev_resolutions"),
+    table!("arev_cursors","machine_id,source,cursor,updated_at","SELECT machine_id,source,cursor,updated_at FROM arev_cursors"),
 ];
 
 pub(super) const SOURCE_TABLES: &[&str] = &[
@@ -122,6 +127,9 @@ pub(super) const SOURCE_TABLES: &[&str] = &[
     "lineage_edges",
     "vault_owners",
     "vault_takeovers",
+    "arev_reviews",
+    "arev_resolutions",
+    "arev_cursors",
     "index_sequence",
     "sqlite_sequence",
     "fts_items",
