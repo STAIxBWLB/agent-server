@@ -46,16 +46,19 @@ if ! docker exec "$db" pg_isready -h 127.0.0.1 -U asrv -d asrv >/dev/null; then
 fi
 
 docker run -d --name "$app" --network "$network" --mount "$mount" \
+  --health-interval 2s --health-timeout 2s --health-retries 10 \
   -e ASRV_STORAGE_PASSWORD_FILE=/data/pg-password "$image" \
   serve --host 0.0.0.0 --data-dir /data --token-file /data/token >/dev/null
 for _ in {1..30}; do
-  if docker exec "$app" asrv --json health | jq -e '.ok and .storage == "postgres"' >/dev/null; then break; fi
+  if [[ "$(docker inspect --format '{{.State.Health.Status}}' "$app")" == healthy ]]; then break; fi
   sleep 1
 done
-if ! docker exec "$app" asrv --json health | jq -e '.ok and .storage == "postgres"' >/dev/null; then
+if [[ "$(docker inspect --format '{{.State.Health.Status}}' "$app")" != healthy ]]; then
+  docker inspect --format '{{json .State.Health}}' "$app"
   docker logs "$app"
   exit 1
 fi
+docker exec "$app" asrv --json health | jq -e '.ok and .storage == "postgres"' >/dev/null
 docker exec "$app" test ! -e /data/server.db
 
 # Send requests from the isolated database container without publishing asrv's port.

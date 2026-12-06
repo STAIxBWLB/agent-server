@@ -16,6 +16,9 @@ RUN cargo build --locked --release --package asrv-cli --features postgres
 FROM scratch AS archive
 COPY --from=build-archive --chmod=0755 /app/target/release/asrv /asrv
 
+FROM scratch AS server-binary
+COPY --from=build-server --chmod=0755 /app/target/release/asrv /asrv
+
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libssl3 \
@@ -30,5 +33,9 @@ HEALTHCHECK CMD ["/usr/local/bin/asrv", "health"]
 ENTRYPOINT ["/usr/local/bin/asrv"]
 CMD ["serve"]
 
+FROM runtime AS packaged
+ARG TARGETARCH
+COPY --from=release_assets --chmod=0755 /${TARGETARCH}/asrv /usr/local/bin/asrv
+
 FROM runtime AS final
-COPY --from=build-server --chmod=0755 /app/target/release/asrv /usr/local/bin/asrv
+COPY --from=server-binary --chmod=0755 /asrv /usr/local/bin/asrv

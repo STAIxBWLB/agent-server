@@ -28,6 +28,10 @@ services:
   asrv-pg:
     <<: *asrv
     profiles: [pg]
+    group_add:
+      - "${ASRV_PG_GID:-999}"
+    ports:
+      - "${ASRV_PUBLISH_HOST:-127.0.0.1}:${ASRV_PORT:-8790}:8790"
     environment:
       - ASRV_ACCESS_TEAM
       - ASRV_ACCESS_AUD
@@ -56,7 +60,7 @@ services:
       - asrv_pg_password
     networks: [postgres_internal]
     healthcheck:
-      test: [CMD, pg_isready, -U, asrv, -d, asrv]
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, asrv, -d, asrv]
       interval: 5s
       timeout: 5s
       retries: 10

@@ -1198,6 +1198,14 @@ async fn serve_selects_postgres_and_routes_ingest_search_and_status() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(ready, "PostgreSQL-backed server did not become healthy");
+    let health = run(dir.path(), &["health", "--endpoint", &base, "--json"]);
+    assert!(
+        health.status.success(),
+        "{}",
+        String::from_utf8_lossy(&health.stderr)
+    );
+    let health: Value = serde_json::from_slice(&health.stdout).unwrap();
+    assert_eq!(health["storage"], "postgres");
     let fixture = dir
         .path()
         .file_name()

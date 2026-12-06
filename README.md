@@ -116,7 +116,7 @@ When a companion was absent at capture, omit its corresponding restore copy. Sto
 
 Server images built from this Dockerfile include the PostgreSQL driver. CLI release archives keep the default SQLite build. Set `storage.driver` to `postgres` in the data directory's `config.json`. Set `storage.url` there or override it with `ASRV_STORAGE_URL`. The embedding worker uses the same backend as the server. Keep credentials in a secret file and point `ASRV_STORAGE_PASSWORD_FILE` at it. Non-loopback TCP connections require TLS with certificate and hostname verification against the system trust store. Use `sslmode=require` for a remote database.
 
-For an on-prem container deployment, prepare the data directory, owner token and PostgreSQL password file. Set the path to the password file in `ASRV_PG_PASSWORD_FILE` and make it readable by the configured non-root asrv and PostgreSQL users. Set the driver's config and start only the PostgreSQL-backed service:
+For an on-prem container deployment, prepare the data directory, owner token and PostgreSQL password file. Set the path to the password file in `ASRV_PG_PASSWORD_FILE` and set its group to the numeric `ASRV_PG_GID` with mode `0440`. Compose adds that group to the asrv service. Set the driver's config and start only the PostgreSQL-backed service:
 
 ```json
 {"storage":{"driver":"postgres"}}
@@ -126,7 +126,7 @@ For an on-prem container deployment, prepare the data directory, owner token and
 docker compose --env-file .env.example --profile pg up -d --build asrv-pg
 ```
 
-The profile supplies the connection URL and mounts the password as a Compose secret. PostgreSQL listens on the internal Compose network with a dedicated volume and no published port. The internal `asrv-postgres` service uses the mounted secret over that isolated network with TLS disabled. To combine with a tunnel, use `--profile pg --profile tunnel up -d --build asrv-pg` and point the tunnel at `asrv-pg:8790` from the Compose network. Configure Access if needed. Targeting a single service prevents two servers from sharing the data directory.
+The profile supplies the connection URL and mounts the password as a Compose secret. PostgreSQL listens on the internal Compose network with a dedicated volume and no published port. The internal `asrv-postgres` service uses the mounted secret over that isolated network with TLS disabled. To combine with a tunnel, use `--profile pg --profile tunnel up -d --build asrv-pg` and point the tunnel at `asrv-pg:8790` from the Compose network. Configure Access if needed. The asrv port is published on loopback by default. Target `asrv-pg` explicitly so the default asrv service does not compete for the same port and data directory.
 
 Use `pg_dump` and the PostgreSQL restore tooling for database backups. `asrv backup` and the SQLite index administration commands require the SQLite driver. Keep the data directory's auth registry and configuration in the deployment backup as well.
 

@@ -91,6 +91,21 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Build the PostgreSQL server binary natively
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          docker build --target server-binary --output type=local,dest=image-binary .
+          image-binary/asrv --json version | jq -e --arg version "${TAG#v}" '.version == $version'
+          (cd image-binary && shasum -a 256 asrv > asrv.sha256)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: runner.os == 'Linux'
+        with:
+          name: server-binary-${{ matrix.target }}
+          path: image-binary/*
+          if-no-files-found: error
+          retention-days: 7
+
   image:
     needs: [version, package]
     runs-on: ubuntu-24.04
@@ -108,6 +123,23 @@ jobs:
           merge-multiple: true
       - name: Verify all release archives
         run: scripts/check-release-assets.sh "$TAG" dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: server-binary-*
+          path: checked-server
+      - name: Verify and stage the native server binaries
+        run: |
+          set -euo pipefail
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            case "$target" in
+              x86_64-*) arch=amd64 ;;
+              aarch64-*) arch=arm64 ;;
+            esac
+            from="checked-server/server-binary-$target"
+            (cd "$from" && shasum -a 256 --check asrv.sha256)
+            mkdir -p "binaries/$arch"
+            install -m 0755 "$from/asrv" "binaries/$arch/asrv"
+          done
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
         with:
           platforms: arm64
@@ -115,8 +147,8 @@ jobs:
       - name: Assemble the multi-architecture OCI archive
         run: |
           set -euo pipefail
-          docker buildx build --target final --platform linux/amd64,linux/arm64 \
-            --provenance=false --sbom=false \
+          docker buildx build --target packaged --platform linux/amd64,linux/arm64 \
+            --build-context release_assets=binaries --provenance=false --sbom=false \
             --tag "ghcr.io/staixbwlb/agent-server:${TAG#v}" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
