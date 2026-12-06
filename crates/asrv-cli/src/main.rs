@@ -176,6 +176,13 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
             }
         },
         Command::Backup { out, data_dir } => {
+            asrv_server::require_sqlite_storage(data_dir).map_err(|error| {
+                Failure::new(
+                    "could not create the SQLite backup",
+                    error.to_string(),
+                    "Use pg_dump for PostgreSQL, or check the SQLite storage configuration.",
+                )
+            })?;
             if !data_dir.join("server.db").is_file() {
                 return Err(Failure::new(
                     "could not create the SQLite backup",
@@ -207,10 +214,10 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
         }
         Command::Health { endpoint, access } => {
             let health: probe::Health = probe::get(endpoint, "/v1/health", None, access).await?;
-            if !health.ok || health.storage != "sqlite" {
+            if !health.ok || !matches!(health.storage.as_str(), "sqlite" | "postgres") {
                 return Err(Failure::new(
                     "health probe failed",
-                    "the endpoint did not report healthy SQLite storage",
+                    "the endpoint did not report healthy SQLite or PostgreSQL storage",
                     "Check the server and --endpoint.",
                 ));
             }

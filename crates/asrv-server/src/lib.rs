@@ -9,6 +9,7 @@ mod lineage;
 pub mod mcp;
 mod proposals_routes;
 mod search;
+mod storage_config;
 
 use std::{
     net::SocketAddr,
@@ -20,6 +21,7 @@ pub use auth::{CreatedToken, create_token, read_token, revoke_token, rotate_toke
 pub use embed_worker::stage_embedding;
 pub use http::serve;
 pub use search::{DeltaResponse, SearchMode, SearchRequest, SearchScope};
+pub use storage_config::require_sqlite_storage;
 
 #[derive(Debug)]
 pub struct ServerConfig {
@@ -83,6 +85,33 @@ pub enum ServerError {
     AccessKeys,
     #[error("Cannot open or query storage. Check the data directory and available disk space.")]
     Storage,
+    #[error("Invalid storage configuration. Check storage.driver and storage.url in config.json.")]
+    StorageConfig,
+    #[error(
+        "Invalid ASRV_STORAGE_DRIVER. Set it to sqlite or postgres, or unset it to use storage.driver in config.json."
+    )]
+    StorageDriverOverride,
+    #[error("PostgreSQL has no configured URL. Set storage.url or ASRV_STORAGE_URL.")]
+    StorageUrlMissing,
+    #[error(
+        "Cannot read a PostgreSQL password from ASRV_STORAGE_PASSWORD_FILE. Supply a readable nonempty secret file."
+    )]
+    StoragePassword,
+    #[error(
+        "This build has no PostgreSQL backend. Use the postgres-enabled server image or set storage.driver to sqlite."
+    )]
+    PostgresFeatureRequired,
+    #[error(
+        "Cannot open PostgreSQL storage. Check storage.url, credentials, server TLS and schema permissions."
+    )]
+    PostgresConnection,
+    #[cfg(feature = "postgres")]
+    #[error(transparent)]
+    PostgresStorage(#[from] asrv_storage::StorageError),
+    #[error(
+        "This command operates on a SQLite file, but storage.driver is postgres. Use pg_dump for PostgreSQL backups and manage the database with PostgreSQL tools."
+    )]
+    SqliteFileRequired,
     #[error(transparent)]
     StorageSchema(#[from] asrv_storage::SchemaTooNew),
     #[error(

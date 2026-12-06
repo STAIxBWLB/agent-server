@@ -25,3 +25,6 @@ thiserror = "2"
 tokio = { workspace = true, features = ["sync"] }
 
 tower = { version = "0.5", features = ["util"] }
+
+[features]
+postgres = ["asrv-storage/postgres"]

@@ -7,6 +7,7 @@ x-asrv: &asrv
     - ASRV_ACCESS_TEAM
     - ASRV_ACCESS_AUD
     - ASRV_ACCESS_SUBJECTS
+    - ASRV_STORAGE_URL
   volumes:
     - ${ASRV_DATA_DIR:-./data}:/data
   secrets:
@@ -24,6 +25,57 @@ services:
     <<: *asrv
     profiles: [tunnel]
 
+  asrv-pg:
+    <<: *asrv
+    profiles: [pg]
+    group_add:
+      - "${ASRV_PG_GID:-999}"
+    ports:
+      - "${ASRV_PUBLISH_HOST:-127.0.0.1}:${ASRV_PORT:-8790}:8790"
+    environment:
+      - ASRV_ACCESS_TEAM
+      - ASRV_ACCESS_AUD
+      - ASRV_ACCESS_SUBJECTS
+      - ASRV_STORAGE_DRIVER=postgres
+      - ASRV_STORAGE_URL=${ASRV_STORAGE_URL:-postgres://asrv@asrv-postgres/asrv?sslmode=disable}
+      - ASRV_STORAGE_PASSWORD_FILE=/run/secrets/asrv_pg_password
+    secrets:
+      - asrv_token
+      - asrv_pg_password
+    depends_on:
+      asrv-postgres:
+        condition: service_healthy
+    networks: [default, postgres_internal]
+
+  asrv-postgres:
+    image: pgvector/pgvector:pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+    profiles: [pg]
+    user: "${ASRV_PG_UID:-999}:${ASRV_PG_GID:-999}"
+    environment:
+      POSTGRES_DB: asrv
+      POSTGRES_USER: asrv
+      POSTGRES_PASSWORD_FILE: /run/secrets/asrv_pg_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    secrets:
+      - asrv_pg_password
+    networks: [postgres_internal]
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, asrv, -d, asrv]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
 secrets:
   asrv_token:
     file: ${ASRV_TOKEN_FILE:-./asrv.token}
+  asrv_pg_password:
+    file: ${ASRV_PG_PASSWORD_FILE:-./asrv-pg.password}
+
+volumes:
+  postgres_data:
+
+networks:
+  postgres_internal:
+    internal: true
