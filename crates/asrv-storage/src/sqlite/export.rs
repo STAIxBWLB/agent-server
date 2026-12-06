@@ -153,8 +153,9 @@ impl Snapshot<'_> {
             .copied()
             // Schemas before 16 have no arev tables; their targets stay empty.
             .filter(|projection| self.schema >= 16 || !projection.table.name.starts_with("arev_"))
+            .filter(|projection| self.schema >= 18 || !projection.table.name.starts_with("adec_"))
             .filter(|projection| {
-                self.schema >= 18
+                self.schema >= 19
                     || !matches!(projection.table.name, "distill_jobs" | "capture_sources")
             })
             .map(|mut projection| {

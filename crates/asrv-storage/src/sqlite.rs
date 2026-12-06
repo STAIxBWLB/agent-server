@@ -1,3 +1,4 @@
+mod adec;
 mod arev;
 mod embedding;
 #[cfg(feature = "postgres")]
@@ -83,6 +84,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
         GENERATED ALWAYS AS (json_extract(draft, '$.privacyTier')) VIRTUAL
         CHECK (privacy_tier IS NULL OR
             (target = 'amem' AND privacy_tier IN ('public', 'private', 'pii')));",
+    adec::SCHEMA,
     include_str!("sqlite/capture_proposals.sql"),
 ];
 
@@ -784,6 +786,18 @@ impl StorageBackend for SqliteStorageBackend {
 
     fn arev_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {
         arev::cursor(&*self.lock()?, machine_id, source)
+    }
+
+    fn ingest_adec(&self, batch: &crate::AdecIngest<'_>, now: i64) -> Result<IngestReport> {
+        adec::ingest(&mut *self.lock()?, batch, now)
+    }
+
+    fn adec_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {
+        adec::cursor(&*self.lock()?, machine_id, source)
+    }
+
+    fn adec_shadow(&self, machine_id: &str, shadow_id: &str) -> Result<Option<crate::AdecShadow>> {
+        adec::shadow(&*self.lock()?, machine_id, shadow_id)
     }
 }
 

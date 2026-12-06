@@ -103,6 +103,9 @@ pub(crate) const PROJECTIONS: &[Projection] = &[
     table!("arev_resolutions","project_id,finding_id,head_sha,at,machine_id,disposition,pr,content_sha256,row,ingested_at",
         "SELECT project_id,finding_id,head_sha,at,machine_id,disposition,pr,content_sha256,row,ingested_at FROM arev_resolutions"),
     table!("arev_cursors","machine_id,source,cursor,updated_at","SELECT machine_id,source,cursor,updated_at FROM arev_cursors"),
+    table!("adec_shadow_rows","machine_id,shadow_id,project_id,kind,at,pii,subject_id,choice,effort,margin,abstain,fallback_applied,proposal_sha256,row,outcome_label,outcome_at,outcome_sha256,ingested_at",
+        "SELECT machine_id,shadow_id,project_id,kind,at,pii,subject_id,choice,effort,margin,abstain,fallback_applied,proposal_sha256,row,outcome_label,outcome_at,outcome_sha256,ingested_at FROM adec_shadow_rows"),
+    table!("adec_cursors","machine_id,source,cursor,updated_at","SELECT machine_id,source,cursor,updated_at FROM adec_cursors"),
 ];
 
 pub(super) const SOURCE_TABLES: &[&str] = &[
@@ -135,6 +138,8 @@ pub(super) const SOURCE_TABLES: &[&str] = &[
     "arev_reviews",
     "arev_resolutions",
     "arev_cursors",
+    "adec_shadow_rows",
+    "adec_cursors",
     "index_sequence",
     "sqlite_sequence",
     "fts_items",

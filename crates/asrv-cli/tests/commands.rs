@@ -2141,3 +2141,190 @@ fi
     assert!(received.try_recv().is_err());
     assert!(!args().contains("--with-text"));
 }
+
+#[cfg(unix)]
+#[test]
+fn adec_push_resumes_across_month_files_and_advances_past_skipped_lines() {
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        os::unix::fs::PermissionsExt,
+        sync::{Arc, Mutex, mpsc},
+        time::Duration,
+    };
+
+    let data = tempdir().unwrap();
+    let fake = tempdir().unwrap();
+    let bin = tempdir().unwrap();
+    let executable = bin.path().join("adec");
+    // A fake agent-decide: it logs its arguments and prints the canned export for the
+    // cursor it was given, so each run resumes where the stored cursor points.
+    fs::write(
+        &executable,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{dir}/args'
+if [ "$*" = 'manifest --json' ]; then
+    /bin/cat '{dir}/manifest'
+    exit 0
+fi
+cursor=start
+previous=
+for argument in "$@"; do
+    [ "$previous" = --cursor ] && cursor="$argument"
+    previous="$argument"
+done
+/bin/cat "{dir}/export-$cursor"
+"#,
+            dir = fake.path().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        fake.path().join("manifest"),
+        r#"{"name":"@staix/agent-decide","version":"0.3.1"}"#,
+    )
+    .unwrap();
+    let first = include_str!("fixtures/adec-v0.3.1-first.jsonl");
+    let resume = include_str!("fixtures/adec-v0.3.1-resume.jsonl");
+    let torn = include_str!("fixtures/adec-v0.3.1-torn.jsonl");
+    let next = |export: &str| {
+        serde_json::from_str::<Value>(export.lines().last().unwrap()).unwrap()["nextCursor"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    fs::write(fake.path().join("export-start"), first).unwrap();
+    fs::write(fake.path().join(format!("export-{}", next(first))), resume).unwrap();
+    fs::write(fake.path().join(format!("export-{}", next(resume))), torn).unwrap();
+
+    // A fake asrv server that stores the cursor it is told to advance, with the fence.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let stored: Arc<Mutex<Option<String>>> = Arc::default();
+    let server_cursor = Arc::clone(&stored);
+    let (uploads, received) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            let target = line.split(' ').nth(1).unwrap().to_owned();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                request.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; length];
+            request.read_exact(&mut bytes).unwrap();
+            let reply = if target.starts_with("/v1/ingest/adec/cursor") {
+                json!({"cursor":*server_cursor.lock().unwrap()})
+            } else {
+                let input: Value = serde_json::from_slice(&bytes).unwrap();
+                if let Some(cursor) = input.get("cursor") {
+                    let mut current = server_cursor.lock().unwrap();
+                    assert_eq!(cursor["expected"].as_str(), current.as_deref());
+                    *current = Some(cursor["next"].as_str().unwrap().to_owned());
+                }
+                let uploaded = input["rows"].as_array().unwrap().len();
+                uploads.send(input).unwrap();
+                json!({"uploaded":uploaded,"deduped":0,"droppedSecret":0,
+                    "droppedDenyPath":0,"droppedPii":0,"queuedEmbeddings":0})
+            };
+            let body = reply.to_string();
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    let push = || {
+        Command::new(env!("CARGO_BIN_EXE_asrv"))
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("ASRV_HOME", data.path())
+            .args(["push", "--adec", "--adec-project", "example/demo"])
+            .args(["--machine-id", "fixture", "--endpoint", &endpoint, "--json"])
+            .output()
+            .unwrap()
+    };
+
+    // November file, then the December file from the stored cursor.
+    for (rows, cursor) in [(2, next(first)), (1, next(resume))] {
+        let output = push();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["adecCursorAdvanced"], true);
+        assert_eq!(report["adecGap"], Value::Null);
+        let upload = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(upload["machineId"], "fixture");
+        assert_eq!(upload["projectId"], "example/demo");
+        assert_eq!(upload["rows"].as_array().unwrap().len(), rows);
+        assert_eq!(stored.lock().unwrap().as_deref(), Some(cursor.as_str()));
+    }
+    let rows: Vec<Value> = received.try_iter().collect();
+    assert!(rows.is_empty());
+
+    // A trailing unterminated line is a gap, but nextCursor stops before it: the
+    // cursor move is still sent and the stored cursor does not change.
+    let gap = push();
+    assert!(gap.status.success(), "{:?}", gap.stderr);
+    let report: Value = serde_json::from_slice(&gap.stdout).unwrap();
+    assert_eq!(
+        report["adecGap"],
+        json!({"incomplete":true,"tornLines":1,"invalidRows":0})
+    );
+    assert_eq!(report["adecCursorAdvanced"], false);
+    assert!(String::from_utf8_lossy(&gap.stderr).contains("adec export gap"));
+    let upload = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(upload["cursor"]["next"], next(resume));
+    assert_eq!(
+        stored.lock().unwrap().as_deref(),
+        Some(next(resume).as_str())
+    );
+
+    // Invalid rows and committed torn lines are permanent upstream: the export moves past
+    // them, so the cursor advances and the gap is still reported.
+    let invalid = include_str!("fixtures/adec-v0.3.1-invalid.jsonl");
+    fs::write(
+        fake.path().join(format!("export-{}", next(resume))),
+        invalid,
+    )
+    .unwrap();
+    let skipped = push();
+    assert!(skipped.status.success(), "{:?}", skipped.stderr);
+    let report: Value = serde_json::from_slice(&skipped.stdout).unwrap();
+    assert_eq!(
+        report["adecGap"],
+        json!({"incomplete":true,"tornLines":0,"invalidRows":2})
+    );
+    assert_eq!(report["adecCursorAdvanced"], true);
+    received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        stored.lock().unwrap().as_deref(),
+        Some(next(invalid).as_str())
+    );
+
+    // Only the pinned release is accepted, and nothing is read before the gate.
+    fs::write(fake.path().join("manifest"), r#"{"version":"0.3.0"}"#).unwrap();
+    let old = push();
+    assert!(!old.status.success());
+    assert!(String::from_utf8_lossy(&old.stderr).contains("0.3.1"));
+    let args = fs::read_to_string(fake.path().join("args")).unwrap();
+    assert!(
+        args.lines()
+            .all(|line| line == "manifest --json"
+                || line.starts_with("shadow export --format jsonl"))
+    );
+}

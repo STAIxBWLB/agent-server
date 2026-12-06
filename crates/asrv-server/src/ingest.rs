@@ -19,8 +19,15 @@ use sha2::{Digest, Sha256};
 
 use crate::{auth::Authenticated, http::AppState, unix_seconds};
 
+#[path = "ingest/adec.rs"]
+mod adec;
 #[path = "ingest/arev.rs"]
 mod arev;
+pub use adec::{
+    ADEC_EXPORT_SCHEMA, AdecBundle, AdecCursor, AdecCursorState, AdecDecisionRow, AdecOutcomeRow,
+    AdecRouteRow, AdecRow, adec_row_valid, adec_source, screen_adec,
+};
+pub(crate) use adec::{adec_cursor, ingest_adec};
 pub use arev::{
     AREV_EXPORT_SCHEMA, ArevBundle, ArevCursor, ArevCursorState, ArevFinding, ArevRecordRow,
     ArevResolveRow, ArevReviewer, ArevRow, arev_edges, arev_source, screen_arev,

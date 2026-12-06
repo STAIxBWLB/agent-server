@@ -28,6 +28,8 @@ const INSERT_LEGACY: &str =
 const READ_JOB: &str =
     "SELECT state, attempts, max_attempts, error_class FROM jobs WHERE dedupe_key = $1";
 
+#[path = "suite/adec.rs"]
+mod adec;
 #[path = "suite/advanced.rs"]
 mod advanced;
 #[path = "suite/arev.rs"]
@@ -170,6 +172,16 @@ mod sqlite_backend {
             arev_rows_dedupe_and_cursor_advances_only_from_its_expected_value
         );
     }
+
+    mod adec {
+        use super::sqlite;
+        backend_tests!(
+            adec,
+            sqlite,
+            true,
+            adec_shadows_keep_pii_and_outcomes_and_fence_the_cursor
+        );
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -259,6 +271,16 @@ mod postgres_backend {
             postgres,
             enabled(),
             arev_rows_dedupe_and_cursor_advances_only_from_its_expected_value
+        );
+    }
+
+    mod adec {
+        use super::{enabled, postgres};
+        backend_tests!(
+            adec,
+            postgres,
+            enabled(),
+            adec_shadows_keep_pii_and_outcomes_and_fence_the_cursor
         );
     }
 

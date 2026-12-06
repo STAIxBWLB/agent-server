@@ -229,6 +229,40 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
         )
         .unwrap();
     storage
+        .ingest_adec(
+            &crate::AdecIngest {
+                machine_id: "fixture",
+                project_id: "example/demo",
+                source: "adec:example/demo",
+                proposals: &[crate::AdecProposal {
+                    shadow_id: "11111111111111111111111111111111",
+                    kind: "decision",
+                    at: "2026-11-30T10:00:00.000Z",
+                    pii: None,
+                    subject_id: "review-needed",
+                    choice: Some("yes"),
+                    effort: None,
+                    margin: "0.4",
+                    abstain: Some(false),
+                    fallback_applied: None,
+                    content_sha256: HASH,
+                    row: "{}",
+                }],
+                outcomes: &[crate::AdecOutcome {
+                    shadow_id: "11111111111111111111111111111111",
+                    at: "2026-12-01T09:00:00.000Z",
+                    label: "accepted",
+                    content_sha256: HASH,
+                }],
+                cursor: Some(crate::AdecCursorAdvance {
+                    expected: None,
+                    next: "cursor-1",
+                }),
+            },
+            110,
+        )
+        .unwrap();
+    storage
 }
 
 fn item_for_machine<'a>(key: &'a ItemKey, machine_id: &'a str) -> IndexItem<'a> {
