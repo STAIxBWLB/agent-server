@@ -206,8 +206,13 @@ pub(super) fn finish(
             for source in &draft.source_refs {
                 current &= tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM vmem_notes
-                        WHERE vault_id=?1 AND stem=?2 AND content_sha256=?3)",
-                    params![input.vault, source.id, source.sha256],
+                        WHERE vault_id=?1 AND stem=?2 AND (content_sha256=?3 OR ?4))",
+                    params![
+                        input.vault,
+                        source.id,
+                        source.sha256,
+                        draft.source_is_existence_only(source)
+                    ],
                     |row| row.get::<_, bool>(0),
                 )?;
             }

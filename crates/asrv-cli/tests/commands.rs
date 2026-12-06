@@ -508,11 +508,15 @@ fn reviewed_assertion_export_refuses_whole_batch_and_ack_leaves_pending() {
             privacy_tier: PrivacyTier::Private,
         }])
         .unwrap();
+    let timestamp = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let created_at = format!("{}.000Z", &timestamp[..19]);
     let draft = |vault, hash| {
         serde_json::from_value::<NewProposal>(json!({
             "target":"vmem","scope":vault,"kind":"assertion","expectedSha":hash,
             "producer":{"provider":"fixture","model":"served-model","version":"1",
-                "promptSha256":"a".repeat(64),"createdAt":"2026-01-02T03:04:05.000Z"},
+                "promptSha256":"a".repeat(64),"createdAt":created_at},
             "sourceRefs":[{"kind":"vmem","id":"alpha","sha256":hash}],
             "payload":{"subject":"s:alpha","relation":"status","value":"active",
                 "validFrom":"2026-01","evidenceQuote":"The project is active.","expectedSha":hash},
@@ -529,7 +533,7 @@ fn reviewed_assertion_export_refuses_whole_batch_and_ack_leaves_pending() {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server_storage = Arc::clone(&storage);
     let server = std::thread::spawn(move || {
-        for _ in 0..6 {
+        for _ in 0..7 {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -554,7 +558,13 @@ fn reviewed_assertion_export_refuses_whole_batch_and_ack_leaves_pending() {
             }
             let mut bytes = vec![0; length];
             request.read_exact(&mut bytes).unwrap();
-            let value = if first_line.starts_with("POST ") {
+            let value = if first_line.starts_with("POST /v1/proposals/stale-all/ack ") {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&bytes).unwrap(),
+                    json!({"target":"vmem","scope":"fixture"})
+                );
+                json!({"acknowledged":server_storage.ack_stale_proposals(ProposalTarget::Vmem, "fixture").unwrap()})
+            } else if first_line.starts_with("POST ") {
                 assert_eq!(
                     first_line.trim_end(),
                     format!("POST /v1/proposals/{id}/ack HTTP/1.1")
@@ -653,7 +663,9 @@ fn reviewed_assertion_export_refuses_whole_batch_and_ack_leaves_pending() {
         &["--assertion", &stale_arg, "--evidence-prefix", "vault"],
     );
     assert!(!stale_run.status.success());
-    assert!(String::from_utf8_lossy(&stale_run.stderr).contains("assertion is stale"));
+    assert!(
+        String::from_utf8_lossy(&stale_run.stderr).contains("not pending in the requested vault")
+    );
     assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
 
     let selected = export(
@@ -672,7 +684,9 @@ fn reviewed_assertion_export_refuses_whole_batch_and_ack_leaves_pending() {
         &fs::read(out.path().join(format!("proposal-{id}-fact.json"))).unwrap(),
     )
     .unwrap();
-    assert_eq!(fact, fixture["fact"]);
+    let mut expected = fixture["fact"].clone();
+    expected["createdAt"] = json!(created_at);
+    assert_eq!(fact, expected);
 
     let ack = run(
         data.path(),
@@ -714,6 +728,26 @@ fn reviewed_assertion_export_refuses_whole_batch_and_ack_leaves_pending() {
             .unwrap()
             .iter()
             .all(|item| item["id"] != id)
+    );
+    let bulk = run(
+        data.path(),
+        &[
+            "proposals",
+            "ack",
+            "--stale-all",
+            "--target",
+            "vmem",
+            "--scope",
+            "fixture",
+            "--endpoint",
+            &endpoint,
+            "--json",
+        ],
+    );
+    assert!(bulk.status.success(), "{:?}", bulk.stderr);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bulk.stdout).unwrap()["acknowledged"],
+        1
     );
     server.join().unwrap();
 }

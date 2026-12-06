@@ -163,6 +163,7 @@ pub trait StorageBackend: Send + Sync {
     fn insert_proposal(&self, proposal: &NewProposal) -> Result<i64>;
     fn list_proposals(&self, query: &ProposalQuery) -> Result<ProposalPage>;
     fn ack_proposal(&self, id: i64, ack: &ProposalAck) -> Result<Proposal>;
+    fn ack_stale_proposals(&self, target: ProposalTarget, scope: &str) -> Result<u64>;
 
     fn queue_vmem_enrichment(&self, recipe: &VmemEnrichmentRecipe<'_>, now: i64) -> Result<()>;
     fn vmem_enrichment_input(

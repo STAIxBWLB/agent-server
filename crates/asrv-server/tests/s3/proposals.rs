@@ -41,7 +41,9 @@ fn vmem_proposal(hash: &str) -> NewProposal {
             model: "example-model".into(),
             version: "1".into(),
             prompt_sha256: "a".repeat(64),
-            created_at: "2026-01-02T03:04:05Z".into(),
+            created_at: time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
         },
         source_refs: vec![ProposalSourceRef {
             kind: ProposalTarget::Vmem,
@@ -227,7 +229,9 @@ async fn enrichment_proposals_page_and_ack_without_polluting_search() {
         .0,
         StatusCode::OK
     );
-    let (_, stale) = call(&app, &token, list, None).await;
+    assert_eq!(call(&app, &token, list, None).await.1["items"], json!([]));
+    let stale_list = "/v1/proposals?target=vmem&scope=vault&status=stale";
+    let (_, stale) = call(&app, &token, stale_list, None).await;
     assert_eq!(stale["items"][0]["id"], second);
     assert_eq!(stale["items"][0]["status"], "stale");
     assert_eq!(
@@ -235,10 +239,14 @@ async fn enrichment_proposals_page_and_ack_without_polluting_search() {
         (StatusCode::CONFLICT, json!({"error":"proposal_stale"}))
     );
     assert_eq!(
-        call(&app, &token, &second_ack, Some(json!({"status":"stale"})))
-            .await
-            .0,
-        StatusCode::OK
+        call(
+            &app,
+            &token,
+            "/v1/proposals/stale-all/ack",
+            Some(json!({"target":"vmem","scope":"vault"}))
+        )
+        .await,
+        (StatusCode::OK, json!({"acknowledged":1}))
     );
     let (_, pending) = call(&app, &token, list, None).await;
     assert_eq!(pending["items"], json!([]));

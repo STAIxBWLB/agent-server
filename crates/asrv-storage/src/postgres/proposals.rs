@@ -2,6 +2,20 @@ use super::*;
 
 pub(super) fn insert(tx: &mut Transaction<'_>, proposal: &NewProposal) -> Result<i64> {
     proposal.validate()?;
+    let fingerprint = proposal.fingerprint()?;
+    // Each insert scans the scope's decision history, so cost grows linearly with
+    // applied and rejected drafts. Backfill and index fingerprints if large scopes
+    // make this scan a bottleneck.
+    for row in tx.query(
+        "SELECT id, draft FROM proposals WHERE target=$1 AND scope_id=$2
+         AND status IN ('applied','rejected') ORDER BY id",
+        &[&proposal.target.as_str(), &proposal.scope],
+    )? {
+        let old: NewProposal = serde_json::from_str(row.get(1))?;
+        if old.fingerprint()? == fingerprint {
+            return Ok(row.get(0));
+        }
+    }
     let draft = serde_json::to_string(proposal)?;
     let id = tx
         .query_one(
@@ -34,7 +48,7 @@ pub(super) fn list(db: &mut Client, query: &ProposalQuery) -> Result<ProposalPag
     let rows = db.query(
         "SELECT id,current_status,draft,receipt FROM current_proposals
          WHERE target=$1 AND scope_id=$2 AND id>$3
-           AND (current_status=$4 OR ($4='pending' AND status='pending' AND current_status='stale'))
+           AND current_status=$4
          ORDER BY id LIMIT $5",
         &[
             &query.target.as_str(),
@@ -58,6 +72,20 @@ pub(super) fn list(db: &mut Client, query: &ProposalQuery) -> Result<ProposalPag
         items,
         next_after_id,
     })
+}
+
+pub(super) fn ack_stale(
+    tx: &mut Transaction<'_>,
+    target: ProposalTarget,
+    scope: &str,
+) -> Result<u64> {
+    Ok(tx.execute(
+        "UPDATE proposals SET status='stale' WHERE id IN (
+            SELECT id FROM current_proposals WHERE target=$1 AND scope_id=$2
+            AND status IN ('pending','pulled') AND current_status='stale'
+        )",
+        &[&target.as_str(), &scope],
+    )?)
 }
 
 pub(super) fn ack(tx: &mut Transaction<'_>, id: i64, ack: &ProposalAck) -> Result<Proposal> {
@@ -96,8 +124,8 @@ pub(super) fn ack(tx: &mut Transaction<'_>, id: i64, ack: &ProposalAck) -> Resul
 pub(super) fn current_sources(tx: &mut Transaction<'_>, draft: &NewProposal) -> Result<bool> {
     for source in &draft.source_refs {
         if !tx.query_one(
-            "SELECT EXISTS (SELECT 1 FROM items WHERE kind=$1 AND scope_id=$2 AND item_id=$3 AND content_sha256=$4)",
-            &[&source.kind.as_str(),&draft.scope,&source.id,&source.sha256],
+            "SELECT EXISTS (SELECT 1 FROM items WHERE kind=$1 AND scope_id=$2 AND item_id=$3 AND (content_sha256=$4 OR $5))",
+            &[&source.kind.as_str(),&draft.scope,&source.id,&source.sha256,&draft.source_is_existence_only(source)],
         )?.get::<_,bool>(0) {
             return Ok(false);
         }

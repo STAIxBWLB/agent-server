@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use asrv_storage::{ProposalAck, ProposalError, ProposalQuery};
+use asrv_storage::{ProposalAck, ProposalError, ProposalQuery, ProposalTarget};
 use axum::{
     Json,
     extract::{
@@ -30,10 +30,24 @@ pub(crate) async fn list(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProposalScope {
+    target: ProposalTarget,
+    scope: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum AckInput {
+    Single(ProposalAck),
+    Bulk(ProposalScope),
+}
+
 pub(crate) async fn ack(
     State(state): State<Arc<AppState>>,
-    id: Result<Path<i64>, PathRejection>,
-    input: Result<Json<ProposalAck>, JsonRejection>,
+    id: Result<Path<String>, PathRejection>,
+    input: Result<Json<AckInput>, JsonRejection>,
 ) -> Response {
     let Ok(Path(id)) = id else {
         return error(StatusCode::BAD_REQUEST, "invalid_proposal_ack");
@@ -44,6 +58,25 @@ pub(crate) async fn ack(
             return error(StatusCode::PAYLOAD_TOO_LARGE, "proposal_ack_too_large");
         }
         Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_proposal_ack"),
+    };
+    if id == "stale-all" {
+        let AckInput::Bulk(ProposalScope { target, scope }) = input else {
+            return error(StatusCode::BAD_REQUEST, "invalid_proposal_ack");
+        };
+        return match tokio::task::spawn_blocking(move || {
+            state.storage.ack_stale_proposals(target, &scope)
+        })
+        .await
+        {
+            Ok(Ok(count)) => Json(json!({"acknowledged": count})).into_response(),
+            Ok(Err(failure)) if failure.downcast_ref() == Some(&ProposalError::Invalid) => {
+                error(StatusCode::BAD_REQUEST, "invalid_proposal_ack")
+            }
+            _ => error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
+        };
+    }
+    let (Ok(id), AckInput::Single(input)) = (id.parse(), input) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_proposal_ack");
     };
     match tokio::task::spawn_blocking(move || state.storage.ack_proposal(id, &input)).await {
         Ok(Ok(proposal)) => Json(proposal).into_response(),

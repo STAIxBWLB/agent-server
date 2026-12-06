@@ -2,7 +2,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::{
     NewProposal, Proposal, ProposalAck, ProposalError, ProposalOrigin, ProposalPage, ProposalQuery,
-    ProposalStatus, Result,
+    ProposalStatus, ProposalTarget, Result,
 };
 
 pub(super) const SCHEMA: &str = "
@@ -38,6 +38,8 @@ SELECT p.*, CASE WHEN p.status IN ('pending', 'pulled') AND EXISTS (
 FROM proposals p;
 ";
 
+pub(super) const LIFECYCLE_SCHEMA: &str = include_str!("proposal_lifecycle.sql");
+
 pub(super) fn insert(db: &mut Connection, proposal: &NewProposal) -> Result<i64> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id = insert_in_transaction(&tx, proposal)?;
@@ -50,6 +52,21 @@ pub(super) fn insert_in_transaction(
     proposal: &NewProposal,
 ) -> Result<i64> {
     proposal.validate()?;
+    let fingerprint = proposal.fingerprint()?;
+    // Each insert scans the scope's decision history, so cost grows linearly with
+    // applied and rejected drafts. Backfill and index fingerprints if large scopes
+    // make this scan a bottleneck.
+    let mut previous = tx.prepare(
+        "SELECT id, draft FROM proposals WHERE target=?1 AND scope_id=?2
+         AND status IN ('applied','rejected') ORDER BY id",
+    )?;
+    let mut rows = previous.query(params![proposal.target.as_str(), proposal.scope])?;
+    while let Some(row) = rows.next()? {
+        let old: NewProposal = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        if old.fingerprint()? == fingerprint {
+            return Ok(row.get(0)?);
+        }
+    }
     let draft = serde_json::to_string(proposal)?;
     let id = tx.query_row(
         "INSERT INTO proposals (target, scope_id, draft) VALUES (?1, ?2, ?3) RETURNING id",
@@ -71,7 +88,7 @@ pub(super) fn list(db: &Connection, query: &ProposalQuery) -> Result<ProposalPag
         "SELECT id, current_status, draft, local_receipt_id
          FROM current_proposals
          WHERE target=?1 AND scope_id=?2 AND id>?3
-           AND (current_status=?4 OR (?4='pending' AND status='pending' AND current_status='stale'))
+           AND current_status=?4
          ORDER BY id LIMIT ?5",
     )?;
     let mut rows = statement.query(params![
@@ -94,6 +111,19 @@ pub(super) fn list(db: &Connection, query: &ProposalQuery) -> Result<ProposalPag
         items,
         next_after_id,
     })
+}
+
+pub(super) fn ack_stale(db: &mut Connection, target: ProposalTarget, scope: &str) -> Result<u64> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE proposals SET status='stale' WHERE id IN (
+            SELECT id FROM current_proposals WHERE target=?1 AND scope_id=?2
+            AND status IN ('pending','pulled') AND current_status='stale'
+        )",
+        params![target.as_str(), scope],
+    )?;
+    tx.commit()?;
+    Ok(changed as u64)
 }
 
 pub(super) fn ack(db: &mut Connection, id: i64, ack: &ProposalAck) -> Result<Proposal> {
