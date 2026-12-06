@@ -377,3 +377,126 @@ fn search_filters_distinguish_projects_vaults_and_source_kinds() {
         }
     }
 }
+
+#[test]
+fn cjk_migration_backfills_particles_and_preserves_latin_ranking() {
+    use asrv_index::CJK_LEXICAL_SCHEMA;
+
+    let mut db = Connection::open_in_memory().unwrap();
+    migrate(&mut db, &[HYBRID_SCHEMA]).unwrap();
+    let key = |scope, id: &str| ItemKey {
+        scope,
+        scope_id: "fixture".into(),
+        item_id: id.into(),
+    };
+    let particle = key(ItemScope::Vmem, "particle");
+    let separated = key(ItemScope::Amem, "separated");
+    let exact = key(ItemScope::Amem, "exact");
+    let unrelated = key(ItemScope::Vmem, "unrelated");
+    HybridIndex::new(&mut db)
+        .upsert_items(&[
+            item(&particle, FIRST_SHA, "사업단은 서버를 운영합니다. archive"),
+            item(
+                &separated,
+                FIRST_SHA,
+                "다른 사업 장소에서 업단 발표. archive archive",
+            ),
+            item(&exact, FIRST_SHA, "사업단 정리"),
+            item(&unrelated, FIRST_SHA, "archive server fixture"),
+        ])
+        .unwrap();
+    let latin = |db: &mut Connection| {
+        HybridIndex::new(db)
+            .search_lexical("archive", SearchFilter::default(), 10)
+            .unwrap()
+            .into_iter()
+            .map(|hit| (hit.key, hit.score.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    let before = latin(&mut db);
+    assert_eq!(before.len(), 3);
+    migrate(&mut db, &[HYBRID_SCHEMA, CJK_LEXICAL_SCHEMA]).unwrap();
+    assert_eq!(latin(&mut db), before);
+    let index = HybridIndex::new(&mut db);
+    let search = |query| {
+        index
+            .search_lexical(query, SearchFilter::default(), 10)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.key)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(search("사업단"), [exact, particle.clone()]);
+    assert_eq!(search("서버"), std::slice::from_ref(&particle));
+    assert_eq!(search("서버 archive"), std::slice::from_ref(&particle));
+    assert_eq!(search("사업단! archive"), [particle]);
+}
+
+#[test]
+fn cjk_index_stays_current_and_respects_scopes_and_run_boundaries() {
+    use asrv_index::CJK_LEXICAL_SCHEMA;
+
+    let mut db = Connection::open_in_memory().unwrap();
+    migrate(&mut db, &[HYBRID_SCHEMA, CJK_LEXICAL_SCHEMA]).unwrap();
+    let key = |scope, id: &str| ItemKey {
+        scope,
+        scope_id: "fixture".into(),
+        item_id: id.into(),
+    };
+    let updated = key(ItemScope::Vmem, "note");
+    let amem = key(ItemScope::Amem, "entry");
+    let decoy = key(ItemScope::Vmem, "decoy");
+    let mut index = HybridIndex::new(&mut db);
+    index
+        .upsert_items(&[
+            item(&updated, FIRST_SHA, "서버를 운영합니다."),
+            item(&amem, FIRST_SHA, "서버를 검토합니다."),
+            item(&decoy, FIRST_SHA, "서울과 울산을 비교합니다."),
+        ])
+        .unwrap();
+    let filter = SearchFilter {
+        scope: Some(ItemScope::Vmem),
+        ..Default::default()
+    };
+    assert_eq!(
+        index.search_lexical("서버", filter, 10).unwrap()[0].key,
+        updated
+    );
+    // The two grams are present, but belong to separate runs.
+    assert!(
+        index
+            .search_lexical("서울울", filter, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        index
+            .search_lexical("서울산", filter, 10)
+            .unwrap()
+            .is_empty()
+    );
+    index
+        .upsert_items(&[item(&updated, NEXT_SHA, "서버를 교체했습니다. 東京駅前")])
+        .unwrap();
+    let japanese = index.search_lexical("東京駅", filter, 10).unwrap();
+    assert_eq!(japanese[0].key, updated);
+    assert_eq!(japanese[0].content_sha256, NEXT_SHA);
+    // NFD query is normalized using the same NFC rule as the index.
+    assert_eq!(
+        index.search_lexical("서버", filter, 10).unwrap()[0].key,
+        updated
+    );
+    index
+        .upsert_items(&[item(&updated, FIRST_SHA, "교체 완료")])
+        .unwrap();
+    assert!(index.search_lexical("서버", filter, 10).unwrap().is_empty());
+
+    db.execute("DELETE FROM amem_entries WHERE entry_id='entry'", [])
+        .unwrap();
+    assert!(
+        HybridIndex::new(&mut db)
+            .search_lexical("서버", SearchFilter::default(), 10)
+            .unwrap()
+            .is_empty()
+    );
+}

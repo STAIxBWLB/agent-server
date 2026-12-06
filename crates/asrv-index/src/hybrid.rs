@@ -167,6 +167,7 @@ impl<'a> HybridIndex<'a> {
         tx: &Transaction<'_>,
         items: &[IndexItem<'_>],
     ) -> Result<()> {
+        let cjk_indexed = crate::cjk::indexed(tx)?;
         for item in items {
             let key = item.key;
             if key.scope_id.trim().is_empty()
@@ -232,6 +233,12 @@ impl<'a> HybridIndex<'a> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![fts_id, key.scope.sql(), key.scope_id, key.item_id, item.content_sha256, item.body],
             )?;
+            if cjk_indexed {
+                tx.execute(
+                    "INSERT OR REPLACE INTO fts_cjk(rowid, grams) VALUES (?1, ?2)",
+                    params![fts_id, crate::cjk::grams(item.body)],
+                )?;
+            }
         }
         Ok(())
     }
@@ -314,14 +321,20 @@ impl<'a> HybridIndex<'a> {
         filter: SearchFilter<'_>,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        let query = query
-            .split_whitespace()
-            .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        if query.is_empty() || limit == 0 {
+        if query.trim().is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        if !query.is_ascii() {
+            let terms = crate::cjk::split_terms(query);
+            if !terms.runs.is_empty() && crate::cjk::indexed(self.connection)? {
+                return self.search_cjk(&terms, filter, limit);
+            }
+        }
+        let query = query
+            .split_whitespace()
+            .map(crate::cjk::quote)
+            .collect::<Vec<_>>()
+            .join(" AND ");
         let mut stmt = self.connection.prepare(
             "SELECT kind, scope_id, item_id, content_sha256, -bm25(fts_items) AS score
              FROM fts_items WHERE fts_items MATCH ?1
@@ -337,6 +350,43 @@ impl<'a> HybridIndex<'a> {
             filter.project_id,
             filter.vault_id,
             i64::try_from(limit).unwrap_or(i64::MAX)
+        ])?;
+        let mut hits = Vec::new();
+        while let Some(row) = rows.next()? {
+            hits.push(SearchHit {
+                key: key_from_row(row)?,
+                content_sha256: row.get(3)?,
+                score: row.get(4)?,
+            });
+        }
+        Ok(hits)
+    }
+
+    fn search_cjk(
+        &self,
+        terms: &crate::cjk::SearchTerms,
+        filter: SearchFilter<'_>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT f.kind, f.scope_id, f.item_id, f.content_sha256, -bm25(fts_cjk) AS score
+             FROM fts_cjk JOIN fts_items f ON f.rowid=fts_cjk.rowid
+             WHERE fts_cjk MATCH ?1
+               AND (?2 IS NULL OR f.kind=?2)
+               AND ((?3 IS NULL AND ?4 IS NULL)
+                    OR (f.kind='amem' AND f.scope_id=?3) OR (f.kind='vmem' AND f.scope_id=?4))
+               AND (?6='' OR f.rowid IN (SELECT rowid FROM fts_items WHERE fts_items MATCH CASE WHEN ?6='' THEN '\"\"' ELSE ?6 END))
+             ORDER BY (f.rowid IN (SELECT rowid FROM fts_items WHERE fts_items MATCH ?7)) DESC,
+               score DESC, f.kind, f.scope_id, f.item_id LIMIT ?5",
+        )?;
+        let mut rows = stmt.query(params![
+            terms.runs.join(" AND "),
+            filter.scope.map(ItemScope::sql),
+            filter.project_id,
+            filter.vault_id,
+            i64::try_from(limit).unwrap_or(i64::MAX),
+            terms.tokens.join(" AND "),
+            terms.exact_runs.join(" AND "),
         ])?;
         let mut hits = Vec::new();
         while let Some(row) = rows.next()? {

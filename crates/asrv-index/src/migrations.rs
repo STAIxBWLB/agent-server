@@ -84,6 +84,7 @@ pub fn migrate(
     let version = schema_version(&transaction)?;
     check_schema_version(version, latest)?;
     if version < latest {
+        crate::cjk::register_backfill(&transaction)?;
         for sql in &migrations[version as usize..] {
             transaction.execute_batch(sql)?;
         }
