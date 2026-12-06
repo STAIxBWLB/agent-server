@@ -32,6 +32,8 @@ const READ_JOB: &str =
 mod adec;
 #[path = "suite/advanced.rs"]
 mod advanced;
+#[path = "suite/ares.rs"]
+mod ares;
 #[path = "suite/arev.rs"]
 mod arev;
 #[path = "suite/core.rs"]
@@ -181,6 +183,16 @@ mod sqlite_backend {
             adec_shadows_keep_pii_and_outcomes_and_fence_the_cursor
         );
     }
+
+    mod ares {
+        use super::sqlite;
+        backend_tests!(
+            ares,
+            sqlite,
+            true,
+            ares_snapshots_replace_the_study_and_fence_the_cursor
+        );
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -280,6 +292,16 @@ mod postgres_backend {
             postgres,
             enabled(),
             adec_shadows_keep_pii_and_outcomes_and_fence_the_cursor
+        );
+    }
+
+    mod ares {
+        use super::{enabled, postgres};
+        backend_tests!(
+            ares,
+            postgres,
+            enabled(),
+            ares_snapshots_replace_the_study_and_fence_the_cursor
         );
     }
 

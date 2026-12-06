@@ -2144,6 +2144,189 @@ fi
 
 #[cfg(unix)]
 #[test]
+fn ares_push_sends_whole_snapshots_and_keeps_the_cursor_on_gaps() {
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        os::unix::fs::PermissionsExt,
+        sync::{Arc, Mutex, mpsc},
+        time::Duration,
+    };
+
+    let data = tempdir().unwrap();
+    let fake = tempdir().unwrap();
+    let bin = tempdir().unwrap();
+    let study = tempdir().unwrap();
+    let executable = bin.path().join("ares");
+    // A fake agent-research: it logs its arguments and prints the canned stream for the
+    // cursor it was given.
+    fs::write(
+        &executable,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{dir}/args'
+if [ "$*" = 'manifest --json' ]; then
+    /bin/cat '{dir}/manifest'
+    exit 0
+fi
+cursor=start
+previous=
+for argument in "$@"; do
+    [ "$previous" = --cursor ] && cursor="$argument"
+    previous="$argument"
+done
+/bin/cat "{dir}/stream-$cursor"
+"#,
+            dir = fake.path().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        fake.path().join("manifest"),
+        r#"{"v":1,"name":"ares","version":"0.10.0"}"#,
+    )
+    .unwrap();
+    let full = include_str!("fixtures/ares-v0.10.0-full.jsonl");
+    let second = include_str!("fixtures/ares-v0.10.0-second.jsonl");
+    let unchanged = include_str!("fixtures/ares-v0.10.0-unchanged.jsonl");
+    let next = |stream: &str| {
+        serde_json::from_str::<Value>(stream.lines().last().unwrap()).unwrap()["nextCursor"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    fs::write(fake.path().join("stream-start"), full).unwrap();
+    fs::write(fake.path().join(format!("stream-{}", next(full))), second).unwrap();
+    fs::write(
+        fake.path().join(format!("stream-{}", next(second))),
+        unchanged,
+    )
+    .unwrap();
+
+    // A fake asrv server that stores the cursor it is told to advance, with the fence.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let stored: Arc<Mutex<Option<String>>> = Arc::default();
+    let server_cursor = Arc::clone(&stored);
+    let (uploads, received) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            let target = line.split(' ').nth(1).unwrap().to_owned();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                request.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; length];
+            request.read_exact(&mut bytes).unwrap();
+            let reply = if target.starts_with("/v1/ingest/ares/cursor") {
+                json!({"cursor":*server_cursor.lock().unwrap()})
+            } else {
+                let input: Value = serde_json::from_slice(&bytes).unwrap();
+                if let Some(cursor) = input.get("cursor") {
+                    let mut current = server_cursor.lock().unwrap();
+                    assert_eq!(cursor["expected"].as_str(), current.as_deref());
+                    *current = Some(cursor["next"].as_str().unwrap().to_owned());
+                }
+                let uploaded = input["rows"].as_array().unwrap().len();
+                uploads.send(input).unwrap();
+                json!({"uploaded":uploaded,"deduped":0,"droppedSecret":0,
+                    "droppedDenyPath":0,"droppedPii":0,"queuedEmbeddings":0,"removed":0})
+            };
+            let body = reply.to_string();
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    let push = || {
+        Command::new(env!("CARGO_BIN_EXE_asrv"))
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("ASRV_HOME", data.path())
+            .arg("push")
+            .arg("--ares")
+            .arg(study.path())
+            .args(["--machine-id", "fixture", "--endpoint", &endpoint, "--json"])
+            .output()
+            .unwrap()
+    };
+
+    // The first snapshot, then the second from the stored cursor.
+    for (rows, cursor) in [(4, next(full)), (3, next(second))] {
+        let output = push();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["aresCursorAdvanced"], true);
+        assert_eq!(report["aresGap"], Value::Null);
+        let upload = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(upload["studyId"], "fd755a3f-7f3a-4617-bf88-4cef7affdec6");
+        let source = upload["source"].as_str().unwrap();
+        assert!(source.starts_with("ares-dir:") && source.len() == 73);
+        assert_eq!(upload["rows"].as_array().unwrap().len(), rows);
+        let text = upload.to_string();
+        assert!(!text.contains("question") && !text.contains("Does caching help"));
+        assert!(!text.contains(&*study.path().to_string_lossy()));
+        assert_eq!(stored.lock().unwrap().as_deref(), Some(cursor.as_str()));
+    }
+
+    // An unchanged study sends nothing.
+    let output = push();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["aresUnchanged"], true);
+    assert!(received.try_recv().is_err());
+
+    // An incomplete stream or a missing trailer sends nothing and keeps the cursor.
+    let truncated: String = second.lines().take(3).map(|l| format!("{l}\n")).collect();
+    for (stream, gap) in [
+        (
+            second.replace("\"incomplete\":false", "\"incomplete\":true"),
+            json!({"incomplete":true,"missingTrailer":false}),
+        ),
+        (truncated, json!({"incomplete":true,"missingTrailer":true})),
+    ] {
+        fs::write(fake.path().join(format!("stream-{}", next(second))), stream).unwrap();
+        let output = push();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["aresGap"], gap);
+        assert_eq!(report["aresCursorAdvanced"], false);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("ares stream gap"));
+        assert!(received.try_recv().is_err());
+        assert_eq!(
+            stored.lock().unwrap().as_deref(),
+            Some(next(second).as_str())
+        );
+    }
+
+    // Only the pinned release is accepted, and only the read-only stream is run.
+    fs::write(fake.path().join("manifest"), r#"{"version":"0.9.0"}"#).unwrap();
+    let old = push();
+    assert!(!old.status.success());
+    assert!(String::from_utf8_lossy(&old.stderr).contains("0.10.0"));
+    let args = fs::read_to_string(fake.path().join("args")).unwrap();
+    assert!(args.lines().all(|line| line == "manifest --json"
+        || (line.starts_with("study stream ") && line.contains("--format jsonl --read-only"))));
+}
+
+#[cfg(unix)]
+#[test]
 fn adec_push_resumes_across_month_files_and_advances_past_skipped_lines() {
     use serde_json::json;
     use std::{

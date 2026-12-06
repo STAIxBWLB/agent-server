@@ -13,6 +13,7 @@ use r2d2_postgres::PostgresConnectionManager;
 use crate::*;
 
 mod adec;
+mod ares;
 mod arev;
 mod cjk;
 mod embedding;
@@ -41,6 +42,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         (draft::jsonb->>'privacyTier' IS NULL OR
             (target = 'amem' AND draft::jsonb->>'privacyTier' IN ('public', 'private', 'pii')));",
     include_str!("postgres/adec.sql"),
+    include_str!("postgres/ares.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -697,6 +699,18 @@ impl StorageBackend for PostgresStorageBackend {
 
     fn adec_shadow(&self, machine_id: &str, shadow_id: &str) -> Result<Option<AdecShadow>> {
         adec::shadow(&mut *self.client()?, machine_id, shadow_id)
+    }
+
+    fn ingest_ares(&self, batch: &crate::AresSnapshot<'_>, now: i64) -> Result<crate::AresReport> {
+        self.write(|tx| ares::ingest(tx, batch, now))
+    }
+
+    fn ares_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {
+        ares::cursor(&mut *self.client()?, machine_id, source)
+    }
+
+    fn ares_rows(&self, study_id: &str) -> Result<Vec<crate::AresStoredRow>> {
+        ares::rows(&mut *self.client()?, study_id)
     }
 }
 

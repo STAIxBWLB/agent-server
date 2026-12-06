@@ -154,6 +154,7 @@ impl Snapshot<'_> {
             // Schemas before 16 have no arev tables; their targets stay empty.
             .filter(|projection| self.schema >= 16 || !projection.table.name.starts_with("arev_"))
             .filter(|projection| self.schema >= 18 || !projection.table.name.starts_with("adec_"))
+            .filter(|projection| self.schema >= 19 || !projection.table.name.starts_with("ares_"))
             .map(|mut projection| {
                 if self.schema == 13 && projection.table.name == "llm_usage" {
                     projection.query = "SELECT id,job_id,task_class,provider,model,prompt_tokens,

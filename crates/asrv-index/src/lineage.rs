@@ -75,7 +75,10 @@ pub fn valid_reference(reference: &str) -> bool {
         return false;
     }
     match reference.split_once(':') {
-        Some(("commit" | "mem" | "review" | "proposal", id)) => !id.is_empty(),
+        Some((
+            "commit" | "mem" | "review" | "proposal" | "card" | "attempt" | "ref" | "ev",
+            id,
+        )) => !id.is_empty(),
         Some(("task" | "vault" | "claim", qualified)) => qualified
             .split_once(':')
             .is_some_and(|(scope, id)| !scope.is_empty() && !id.is_empty()),

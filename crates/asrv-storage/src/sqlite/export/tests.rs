@@ -263,6 +263,27 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
         )
         .unwrap();
     storage
+        .ingest_ares(
+            &crate::AresSnapshot {
+                machine_id: "fixture",
+                study_id: "fd755a3f-7f3a-4617-bf88-4cef7affdec6",
+                rows: &[crate::AresRow {
+                    row_type: "study",
+                    row_key: "fd755a3f-7f3a-4617-bf88-4cef7affdec6",
+                    private: false,
+                    content_sha256: HASH,
+                    row: "{}",
+                }],
+                cursor: Some(crate::AresCursorAdvance {
+                    source: "ares-dir:fixture",
+                    expected: None,
+                    next: "v1:1:cursor",
+                }),
+            },
+            111,
+        )
+        .unwrap();
+    storage
 }
 
 fn item_for_machine<'a>(key: &'a ItemKey, machine_id: &'a str) -> IndexItem<'a> {

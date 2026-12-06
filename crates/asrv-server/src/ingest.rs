@@ -19,6 +19,8 @@ use crate::{auth::Authenticated, http::AppState, unix_seconds};
 
 #[path = "ingest/adec.rs"]
 mod adec;
+#[path = "ingest/ares.rs"]
+mod ares;
 #[path = "ingest/arev.rs"]
 mod arev;
 pub use adec::{
@@ -26,6 +28,12 @@ pub use adec::{
     AdecRouteRow, AdecRow, adec_row_valid, adec_source, screen_adec,
 };
 pub(crate) use adec::{adec_cursor, ingest_adec};
+pub use ares::{
+    ARES_STREAM_SCHEMA, AresAttemptRow, AresBundle, AresClaimRow, AresCounts, AresCursor,
+    AresCursorState, AresEdgeRow, AresReferenceRow, AresStreamRow, AresStudyRow, ares_edge,
+    screen_ares, valid_ares_source,
+};
+pub(crate) use ares::{ares_cursor, ingest_ares};
 pub use arev::{
     AREV_EXPORT_SCHEMA, ArevBundle, ArevCursor, ArevCursorState, ArevFinding, ArevRecordRow,
     ArevResolveRow, ArevReviewer, ArevRow, arev_edges, arev_source, screen_arev,
