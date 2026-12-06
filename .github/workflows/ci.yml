@@ -94,8 +94,9 @@ jobs:
           ASRV_TEST_PG_URL: postgres://postgres@localhost:${{ job.services.pgvector.ports[5432] }}/postgres
           CARGO_BUILD_JOBS: 2
         run: |
-          cargo clippy --locked -p asrv-storage --all-targets --features postgres -- -D warnings
+          cargo clippy --locked --workspace --all-targets --features asrv-cli/postgres -- -D warnings
           cargo test --locked -p asrv-storage --features postgres -- --test-threads=2
+          cargo test --locked -p asrv-cli --features postgres --test commands serve_selects_postgres_and_routes_ingest_search_and_status
       - if: matrix.os == 'ubuntu-latest'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -109,6 +110,9 @@ jobs:
         run: |
           unset ASRV_PUBLISH_HOST ASRV_ACCESS_TEAM ASRV_ACCESS_AUD
           docker compose --env-file .env.example config -q
+          docker compose --env-file .env.example --profile pg config -q
+          docker compose --env-file .env.example --profile pg --profile tunnel config --format json |
+            jq -e '.networks.postgres_internal.internal and (.services["asrv-postgres"].ports // [] | length == 0) and (.services["asrv-pg"].depends_on["asrv-postgres"].condition == "service_healthy")'
           docker compose --env-file .env.example config --format json |
             jq -e '.services.asrv.ports[0].host_ip == "127.0.0.1"'
           docker compose --env-file /dev/null config --format json |
@@ -151,3 +155,5 @@ jobs:
           done
           docker logs "$container"
           exit 1
+      - name: Verify PostgreSQL ingest and search in the server image
+        run: scripts/smoke-postgres-image.sh asrv-ci

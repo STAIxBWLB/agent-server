@@ -1106,3 +1106,147 @@ fi
     );
     server.join().unwrap();
 }
+
+#[test]
+fn sqlite_file_commands_refuse_postgres_before_opening_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"storage":{"driver":"postgres","url":"postgres://fixture:never-print-this@database.example.test/fixture"}}"#,
+    )
+    .unwrap();
+    let dest = dir.path().join("backup.db");
+    for args in [
+        vec!["backup", "--out", dest.to_str().unwrap()],
+        vec!["index", "rebuild", "--provider", "fixture"],
+        vec!["index", "switch", "--namespace", "fixture", "--confirm"],
+    ] {
+        let output = run(dir.path(), &args);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("storage.driver is postgres"), "{error}");
+        assert!(!error.contains("never-print-this"));
+    }
+    assert!(!dest.exists());
+    assert!(!dir.path().join("server.db").exists());
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn serve_selects_postgres_and_routes_ingest_search_and_status() {
+    use std::{net::TcpListener, process::Stdio, time::Duration};
+
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let Ok(url) = std::env::var("ASRV_TEST_PG_URL") else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"storage":{"driver":"postgres","url":"invalid-fixture-url"}}"#,
+    )
+    .unwrap();
+    let token_path = dir.path().join("token");
+    assert!(
+        run(
+            dir.path(),
+            &["token", "create", "--out", token_path.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+    let token = fs::read_to_string(token_path).unwrap();
+
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    drop(socket);
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _server = Server(
+        Command::new(env!("CARGO_BIN_EXE_asrv"))
+            .env_clear()
+            .env("ASRV_HOME", dir.path())
+            .env("ASRV_STORAGE_URL", url)
+            .args(["serve", "--port", &address.port().to_string()])
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let base = format!("http://{address}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let mut ready = false;
+    for _ in 0..30 {
+        if let Ok(response) = client.get(format!("{base}/v1/health")).send().await
+            && response.status().is_success()
+        {
+            let health: Value = response.json().await.unwrap();
+            assert_eq!(health["storage"], "postgres");
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "PostgreSQL-backed server did not become healthy");
+    let fixture = dir
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .trim_start_matches('.')
+        .to_string();
+    let body = "fixture evidence";
+    let sha = format!("{:x}", Sha256::digest(body));
+    let ingest: Value = client
+        .post(format!("{base}/v1/ingest/vmem"))
+        .bearer_auth(token.trim())
+        .json(
+            &json!({"machineId":"fixture","vaultId":fixture,"streamRevision":1,
+            "items":[{"stem":"fixture","body":body,"contentSha256":sha,"privacyTier":"standard"}]}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ingest["uploaded"], 1);
+    let search: Value = client
+        .post(format!("{base}/v1/search"))
+        .bearer_auth(token.trim())
+        .json(&json!({"query":"evidence","mode":"lexical","scope":"vmem","vaultId":fixture}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search["hits"][0]["contentSha256"], sha);
+    let status: Value = client
+        .get(format!("{base}/v1/status"))
+        .bearer_auth(token.trim())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["storage"], "postgres");
+    assert!(!dir.path().join("server.db").exists());
+}

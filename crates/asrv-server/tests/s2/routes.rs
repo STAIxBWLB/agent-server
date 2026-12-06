@@ -59,6 +59,7 @@ async fn ingest_auth_attribution_screening_cursors_and_delta() {
         access: None,
         started: Instant::now(),
         hygiene_status: Default::default(),
+        storage_driver: Default::default(),
     });
     let body = "A searchable note";
     let hash = format!("{:x}", Sha256::digest(body));
@@ -277,6 +278,7 @@ async fn hybrid_search_degrades_on_503_and_timeout_and_provider_rejects_alias() 
         access: None,
         started: Instant::now(),
         hygiene_status: Default::default(),
+        storage_driver: Default::default(),
     });
     let body = "useful semantic search";
     let hash = format!("{:x}", Sha256::digest(body));
@@ -392,6 +394,7 @@ async fn amem_ingest_requires_authored_attribution_and_queues_each_entry_once() 
         access: None,
         started: Instant::now(),
         hygiene_status: Default::default(),
+        storage_driver: Default::default(),
     });
     let seed = json!({"machineId":"fixture","vaultId":"example","streamRevision":1,
         "items":[{"stem":"seed","body":"seed","contentSha256":format!("{:x}", Sha256::digest("seed")),

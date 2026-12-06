@@ -94,7 +94,7 @@ jobs:
   image:
     needs: [version, package]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       TAG: ${{ needs.version.outputs.tag }}
     steps:
@@ -106,13 +106,8 @@ jobs:
           pattern: asrv-*
           path: dist
           merge-multiple: true
-      - name: Verify all release archives and stage the Linux binaries
-        run: |
-          set -euo pipefail
-          scripts/check-release-assets.sh "$TAG" dist
-          mkdir -p binaries/amd64 binaries/arm64
-          tar -xzf "dist/asrv-$TAG-x86_64-unknown-linux-gnu.tar.gz" -C binaries/amd64 asrv
-          tar -xzf "dist/asrv-$TAG-aarch64-unknown-linux-gnu.tar.gz" -C binaries/arm64 asrv
+      - name: Verify all release archives
+        run: scripts/check-release-assets.sh "$TAG" dist
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
         with:
           platforms: arm64
@@ -120,8 +115,8 @@ jobs:
       - name: Assemble the multi-architecture OCI archive
         run: |
           set -euo pipefail
-          docker buildx build --target packaged --platform linux/amd64,linux/arm64 \
-            --build-context release_assets=binaries --provenance=false --sbom=false \
+          docker buildx build --target final --platform linux/amd64,linux/arm64 \
+            --provenance=false --sbom=false \
             --tag "ghcr.io/staixbwlb/agent-server:${TAG#v}" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
@@ -154,6 +149,8 @@ jobs:
           done
           docker logs "$container"
           exit 1
+      - name: Verify PostgreSQL in the packaged amd64 image
+        run: scripts/smoke-postgres-image.sh asrv-packaged:smoke
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: oci-image
