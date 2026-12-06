@@ -866,7 +866,7 @@ pub fn proposal_lifecycle_preserves_rejection_and_link_binding(factory: Factory)
 
     let mut link = summary_draft(&old);
     link.kind = ProposalKind::InferLink;
-    link.payload = json!({"path":"notes/source.md","target":"target","expectedSha":old});
+    link.payload = json!({"path":"notes/source.md","target":"target","expectedSha":old,"rationale":"first explanation"});
     link.source_refs.push(ProposalSourceRef {
         kind: ProposalTarget::Vmem,
         id: target.item_id.clone(),
@@ -883,7 +883,28 @@ pub fn proposal_lifecycle_preserves_rejection_and_link_binding(factory: Factory)
         [link_id]
     );
 
+    storage
+        .ack_proposal(
+            link_id,
+            &ProposalAck {
+                status: ProposalStatus::Rejected,
+                local_receipt_id: None,
+            },
+        )
+        .unwrap();
+
+    let mut stale = summary_draft(&old);
+    stale.payload = json!({"text":"pending summary"});
+    storage.insert_proposal(&stale).unwrap();
+
     super::core::seed_vmem(storage.as_ref(), &source, &next, "edited source");
+    link.expected_sha = Some(next.clone());
+    link.source_refs[0].sha256 = next.clone();
+    link.source_refs[1].sha256 = next.clone();
+    link.payload["expectedSha"] = json!(next);
+    link.payload["rationale"] = json!("new explanation after the edit");
+    assert_eq!(storage.insert_proposal(&link).unwrap(), link_id);
+
     summary.expected_sha = Some(next.clone());
     summary.source_refs[0].sha256 = next.clone();
     summary.payload["expectedSha"] = json!(next);

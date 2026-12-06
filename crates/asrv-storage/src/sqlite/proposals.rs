@@ -53,6 +53,9 @@ pub(super) fn insert_in_transaction(
 ) -> Result<i64> {
     proposal.validate()?;
     let fingerprint = proposal.fingerprint()?;
+    // Each insert scans the scope's decision history, so cost grows linearly with
+    // applied and rejected drafts. Backfill and index fingerprints if large scopes
+    // make this scan a bottleneck.
     let mut previous = tx.prepare(
         "SELECT id, draft FROM proposals WHERE target=?1 AND scope_id=?2
          AND status IN ('applied','rejected') ORDER BY id",

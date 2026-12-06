@@ -245,6 +245,15 @@ impl NewProposal {
             }
         }
 
+        if self.kind == ProposalKind::InferLink
+            && let (Some(path), Some(target)) = (
+                self.payload.get("path").and_then(Value::as_str),
+                self.payload.get("target").and_then(Value::as_str),
+            )
+        {
+            return Ok(Sha256::digest(serde_json::to_vec(&(self.kind, path, target))?).into());
+        }
+
         let mut payload = self.payload.clone();
         remove_bindings(&mut payload);
         payload.sort_all_objects();
