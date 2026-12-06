@@ -152,7 +152,9 @@ pub(crate) async fn decode_response<T: DeserializeOwned>(
             StatusCode::BAD_REQUEST
             | StatusCode::PAYLOAD_TOO_LARGE
             | StatusCode::UNPROCESSABLE_ENTITY => ProviderError::InputRejected(status),
-            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => ProviderError::Request,
+            status @ (StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS) => {
+                ProviderError::RetryableStatus(status)
+            }
             status if status.is_server_error() => ProviderError::Upstream(status),
             status => ProviderError::Client(status),
         });

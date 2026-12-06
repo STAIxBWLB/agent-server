@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    LlmTaskClass, LlmUsageStatus, ProposalKind, ProposalProducer, ProposalSourceRef,
-    ProposalStatus, ProposalTarget,
-};
+use crate::{ProposalKind, ProposalProducer, ProposalSourceRef, ProposalStatus, ProposalTarget};
 use serde_json::json;
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -86,20 +83,12 @@ fn each_historical_schema_upgrades_with_its_seeded_rows() {
                 }
             }
             if version >= 6 {
-                llm::record_usage(
-                    &db,
-                    &LlmUsage {
-                        job_id: 1,
-                        task_class: LlmTaskClass::VmemEnrich,
-                        provider: "fixture".into(),
-                        model: "fixture-served".into(),
-                        prompt_tokens: Some(3),
-                        completion_tokens: Some(2),
-                        latency_ms: 4,
-                        status: LlmUsageStatus::Generated,
-                    },
-                )
-                .unwrap();
+                db.execute(
+                    "INSERT INTO llm_usage_log
+                     (job_id,task_class,provider,model,prompt_tokens,completion_tokens,latency_ms,status)
+                     VALUES (1,'vmem_enrich','fixture','fixture-served',3,2,4,'generated')",
+                    [],
+                ).unwrap();
             }
             if version >= 7 {
                 proposals::insert(

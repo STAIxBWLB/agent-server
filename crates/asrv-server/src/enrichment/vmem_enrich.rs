@@ -1,7 +1,7 @@
 use std::{path::Path, sync::Arc};
 
 use asrv_providers::{
-    GeneratedArtifact, Generation, LlmConfig, LlmInput, LlmProvider, ProviderError,
+    GeneratedArtifact, Generation, LlmConfig, LlmInput, LlmProviderPair, ProviderError,
     structured_prompt,
 };
 use asrv_storage::{
@@ -17,7 +17,7 @@ use crate::unix_seconds;
 const TASK: LlmTaskClass = LlmTaskClass::VmemEnrich;
 
 pub(crate) struct VmemEnricher {
-    provider: LlmProvider,
+    provider: LlmProviderPair,
     recipe: String,
     prompt_sha256: String,
 }
@@ -30,8 +30,7 @@ pub(crate) enum EnrichmentError {
     Storage,
 }
 
-pub(crate) const CONFIG_NEXT: &str =
-    "Check activeVmemEnrichment and llmProviders in config.json, or ASRV_LLM_PROVIDERS if set.";
+pub(crate) const CONFIG_NEXT: &str = "Check activeVmemEnrichment and llmProviders or batchProvider in config.json, or ASRV_LLM_PROVIDERS if set.";
 
 impl EnrichmentError {
     pub(crate) fn job_class(&self) -> JobErrorClass {
@@ -112,15 +111,15 @@ impl VmemEnricher {
                 text: &input.body,
                 privacy_tier: input.privacy_tier,
             };
-            if let Generation::Generated { model, items } = self
+            if let (Generation::Generated { model, items }, served) = self
                 .provider
                 .generate_structured(storage, lease.id, TASK, &[note])
                 .await?
             {
                 let producer = ProposalProducer {
-                    provider: self.provider.name().into(),
+                    provider: served.name().into(),
                     model,
-                    version: self.provider.version().into(),
+                    version: served.version().into(),
                     prompt_sha256: self.prompt_sha256.clone(),
                     created_at: super::creation_timestamp(now()?)
                         .map_err(|_| EnrichmentError::Storage)?,

@@ -583,6 +583,7 @@ pub fn usage_round_trips_operational_metadata(factory: Factory) {
         prompt_tokens: Some(57),
         completion_tokens: Some(13),
         latency_ms: 29,
+        recorded_at: Some(105),
         status: LlmUsageStatus::Generated,
     };
     storage.record_llm_usage(&usage).unwrap();
@@ -598,6 +599,43 @@ pub fn usage_round_trips_operational_metadata(factory: Factory) {
     assert_eq!(entry.completion_tokens, usage.completion_tokens);
     assert_eq!(entry.latency_ms, usage.latency_ms);
     assert_eq!(entry.status, usage.status);
+    assert_eq!(entry.recorded_at, usage.recorded_at);
+
+    let december = 1_796_083_200; // 2026-12-01T00:00:00Z
+    let january = 1_798_761_600; // 2027-01-01T00:00:00Z
+    for (provider, recorded_at, prompt_tokens, completion_tokens) in [
+        ("batch", Some(december - 1), Some(11), Some(2)),
+        ("batch", Some(december), Some(3), Some(2)),
+        ("batch", Some(january - 1), None, Some(7)),
+        ("batch", Some(january), Some(17), None),
+        ("batch", None, Some(1000), Some(1000)),
+        ("local", Some(december), Some(333), Some(333)),
+    ] {
+        storage
+            .record_llm_usage(&LlmUsage {
+                provider: provider.into(),
+                recorded_at,
+                prompt_tokens,
+                completion_tokens,
+                model: usage.model.clone(),
+                ..usage
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        storage.llm_tokens_for_month("batch", december - 1).unwrap(),
+        13
+    );
+    assert_eq!(storage.llm_tokens_for_month("batch", december).unwrap(), 12);
+    assert_eq!(storage.llm_tokens_for_month("batch", january).unwrap(), 17);
+    assert_eq!(
+        storage.llm_tokens_for_month("local", december).unwrap(),
+        666
+    );
+    assert_eq!(
+        storage.llm_tokens_for_month("missing", december).unwrap(),
+        0
+    );
 }
 
 pub fn lineage_filters_scopes_and_deletes_edges(factory: Factory) {

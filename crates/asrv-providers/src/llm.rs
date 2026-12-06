@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use asrv_index::PrivacyTier;
@@ -31,6 +31,7 @@ pub struct LlmConfig {
     llm_providers: BTreeMap<String, LlmProviderConfig>,
     active_vmem_enrichment: Option<String>,
     active_amem_hygiene: Option<String>,
+    batch_provider: Option<String>,
 }
 
 impl LlmConfig {
@@ -41,21 +42,61 @@ impl LlmConfig {
             resolve_key_file(data_dir, &mut provider.key_file);
             provider.validate(name)?;
         }
+        config.validate_batch()?;
         Ok(config)
     }
 
-    pub fn vmem_enrichment(&self) -> Result<Option<LlmProvider>, ProviderError> {
-        self.active_vmem_enrichment
-            .as_deref()
-            .map(|name| self.provider(name))
-            .transpose()
+    fn validate_batch(&self) -> Result<(), ProviderError> {
+        if let Some(batch) = &self.batch_provider {
+            let config = self.llm_providers.get(batch).ok_or(ProviderError::Config(
+                "batchProvider must name a configured LLM provider",
+            ))?;
+            if config.on_prem || config.monthly_token_cap.is_none_or(|cap| cap == 0) {
+                return Err(ProviderError::Config(
+                    "batchProvider requires onPrem: false and a positive monthlyTokenCap",
+                ));
+            }
+            for name in [&self.active_vmem_enrichment, &self.active_amem_hygiene]
+                .into_iter()
+                .flatten()
+            {
+                if !self
+                    .llm_providers
+                    .get(name)
+                    .is_some_and(|config| config.on_prem)
+                {
+                    return Err(ProviderError::Config(
+                        "active enrichment providers must be configured with onPrem: true when batchProvider is set",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
-    pub fn amem_hygiene(&self) -> Result<Option<LlmProvider>, ProviderError> {
-        self.active_amem_hygiene
-            .as_deref()
-            .map(|name| self.provider(name))
-            .transpose()
+    pub fn batch_budget(&self) -> Option<(&str, u64)> {
+        let name = self.batch_provider.as_deref()?;
+        Some((name, self.llm_providers.get(name)?.monthly_token_cap?))
+    }
+
+    pub fn vmem_enrichment(&self) -> Result<Option<LlmProviderPair>, ProviderError> {
+        self.worker_pair(self.active_vmem_enrichment.as_deref())
+    }
+
+    pub fn amem_hygiene(&self) -> Result<Option<LlmProviderPair>, ProviderError> {
+        self.worker_pair(self.active_amem_hygiene.as_deref())
+    }
+
+    fn worker_pair(&self, name: Option<&str>) -> Result<Option<LlmProviderPair>, ProviderError> {
+        let Some(name) = name else { return Ok(None) };
+        Ok(Some(LlmProviderPair {
+            primary: self.provider(name)?,
+            batch: self
+                .batch_provider
+                .as_deref()
+                .map(|name| self.provider(name))
+                .transpose()?,
+        }))
     }
 
     pub fn provider(&self, name: &str) -> Result<LlmProvider, ProviderError> {
@@ -76,6 +117,7 @@ pub struct LlmProviderConfig {
     pub key_file: Option<PathBuf>,
     pub allow_gateway_fallback: Option<bool>,
     pub accepted_response_models: Vec<String>,
+    pub monthly_token_cap: Option<u64>,
 }
 
 impl LlmProviderConfig {
@@ -304,6 +346,94 @@ pub fn structured_prompt(task: LlmTaskClass) -> String {
     )
 }
 
+pub struct LlmProviderPair {
+    pub(crate) primary: LlmProvider,
+    batch: Option<LlmProvider>,
+}
+
+impl LlmProviderPair {
+    pub fn recipe_identity(&self) -> impl Serialize + '_ {
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Identity<T> {
+            Single(T),
+            Pair(T, T),
+        }
+        let primary = self.primary.recipe_identity();
+        match &self.batch {
+            Some(batch) => Identity::Pair(primary, batch.recipe_identity()),
+            None => Identity::Single(primary),
+        }
+    }
+
+    pub async fn generate_structured(
+        &self,
+        storage: &Arc<dyn StorageBackend>,
+        job_id: i64,
+        task: LlmTaskClass,
+        input: &[LlmInput<'_>],
+    ) -> Result<(Generation, &LlmProvider), ProviderError> {
+        let failure = match self
+            .primary
+            .generate_structured(storage, job_id, task, input)
+            .await
+        {
+            Ok(outcome) => return Ok((outcome, &self.primary)),
+            Err(failure) => failure,
+        };
+        let all_standard = input
+            .iter()
+            .all(|item| item.privacy_tier == PrivacyTier::Standard);
+        let batch = self
+            .batch_after_failure(storage, all_standard, failure)
+            .await?;
+        let outcome = batch
+            .generate_structured(storage, job_id, task, input)
+            .await?;
+        Ok((outcome, batch))
+    }
+
+    pub(crate) async fn batch_after_failure(
+        &self,
+        storage: &Arc<dyn StorageBackend>,
+        all_standard: bool,
+        failure: ProviderError,
+    ) -> Result<&LlmProvider, ProviderError> {
+        let Some(batch) = &self.batch else {
+            return Err(failure);
+        };
+        if !matches!(failure, ProviderError::Request | ProviderError::Upstream(_)) || !all_standard
+        {
+            return Err(failure);
+        }
+
+        let Some(cap) = batch.config.monthly_token_cap else {
+            return Err(ProviderError::Config(
+                "batchProvider requires monthlyTokenCap",
+            ));
+        };
+        let storage = Arc::clone(storage);
+        let name = batch.name.clone();
+        let now = unix_seconds()?;
+        let tokens = tokio::task::spawn_blocking(move || storage.llm_tokens_for_month(&name, now))
+            .await
+            .map_err(|_| ProviderError::UsageLog)?
+            .map_err(|_| ProviderError::UsageLog)?;
+        if tokens >= cap {
+            return Err(failure);
+        }
+        Ok(batch)
+    }
+}
+
+fn unix_seconds() -> Result<i64, ProviderError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+        .ok_or(ProviderError::UsageLog)
+}
+
 pub struct LlmProvider {
     pub(crate) config: LlmProviderConfig,
     name: String,
@@ -403,6 +533,7 @@ impl LlmProvider {
         task: LlmTaskClass,
         operation: impl AsyncFnOnce(&mut UsageMetadata) -> Result<(T, LlmUsageStatus), ProviderError>,
     ) -> Result<T, ProviderError> {
+        let recorded_at = Some(unix_seconds()?);
         let started = Instant::now();
         let mut usage = UsageMetadata {
             model: self.config.model.clone(),
@@ -428,6 +559,7 @@ impl LlmProvider {
                 prompt_tokens: usage.tokens.prompt_tokens,
                 completion_tokens: usage.tokens.completion_tokens,
                 latency_ms,
+                recorded_at,
                 status,
             })
         })

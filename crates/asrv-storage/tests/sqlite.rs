@@ -6,7 +6,7 @@ fn backs_up_live_database_and_refuses_overwrite() {
     let source = tempdir().unwrap();
     let snapshot = tempdir().unwrap();
     let storage = SqliteStorageBackend::open(source.path()).unwrap();
-    assert_eq!(storage.ping().unwrap(), 13);
+    let schema_version = storage.ping().unwrap();
     storage
         .upsert_machine(MachineMeta {
             machine_id: "machine",
@@ -20,6 +20,7 @@ fn backs_up_live_database_and_refuses_overwrite() {
     storage.backup(&destination).unwrap();
     assert!(storage.backup(&destination).is_err());
     let restored = SqliteStorageBackend::open(snapshot.path()).unwrap();
+    assert_eq!(restored.ping().unwrap(), schema_version);
     assert_eq!(restored.stats().unwrap().machine_count, 1);
     assert_eq!(
         restored.get_cursor("machine", "events", "a").unwrap(),

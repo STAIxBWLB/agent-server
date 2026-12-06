@@ -18,6 +18,7 @@ WITH indexed_items AS (
 
 use crate::migrate::Table;
 
+#[derive(Clone, Copy)]
 pub(crate) struct Projection {
     pub table: Table,
     pub query: &'static str,
@@ -80,8 +81,8 @@ pub(crate) const PROJECTIONS: &[Projection] = &[
     table!("proposals","id,target,scope_id,status,draft,receipt",
         "SELECT id,target,scope_id,status,draft,local_receipt_id FROM proposals",identity),
     table!("proposal_sources","proposal_id,source_id,sha","SELECT proposal_id,source_id,sha256 FROM proposal_sources"),
-    table!("llm_usage","id,job_id,task_class,provider,model,prompt_tokens,completion_tokens,latency_ms,status",
-        "SELECT id,job_id,task_class,provider,model,prompt_tokens,completion_tokens,latency_ms,status FROM llm_usage_log",identity),
+    table!("llm_usage","id,job_id,task_class,provider,model,prompt_tokens,completion_tokens,latency_ms,status,recorded_at",
+        "SELECT id,job_id,task_class,provider,model,prompt_tokens,completion_tokens,latency_ms,status,recorded_at FROM llm_usage_log",identity),
     table!("vmem_enrichment_jobs","job_id,recipe,item_id,sha,tier",
         "SELECT e.job_id,e.recipe,i.id,e.content_sha256,e.privacy_tier FROM vmem_enrichment_jobs e
          LEFT JOIN item_ids i ON i.kind='vmem' AND i.scope_id=e.vault_id AND i.item_id=e.stem"),

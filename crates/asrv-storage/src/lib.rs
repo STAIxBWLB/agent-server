@@ -131,6 +131,7 @@ pub trait StorageBackend: Send + Sync {
 
     fn record_llm_usage(&self, entry: &LlmUsage) -> Result<()>;
     fn llm_usage_for_job(&self, job_id: i64) -> Result<Vec<LlmUsage>>;
+    fn llm_tokens_for_month(&self, provider: &str, now: i64) -> Result<u64>;
 
     fn insert_proposal(&self, proposal: &NewProposal) -> Result<i64>;
     fn list_proposals(&self, query: &ProposalQuery) -> Result<ProposalPage>;

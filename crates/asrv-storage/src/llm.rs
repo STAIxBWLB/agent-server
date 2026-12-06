@@ -73,5 +73,19 @@ pub struct LlmUsage {
     pub prompt_tokens: Option<u32>,
     pub completion_tokens: Option<u32>,
     pub latency_ms: u32,
+    /// Unix time when the attempt started. Legacy records have no timestamp.
+    pub recorded_at: Option<i64>,
     pub status: LlmUsageStatus,
+}
+
+pub(crate) fn utc_month(now: i64) -> crate::Result<(i64, i64)> {
+    use time::{Date, Month, OffsetDateTime};
+    let today = OffsetDateTime::from_unix_timestamp(now)?;
+    let start = Date::from_calendar_date(today.year(), today.month(), 1)?;
+    let next_year = today.year() + i32::from(today.month() == Month::December);
+    let end = Date::from_calendar_date(next_year, today.month().next(), 1)?;
+    Ok((
+        start.midnight().assume_utc().unix_timestamp(),
+        end.midnight().assume_utc().unix_timestamp(),
+    ))
 }

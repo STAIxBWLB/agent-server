@@ -89,6 +89,7 @@ fn config(endpoint: &str, on_prem: bool) -> LlmProviderConfig {
         key_file: None,
         allow_gateway_fallback: on_prem.then_some(false),
         accepted_response_models: vec![SERVED_MODEL.into()],
+        monthly_token_cap: None,
     }
 }
 

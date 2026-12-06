@@ -71,6 +71,32 @@ struct Token {
     logprob: f64,
 }
 
+impl crate::LlmProviderPair {
+    pub async fn triage(
+        &self,
+        storage: &Arc<dyn StorageBackend>,
+        job_id: i64,
+        pair: [&LlmInput<'_>; 2],
+        min_margin: f64,
+    ) -> Result<(Triage, &LlmProvider), ProviderError> {
+        let primary = DeciderAdapter::new(&self.primary, min_margin)?;
+        let failure = match primary.triage(storage, job_id, pair).await {
+            Ok(outcome) => return Ok((outcome, &self.primary)),
+            Err(failure) => failure,
+        };
+        let all_standard = pair
+            .iter()
+            .all(|item| item.privacy_tier == asrv_index::PrivacyTier::Standard);
+        let batch = self
+            .batch_after_failure(storage, all_standard, failure)
+            .await?;
+        let outcome = DeciderAdapter::new(batch, min_margin)?
+            .triage(storage, job_id, pair)
+            .await?;
+        Ok((outcome, batch))
+    }
+}
+
 impl<'a> DeciderAdapter<'a> {
     pub fn new(provider: &'a LlmProvider, min_margin: f64) -> Result<Self, ProviderError> {
         if !(0.0..=1.0).contains(&min_margin) {
