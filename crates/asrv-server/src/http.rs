@@ -301,6 +301,7 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "leased": stats.jobs.leased,
             "failed": stats.jobs.failed,
             "deadLetter": stats.jobs.dead_letter,
+            "retryExhausted": stats.jobs.retry_exhausted,
         },
     }))
     .into_response()

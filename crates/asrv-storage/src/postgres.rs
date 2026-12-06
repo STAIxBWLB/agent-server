@@ -332,8 +332,9 @@ impl StorageBackend for PostgresStorageBackend {
              coalesce((SELECT sum(pg_total_relation_size(c.oid))::bigint FROM pg_class c
                JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='r'),0),
              count(*) FILTER(WHERE state='queued'),count(*) FILTER(WHERE state='leased'),
-             count(*) FILTER(WHERE state='failed'),count(*) FILTER(WHERE state='dead_letter') FROM jobs",
-             &[&self.schema],
+             count(*) FILTER(WHERE state='failed'),count(*) FILTER(WHERE state='dead_letter'),
+             count(*) FILTER(WHERE state='dead_letter' AND kind IN ('vmem_enrich','amem_hygiene') AND attempts>=$2) FROM jobs",
+             &[&self.schema, &i64::from(crate::MAX_TOTAL_ATTEMPTS)],
         )?;
         Ok(Stats {
             schema_version: u32::try_from(r.get::<_, i32>(0))?,
@@ -344,6 +345,7 @@ impl StorageBackend for PostgresStorageBackend {
                 leased: u64::try_from(r.get::<_, i64>(4))?,
                 failed: u64::try_from(r.get::<_, i64>(5))?,
                 dead_letter: u64::try_from(r.get::<_, i64>(6))?,
+                retry_exhausted: u64::try_from(r.get::<_, i64>(7))?,
             },
         })
     }

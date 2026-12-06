@@ -60,6 +60,8 @@ pub struct JobCounts {
     pub leased: u64,
     pub failed: u64,
     pub dead_letter: u64,
+    /// Enrichment and hygiene jobs that spent the whole retry budget (a terminal failure).
+    pub retry_exhausted: u64,
 }
 
 pub struct MachineMeta<'a> {

@@ -488,14 +488,25 @@ impl LlmProvider {
 
     /// Settings that affect eligibility or response identity for a durable job.
     pub fn recipe_identity(&self) -> impl Serialize + '_ {
-        (
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Identity<A, B> {
+            Default(A),
+            // A raised token limit must give truncated revisions a fresh job.
+            WithTokens(A, B),
+        }
+        let base = (
             &self.name,
             &self.config.model,
             &self.config.version,
             self.config.on_prem,
             &self.config.endpoint,
             &self.config.accepted_response_models,
-        )
+        );
+        match self.config.max_tokens {
+            Some(tokens) => Identity::WithTokens(base, tokens),
+            None => Identity::Default(base),
+        }
     }
 
     pub fn version(&self) -> &str {

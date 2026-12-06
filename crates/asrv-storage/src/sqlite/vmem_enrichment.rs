@@ -56,7 +56,7 @@ fn candidates(
          WHERE e.job_id IS NULL OR (j.state='dead_letter' AND j.available_at<=?2
            AND ((j.enrichment_error_class IS NULL AND j.error_class IN ('transient','lease_expired'))
              OR j.enrichment_error_class='enrichment_auth')
-           AND j.attempts <= ?3)
+           AND j.attempts < ?3)
          ORDER BY (e.job_id IS NOT NULL), n.id LIMIT 32",
     )?;
     Ok(statement
@@ -64,7 +64,7 @@ fn candidates(
             params![
                 recipe.fingerprint,
                 now.saturating_sub(DEAD_JOB_COOLDOWN_SECONDS),
-                crate::MAX_TOTAL_ATTEMPTS - ATTEMPTS_PER_ROUND
+                crate::MAX_TOTAL_ATTEMPTS
             ],
             |row| {
                 Ok(Candidate {
@@ -102,10 +102,10 @@ pub(super) fn queue(
         if let Some(job_id) = predecessor {
             // Extend the attempt budget without resetting the lease fence or duplicating the job.
             tx.execute(
-                "UPDATE jobs SET state='queued', available_at=?2, max_attempts=attempts+?3,
+                "UPDATE jobs SET state='queued', available_at=?2, max_attempts=min(attempts+?3,?4),
                     error_class=NULL, enrichment_error_class=NULL
                  WHERE id=?1 AND state='dead_letter'",
-                params![job_id, now, ATTEMPTS_PER_ROUND],
+                params![job_id, now, ATTEMPTS_PER_ROUND, crate::MAX_TOTAL_ATTEMPTS],
             )?;
             continue;
         }

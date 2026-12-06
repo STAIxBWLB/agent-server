@@ -41,6 +41,15 @@ pub(super) fn lease(
            available_at=leased_until,leased_until=NULL,error_class='lease_expired'
          FROM expired e WHERE j.id=e.id", &[&now],
     )?;
+    // Budgets granted under an older policy never exceed the enrichment ceiling.
+    let ceiling = i64::from(crate::MAX_TOTAL_ATTEMPTS);
+    tx.execute(
+        "UPDATE jobs SET max_attempts=GREATEST(attempts,LEAST(max_attempts,$1)),
+           state=CASE WHEN state IN ('queued','failed') AND attempts>=$1 THEN 'dead_letter' ELSE state END
+         WHERE kind IN ('vmem_enrich','amem_hygiene') AND (max_attempts>$1 OR attempts>=$1)
+           AND state IN ('queued','failed','leased')",
+        &[&ceiling],
+    )?;
     let row = tx.query_opt(
         "WITH next AS (
             SELECT id FROM jobs WHERE state IN ('queued','failed') AND available_at<=$1
