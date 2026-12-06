@@ -1555,3 +1555,220 @@ fn storage_migrate_requires_confirmation_before_opening_either_database() {
     assert!(!failure.contains("never-print-this"));
     assert!(!data.path().join("missing.db").exists());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn split_worker_processes_each_job_once_and_drains_on_sigterm() {
+    use std::{net::TcpListener, process::Child, time::Duration};
+
+    use asrv_storage::{IndexItem, ItemKey, ItemScope, PrivacyTier, ProposalQuery};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        time::{sleep, timeout},
+    };
+
+    struct Process(Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    async fn request(listener: &tokio::net::TcpListener) -> (TcpStream, String) {
+        timeout(Duration::from_secs(10), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                assert!(head.len() < 8192);
+                head.push(stream.read_u8().await.unwrap());
+            }
+            assert!(head.starts_with(b"POST /v1/chat/completions HTTP/1.1\r\n"));
+            let length = std::str::from_utf8(&head)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+                .unwrap();
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            (stream, String::from_utf8(body).unwrap())
+        })
+        .await
+        .expect("worker sent a provider request")
+    }
+
+    async fn finish(mut stream: TcpStream, stem: &str) {
+        let content = json!({"items": [{
+            "artifact": {"kind": "summary", "text": format!("Summary for {stem}")},
+            "sourceRefs": [stem]
+        }]});
+        let body = json!({
+            "model": "fixture-model",
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+            "choices": [{"finish_reason": "stop", "message": {"content": content.to_string()}}]
+        })
+        .to_string();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(reply.as_bytes()).await.unwrap();
+    }
+
+    let dir = tempdir().unwrap();
+    let storage = SqliteStorageBackend::open(dir.path()).unwrap();
+    for stem in ["first", "second"] {
+        let body = format!("Fixture content for {stem}");
+        storage
+            .upsert_items(&[IndexItem {
+                key: &ItemKey {
+                    scope: ItemScope::Vmem,
+                    scope_id: "split-vault".into(),
+                    item_id: stem.into(),
+                },
+                machine_id: "fixture",
+                session_id: None,
+                content_sha256: &format!("{:x}", Sha256::digest(&body)),
+                body: &body,
+                privacy_tier: PrivacyTier::Standard,
+            }])
+            .unwrap();
+    }
+    let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = provider.local_addr().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        json!({
+            "activeVmemEnrichment":"fixture",
+            "llmProviders":{"fixture":{
+                "endpoint":format!("http://{address}/v1"), "model":"fixture-model",
+                "version":"1", "onPrem":true, "allowGatewayFallback":false,
+                "acceptedResponseModels":["fixture-model"]
+            }}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let owner_token = dir.path().join("owner.token");
+    assert!(
+        run(
+            dir.path(),
+            &["token", "create", "--out", owner_token.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+    let token = fs::read_to_string(owner_token).unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = socket.local_addr().unwrap();
+    drop(socket);
+    let asrv = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_asrv"));
+        command.env_clear();
+        command
+    };
+    let data = dir.path().to_str().unwrap();
+    let _api = Process(
+        asrv()
+            .args([
+                "serve",
+                "--no-worker",
+                "--data-dir",
+                data,
+                "--port",
+                &api.port().to_string(),
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if client
+                .get(format!("http://{api}/v1/health"))
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success())
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("API-only server became healthy");
+    assert!(
+        timeout(Duration::from_millis(1200), provider.accept())
+            .await
+            .is_err(),
+        "serve --no-worker dispatched a job"
+    );
+
+    let mut worker = Process(asrv().args(["worker", "--data-dir", data]).spawn().unwrap());
+    let (first, input) = request(&provider).await;
+    assert!(input.contains("Fixture content for first"));
+    finish(first, "first").await;
+    let (second, input) = request(&provider).await;
+    assert!(input.contains("Fixture content for second"));
+
+    let mut rescreen = tokio::spawn(async move {
+        client
+            .post(format!("http://{api}/v1/index/rescreen"))
+            .bearer_auth(token.trim())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    });
+    assert!(
+        timeout(Duration::from_millis(250), &mut rescreen)
+            .await
+            .is_err(),
+        "rescreen finished before the in-flight provider request"
+    );
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-TERM", &worker.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    finish(second, "second").await;
+    timeout(Duration::from_secs(10), rescreen)
+        .await
+        .expect("rescreen completed after dispatch drained")
+        .unwrap();
+
+    let exit = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = worker.0.try_wait().unwrap() {
+                break status;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("SIGTERM stopped the worker");
+    assert!(exit.success(), "{exit}");
+    let query: ProposalQuery =
+        serde_json::from_value(json!({"target":"vmem","scope":"split-vault"})).unwrap();
+    let proposals = storage.list_proposals(&query).unwrap().items;
+    assert_eq!(proposals.len(), 2);
+    let jobs = storage.stats().unwrap().jobs;
+    assert_eq!(
+        (jobs.queued, jobs.leased, jobs.failed, jobs.dead_letter),
+        (0, 0, 0, 0)
+    );
+    assert!(
+        timeout(Duration::from_millis(250), provider.accept())
+            .await
+            .is_err()
+    );
+}

@@ -50,8 +50,13 @@ pub enum Command {
         data_dir: PathBuf,
         #[arg(long, env = "ASRV_TOKEN_FILE")]
         token_file: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, env = "ASRV_NO_WORKER")]
         no_worker: bool,
+    },
+    /// Process background jobs without starting an HTTP server.
+    Worker {
+        #[arg(long, env = "ASRV_HOME", default_value = "./data")]
+        data_dir: PathBuf,
     },
     /// Manage bearer credentials.
     Token {

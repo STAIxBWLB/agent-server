@@ -151,6 +151,7 @@ Start only `asrv-pg` and check health, status and representative queries. Preser
 ## CLI reference
 
 - `asrv serve` starts the API and worker on `127.0.0.1:8790` by default. Use `--no-worker` for an API-only process.
+- `asrv worker` processes background jobs without an HTTP listener. Use `--data-dir DIR` to select the data directory. SIGTERM finishes the current job and stops the worker.
 - `asrv token create` initializes the owner principal. Use `--out FILE` to write the raw token to a new file with mode `0600`.
 - `asrv token rotate` adds a successor bearer key.
 - `asrv token revoke` revokes one bearer key by ID.
@@ -179,7 +180,15 @@ Start only `asrv-pg` and check health, status and representative queries. Preser
 
 Build the image with `docker compose --env-file .env.example build`. Create the host data directory, restrict it to the configured container UID/GID, then initialize the principal and token with `asrv token create --data-dir ./data --out ./asrv.token`. Arrange for the configured container UID to read the token file. Keep the token file outside the data volume.
 
-Run `docker compose --env-file .env.example up -d asrv` to publish on loopback. For a deployment behind a tunnel, run `docker compose --env-file .env.example --profile tunnel up -d asrv-tunnel` and connect the tunnel to the Compose network. Run only one service against the data directory. Set both `ASRV_ACCESS_TEAM` and `ASRV_ACCESS_AUD` in the Compose env file to enable Cloudflare Access JWT verification for the tunnel deployment.
+Run `docker compose --env-file .env.example up -d asrv` to publish on loopback. For a deployment behind a tunnel, run `docker compose --env-file .env.example --profile tunnel up -d asrv-tunnel` and connect the tunnel to the Compose network. Run one API service against the data directory. Set both `ASRV_ACCESS_TEAM` and `ASRV_ACCESS_AUD` in the Compose env file to enable Cloudflare Access JWT verification for the tunnel deployment.
+
+For separate processes, start `asrv serve --no-worker --data-dir DIR` and `asrv worker --data-dir DIR` with the same data directory and storage settings. For the default Compose SQLite deployment, run:
+
+```sh
+ASRV_NO_WORKER=true docker compose --env-file .env.example --profile worker up -d asrv asrv-worker
+```
+
+The worker uses the same non-root UID/GID and data volume as the API and publishes no ports.
 
 ## Agent Console plugin
 

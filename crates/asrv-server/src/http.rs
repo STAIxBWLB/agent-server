@@ -1,7 +1,9 @@
 use std::{
-    future::Future,
+    fs::{File, OpenOptions},
+    future::{Future, pending},
     io,
     net::SocketAddr,
+    ops::{Deref, DerefMut},
     path::PathBuf,
     pin::Pin,
     sync::Arc,
@@ -26,7 +28,7 @@ use serde_json::json;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{OwnedSemaphorePermit, RwLock, Semaphore},
+    sync::{OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore},
     time::{MissedTickBehavior, Sleep, sleep},
 };
 
@@ -78,18 +80,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         return Err(ServerError::AuthenticationRequired);
     }
 
-    let data_dir = config.data_dir.clone();
-    let (storage, storage_driver) =
-        tokio::task::spawn_blocking(move || crate::storage_config::open(&data_dir))
-            .await
-            .map_err(|_| ServerError::Storage)??;
-    let normalized = Arc::clone(&storage);
-    let normalized =
-        tokio::task::spawn_blocking(move || normalized.normalize_retry_budgets()).await;
-    if !matches!(normalized, Ok(Ok(_))) {
-        let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
-        return Err(ServerError::Storage);
-    }
+    let (storage, storage_driver) = open_worker_storage(config.data_dir.clone()).await?;
     let tcp = match TcpListener::bind(config.address).await {
         Ok(tcp) => tcp,
         Err(_) => {
@@ -110,6 +101,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
             config.data_dir.clone(),
             Arc::clone(&screen_policy),
             Arc::clone(&hygiene_status),
+            pending(),
         ))
     });
     let result = axum::serve(
@@ -135,6 +127,95 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
     // The synchronous PostgreSQL client owns a runtime and closes on a blocking thread.
     let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
     result
+}
+
+pub async fn worker(data_dir: PathBuf) -> Result<(), ServerError> {
+    let policy = crate::ingest::load_screen_policy(&data_dir.join("config.json"))
+        .map_err(ServerError::ScreenPolicy)?;
+    let (storage, _) = open_worker_storage(data_dir.clone()).await?;
+    let result = work_loop(
+        Arc::clone(&storage),
+        data_dir,
+        Arc::new(RwLock::new(policy)),
+        Arc::new(RwLock::new(HygieneStatus::Disabled)),
+        shutdown_signal(),
+    )
+    .await;
+    let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
+    result
+}
+
+async fn open_worker_storage(
+    data_dir: PathBuf,
+) -> Result<
+    (
+        Arc<dyn StorageBackend>,
+        crate::storage_config::StorageDriver,
+    ),
+    ServerError,
+> {
+    let (storage, storage_driver) =
+        tokio::task::spawn_blocking(move || crate::storage_config::open(&data_dir))
+            .await
+            .map_err(|_| ServerError::Storage)??;
+    let normalized = Arc::clone(&storage);
+    let normalized =
+        tokio::task::spawn_blocking(move || normalized.normalize_retry_budgets()).await;
+    if !matches!(normalized, Ok(Ok(_))) {
+        let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
+        return Err(ServerError::Storage);
+    }
+    Ok((storage, storage_driver))
+}
+
+// Keep this file in place so API writes and worker dispatch lock the same inode.
+async fn dispatch_lock(data_dir: PathBuf, shared: bool) -> io::Result<File> {
+    tokio::task::spawn_blocking(move || {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(data_dir.join("dispatch.lock"))?;
+        if shared {
+            file.lock_shared()?;
+        } else {
+            file.lock()?;
+        }
+        Ok(file)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+pub(crate) struct ScreenPolicyWrite {
+    policy: OwnedRwLockWriteGuard<asrv_index::ScreenPolicy>,
+    _dispatch: File,
+}
+
+impl Deref for ScreenPolicyWrite {
+    type Target = asrv_index::ScreenPolicy;
+
+    fn deref(&self) -> &Self::Target {
+        &self.policy
+    }
+}
+
+impl DerefMut for ScreenPolicyWrite {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.policy
+    }
+}
+
+impl AppState {
+    pub(crate) async fn write_screen_policy(&self) -> io::Result<ScreenPolicyWrite> {
+        let policy = Arc::clone(&self.screen_policy).write_owned().await;
+        let dispatch = dispatch_lock(self.data_dir.clone(), false).await?;
+        Ok(ScreenPolicyWrite {
+            policy,
+            _dispatch: dispatch,
+        })
+    }
 }
 
 async fn shutdown_signal() {
@@ -363,7 +444,9 @@ async fn work_loop(
     data_dir: PathBuf,
     policy: Arc<RwLock<asrv_index::ScreenPolicy>>,
     hygiene_status: Arc<RwLock<HygieneStatus>>,
-) {
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ServerError> {
+    tokio::pin!(shutdown);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_config_error = None;
@@ -371,7 +454,11 @@ async fn work_loop(
     let mut hygiene_skipped = 0usize;
     let mut last_hygiene_skipped = 0usize;
     loop {
-        tick.tick().await;
+        tokio::select! {
+            biased;
+            () = &mut shutdown => break,
+            _ = tick.tick() => {},
+        }
         let read_storage = Arc::clone(&storage);
         // ponytail: reload the provider each tick so edits take effect without a restart.
         // Cache by config file stamp and provider environment override if this becomes hot.
@@ -442,6 +529,10 @@ async fn work_loop(
         hygiene_status.write().await.update(status);
         let allow_hygiene = hygiene.is_some();
         let allow_vmem = enricher.is_some();
+        let _policy_guard = policy.read().await;
+        let _dispatch_guard = dispatch_lock(data_dir.clone(), true)
+            .await
+            .map_err(|_| ServerError::Storage)?;
         let Ok(Some(job)) = tokio::task::spawn_blocking(move || {
             read_storage
                 .lease_configured_job(
@@ -463,7 +554,6 @@ async fn work_loop(
             hygiene.as_ref().map(|worker| worker.job_lease()),
         );
         let outcome = dispatch_leased(&storage, &job, slow, || async {
-            let _dispatch_guard = policy.read().await;
             if job.kind == EMBED_BATCH {
                 crate::embed_worker::run_embed_batch(
                     Arc::clone(&storage),
@@ -497,6 +587,7 @@ async fn work_loop(
         })
         .await;
     }
+    Ok(())
 }
 
 /// Only LLM-backed jobs wait on a slow provider, so only they get its longer lease.

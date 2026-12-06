@@ -8,6 +8,7 @@ x-asrv: &asrv
     - ASRV_ACCESS_AUD
     - ASRV_ACCESS_SUBJECTS
     - ASRV_STORAGE_URL
+    - ASRV_NO_WORKER
   volumes:
     - ${ASRV_DATA_DIR:-./data}:/data
   secrets:
@@ -21,6 +22,15 @@ services:
     <<: *asrv
     ports:
       - "${ASRV_PUBLISH_HOST:-127.0.0.1}:${ASRV_PORT:-8790}:8790"
+  asrv-worker:
+    <<: *asrv
+    profiles: [worker]
+    command: [worker, --data-dir, /data]
+    environment:
+      - ASRV_STORAGE_URL
+    secrets: []
+    stop_grace_period: 21m
+
   asrv-tunnel:
     <<: *asrv
     profiles: [tunnel]

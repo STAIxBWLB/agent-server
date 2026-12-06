@@ -82,7 +82,9 @@ pub(crate) async fn delete_indexed(
     {
         return error(StatusCode::BAD_REQUEST, "invalid_index_scope");
     }
-    let policy = Arc::clone(&state.screen_policy).write_owned().await;
+    let Ok(policy) = state.write_screen_policy().await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable");
+    };
     match tokio::task::spawn_blocking(move || {
         let _dispatch_guard = policy;
         match machine {
@@ -111,7 +113,9 @@ pub(crate) async fn rescreen(
     if identity != Authenticated::Owner {
         return error(StatusCode::FORBIDDEN, "owner_required");
     }
-    let mut current_policy = Arc::clone(&state.screen_policy).write_owned().await;
+    let Ok(mut current_policy) = state.write_screen_policy().await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable");
+    };
     let result = tokio::task::spawn_blocking(move || {
         let policy = load_policy(&state.data_dir)?;
         let report = state
@@ -198,7 +202,9 @@ pub(crate) async fn reconcile(
     {
         return error(StatusCode::BAD_REQUEST, "invalid_amem_manifest");
     }
-    let policy = Arc::clone(&state.screen_policy).write_owned().await;
+    let Ok(policy) = state.write_screen_policy().await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable");
+    };
     match tokio::task::spawn_blocking(move || {
         let _dispatch_guard = policy;
         state.storage.reconcile_amem(&request)

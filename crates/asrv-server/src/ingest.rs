@@ -247,7 +247,9 @@ pub(crate) async fn ingest_amem(
     {
         return machine_forbidden();
     }
-    let policy = Arc::clone(&state.screen_policy).write_owned().await;
+    let Ok(policy) = state.write_screen_policy().await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable");
+    };
     let response = tokio::task::spawn_blocking(move || {
         let mut counts = IngestCounts::default();
         let accepted = match prepare_amem(&bundle, &policy, &mut counts) {
@@ -487,7 +489,9 @@ pub(crate) async fn ingest_vmem(
     let storage = Arc::clone(&state.storage);
     // ponytail: a vmem manifest may remove notes, so wait for in-flight dispatch.
     // The write-preferring guard can also briefly park search and amem ingest.
-    let policy = Arc::clone(&state.screen_policy).write_owned().await;
+    let Ok(policy) = state.write_screen_policy().await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable");
+    };
     let response = tokio::task::spawn_blocking(move || {
         let mut counts = IngestCounts::default();
         let mut accepted = Vec::new();
