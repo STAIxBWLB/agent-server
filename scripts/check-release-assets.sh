@@ -14,5 +14,5 @@ for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu
   read -r digest filename < "$stem.sha256"
   [[ "$digest" =~ ^[[:xdigit:]]{64}$ && "$filename" == "$stem.tar.gz" ]]
   shasum -a 256 --check "$stem.sha256"
-  [[ "$(tar -tzf "$stem.tar.gz" | LC_ALL=C sort)" == $'LICENSE\nasrv' ]]
+  [[ "$(tar -tzf "$stem.tar.gz" | LC_ALL=C sort)" == $'LICENSE\nasrv\nskills/asrv/SKILL.md' ]]
 done

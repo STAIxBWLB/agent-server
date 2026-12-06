@@ -6,7 +6,7 @@ Status: `0.1.0` covers the S2 archive and search plus S3 vmem enrichment and rev
 
 ## Install and release
 
-Install published releases with `asuite install asrv`. Releases contain `asrv-vVERSION-TARGET.tar.gz` and the matching `asrv-vVERSION-TARGET.sha256` for Linux and macOS on Arm64 and x86-64. The archives contain `asrv` and `LICENSE` at their root. Linux archives use the Debian Bookworm glibc baseline. Compose uses the matching multi-architecture version of `ghcr.io/staixbwlb/agent-server`.
+Install published releases with `asuite install asrv`. Releases contain `asrv-vVERSION-TARGET.tar.gz` and the matching `asrv-vVERSION-TARGET.sha256` for Linux and macOS on Arm64 and x86-64. The archives contain `asrv` and `LICENSE` at their root. The packaging workflow also includes the MCP skill at `skills/asrv/SKILL.md`. Linux archives use the Debian Bookworm glibc baseline. Compose uses the matching multi-architecture version of `ghcr.io/staixbwlb/agent-server`.
 
 For a release, update the workspace version, Compose default image tag, README status and [CHANGELOG.md](CHANGELOG.md) together. The Release workflow's manual dispatch rehearses packaging and OCI assembly without publishing. A matching stable version tag pushed to the canonical repository publishes the checked assets.
 
