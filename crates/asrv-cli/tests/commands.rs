@@ -135,6 +135,11 @@ fn index_rebuild_queues_configured_provider_and_switch_requires_confirmation() {
     assert_eq!(namespace["jobState"], "queued");
     assert_eq!(namespace["remaining"], 0);
 
+    let status = run(dir.path(), &["index", "status"]);
+    assert!(status.status.success(), "{:?}", status.stderr);
+    let stdout = String::from_utf8(status.stdout).unwrap();
+    assert!(stdout.contains("local (on-prem)"), "{stdout}");
+
     let unconfirmed = run(dir.path(), &["index", "switch", "--namespace", id]);
     assert!(!unconfirmed.status.success());
     assert!(
@@ -1785,15 +1790,17 @@ async fn split_worker_processes_each_job_once_and_drains_on_sigterm() {
     );
 }
 
-#[test]
-fn jobs_retry_at_the_ceiling_names_a_specific_next_step() {
+fn jobs_api_reply(
+    expected_request: &'static str,
+    status: &'static str,
+    body: &'static str,
+) -> (String, std::thread::JoinHandle<()>) {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
         time::Duration,
     };
 
-    let data = tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
@@ -1804,11 +1811,11 @@ fn jobs_retry_at_the_ceiling_names_a_specific_next_step() {
         let mut request = BufReader::new(&mut stream);
         let mut line = String::new();
         request.read_line(&mut line).unwrap();
-        assert_eq!(line.trim_end(), "POST /v1/jobs/42/retry HTTP/1.1");
+        assert_eq!(line.trim_end(), expected_request);
         let mut length = 0;
         loop {
             line.clear();
-            request.read_line(&mut line).unwrap();
+            assert_ne!(request.read_line(&mut line).unwrap(), 0);
             if line == "\r\n" {
                 break;
             }
@@ -1816,16 +1823,40 @@ fn jobs_retry_at_the_ceiling_names_a_specific_next_step() {
                 length = value.trim().parse().unwrap();
             }
         }
-        let mut body = vec![0; length];
-        request.read_exact(&mut body).unwrap();
-        let body = r#"{"error":"retry_ceiling_reached"}"#;
+        request.read_exact(&mut vec![0; length]).unwrap();
         write!(
             stream,
-            "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
     });
+    (endpoint, server)
+}
+
+#[test]
+fn jobs_list_shows_error_class_and_reason() {
+    let (endpoint, server) = jobs_api_reply(
+        "GET /v1/jobs?state=dead_letter&limit=50 HTTP/1.1",
+        "200 OK",
+        r#"{"jobs":[{"id":42,"kind":"vmem_enrich","attempts":30,"reason":"retry_exhausted","errorClass":"transient"}]}"#,
+    );
+    let data = tempdir().unwrap();
+    let output = run(data.path(), &["jobs", "list", "--endpoint", &endpoint]);
+    server.join().unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("retry_exhausted (transient)"), "{stdout}");
+}
+
+#[test]
+fn jobs_retry_at_the_ceiling_names_a_specific_next_step() {
+    let (endpoint, server) = jobs_api_reply(
+        "POST /v1/jobs/42/retry HTTP/1.1",
+        "409 Conflict",
+        r#"{"error":"retry_ceiling_reached"}"#,
+    );
+    let data = tempdir().unwrap();
     let output = run(
         data.path(),
         &["jobs", "retry", "42", "--endpoint", &endpoint],

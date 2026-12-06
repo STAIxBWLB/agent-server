@@ -177,9 +177,15 @@ fn report_coverage(
         fields.push((
             "Namespace",
             format!(
-                "{}{}  {}  written {}, failed {}, skipped {}, remaining {}",
+                "{}{}  {} ({})  {}  written {}, failed {}, skipped {}, remaining {}",
                 namespace.namespace_id,
                 if namespace.active { " (active)" } else { "" },
+                namespace.provider,
+                if namespace.on_prem {
+                    "on-prem"
+                } else {
+                    "off-prem"
+                },
                 namespace.job_state,
                 namespace.progress.written,
                 namespace.progress.failed,

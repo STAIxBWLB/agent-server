@@ -10,7 +10,7 @@ use crate::{
 
 #[derive(Subcommand)]
 pub enum JobsCommand {
-    /// List dead-lettered jobs with their reason.
+    /// List dead-lettered jobs with their error class and reason.
     List(ListCommand),
     /// Queue a dead-lettered job again with a few more attempts.
     Retry(RetryCommand),
@@ -50,17 +50,18 @@ async fn list(cli: &Cli, command: &ListCommand) -> Result<(), Failure> {
     let jobs = page["jobs"].as_array().ok_or_else(invalid)?;
     let mut rows = vec![("Dead letters", jobs.len().to_string())];
     for job in jobs {
-        let (Some(id), Some(kind), Some(attempts), Some(reason)) = (
+        let (Some(id), Some(kind), Some(attempts), Some(reason), Some(error_class)) = (
             job["id"].as_i64(),
             job["kind"].as_str(),
             job["attempts"].as_u64(),
             job["reason"].as_str(),
+            job["errorClass"].as_str(),
         ) else {
             return Err(invalid());
         };
         rows.push((
             "Job",
-            format!("{id}  {kind}  {reason}  attempts {attempts}"),
+            format!("{id}  {kind}  {reason} ({error_class})  attempts {attempts}"),
         ));
     }
     output(cli, "Dead-letter jobs", &page, &rows)
