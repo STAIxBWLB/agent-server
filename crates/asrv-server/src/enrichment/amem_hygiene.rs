@@ -16,6 +16,48 @@ use super::vmem_enrich::EnrichmentError;
 
 const TASK: LlmTaskClass = LlmTaskClass::AmemHygiene;
 
+#[derive(Default, PartialEq, Eq)]
+pub(crate) enum HygieneStatus {
+    #[default]
+    Disabled,
+    Active,
+    Misconfigured(String),
+    ScanFailed,
+}
+
+impl HygieneStatus {
+    pub(crate) fn report(&self) -> serde_json::Value {
+        match self {
+            Self::Disabled => json!({"state":"disabled"}),
+            Self::Active => json!({"state":"active"}),
+            Self::Misconfigured(cause) => json!({
+                "state":"misconfigured","cause":cause,
+                "next":"Check activeAmemHygiene and llmProviders in config.json.",
+            }),
+            Self::ScanFailed => json!({
+                "state":"scan_failed","cause":"The server could not scan the indexed amem vectors.",
+                "next":"Check server storage health and rebuild the active embedding namespace if its vectors are invalid.",
+            }),
+        }
+    }
+
+    pub(crate) fn update(&mut self, next: Self) {
+        if *self == next {
+            return;
+        }
+        if matches!(next, Self::Misconfigured(_) | Self::ScanFailed) {
+            let report = next.report();
+            eprintln!(
+                "amem hygiene {}: {} {}",
+                report["state"].as_str().unwrap_or_default(),
+                report["cause"].as_str().unwrap_or_default(),
+                report["next"].as_str().unwrap_or_default(),
+            );
+        }
+        *self = next;
+    }
+}
+
 pub(crate) struct AmemHygiene {
     provider: LlmProvider,
     recipe: String,

@@ -4,6 +4,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{AMEM_HYGIENE, HygieneEntry, HygienePair, HygieneScan, JobLease, NewProposal, Result};
 
+use super::vmem_enrichment::{ATTEMPTS_PER_ROUND, DEAD_JOB_COOLDOWN_SECONDS};
+
 pub(super) const SCHEMA: &str = "
 ALTER TABLE amem_entries ADD COLUMN authored_at TEXT;
 CREATE TABLE amem_hygiene_jobs (
@@ -196,14 +198,24 @@ pub(super) fn scan(db: &mut Connection, recipe: &str, after: i64, now: i64) -> R
         let job: Option<i64> = tx
             .query_row(
                 "INSERT INTO jobs(dedupe_key,kind,state,available_at,max_attempts)
-             VALUES (?1,?2,'queued',?3,3) ON CONFLICT(dedupe_key) DO NOTHING RETURNING id",
-                params![key, AMEM_HYGIENE, now],
+             VALUES (?1,?2,'queued',?3,?4)
+             ON CONFLICT(dedupe_key) DO UPDATE SET
+                 state='queued', available_at=excluded.available_at,
+                 max_attempts=jobs.attempts+excluded.max_attempts,
+                 error_class=NULL, enrichment_error_class=NULL
+             WHERE jobs.state='dead_letter' AND jobs.available_at<=?5 AND jobs.attempts<=?6
+               AND ((jobs.enrichment_error_class IS NULL AND jobs.error_class IN ('transient','lease_expired'))
+                 OR jobs.enrichment_error_class='enrichment_auth')
+             RETURNING id",
+                params![key, AMEM_HYGIENE, now, ATTEMPTS_PER_ROUND,
+                    now.saturating_sub(DEAD_JOB_COOLDOWN_SECONDS), u32::MAX - ATTEMPTS_PER_ROUND],
                 |r| r.get(0),
             )
             .optional()?;
         if let Some(id) = job {
             tx.execute(
-                "INSERT INTO amem_hygiene_jobs VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                "INSERT INTO amem_hygiene_jobs VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                 ON CONFLICT(job_id) DO NOTHING",
                 params![
                     id,
                     recipe,
@@ -219,6 +231,7 @@ pub(super) fn scan(db: &mut Connection, recipe: &str, after: i64, now: i64) -> R
             )?;
             // Revisit this anchor to drain its remaining neighbors before moving on.
             scan.next_after = after;
+            scan.skipped_missing_time = 0;
             break;
         }
     }

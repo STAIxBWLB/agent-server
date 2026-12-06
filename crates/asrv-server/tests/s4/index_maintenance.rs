@@ -47,6 +47,7 @@ fn app(dir: &std::path::Path) -> (Router, String, Arc<dyn StorageBackend>) {
 
         access: None,
         started: Instant::now(),
+        hygiene_status: Default::default(),
     });
     (app, token, storage)
 }

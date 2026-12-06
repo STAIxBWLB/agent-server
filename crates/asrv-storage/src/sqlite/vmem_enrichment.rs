@@ -22,8 +22,8 @@ ALTER TABLE jobs ADD COLUMN enrichment_error_class TEXT CHECK (
 );
 ";
 
-const DEAD_JOB_COOLDOWN_SECONDS: i64 = 300;
-const ATTEMPTS_PER_ROUND: u32 = 3;
+pub(super) const DEAD_JOB_COOLDOWN_SECONDS: i64 = 300;
+pub(super) const ATTEMPTS_PER_ROUND: u32 = 3;
 
 struct Candidate {
     vault: String,

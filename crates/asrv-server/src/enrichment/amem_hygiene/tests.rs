@@ -27,6 +27,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::responding_with("contradicts").await
+    }
+
+    async fn responding_with(kind: &'static str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -36,7 +40,7 @@ impl Fixture {
         let app = Router::new().route("/v1/chat/completions", post(move || {
             count.fetch_add(1, Ordering::Relaxed);
             async {
-                let content = json!({"items":[{"artifact":{"kind":"contradicts","text":"Competing evidence"},
+                let content = json!({"items":[{"artifact":{"kind":kind,"text":"Fixture synthesis"},
                     "sourceRefs":[FIRST,SECOND]}]}).to_string();
                 Json(json!({"model":"fixture-served","choices":[{"finish_reason":"stop","message":{"content":content}}]}))
             }
@@ -261,4 +265,101 @@ async fn tightening_a_pair_after_queueing_invalidates_the_leased_input() {
     worker.run(&fixture.storage, lease).await.unwrap();
     assert_eq!(fixture.calls.load(Ordering::Relaxed), 0);
     assert!(fixture.pending().is_empty());
+}
+
+#[tokio::test]
+async fn consolidate_and_supersedes_bind_both_hashes() {
+    for (artifact, kind) in [
+        ("consolidate", ProposalKind::Consolidate),
+        ("supersedes", ProposalKind::Supersedes),
+    ] {
+        let fixture = Fixture::responding_with(artifact).await;
+        fixture.config(true, "fixture-model");
+        let worker = AmemHygiene::load(fixture.dir.path()).unwrap().unwrap();
+        // IDs are in the opposite order from authored time.
+        fixture.seed("fixture", FIRST, Some(SECOND_TIME), PrivacyTier::Standard);
+        fixture.seed("fixture", SECOND, Some(FIRST_TIME), PrivacyTier::Standard);
+        fixture.embed();
+        worker.scan(fixture.storage.as_ref(), 0).unwrap();
+        let lease = fixture.next().unwrap();
+        worker.run(&fixture.storage, lease).await.unwrap();
+        let pending = fixture.pending();
+        let [proposal] = pending.as_slice() else {
+            panic!("expected one proposal");
+        };
+        assert_eq!(proposal.draft.kind, kind);
+        assert_eq!(proposal.draft.source_refs.len(), 2);
+        for (source, id) in proposal.draft.source_refs.iter().zip([FIRST, SECOND]) {
+            assert_eq!(source.id, id);
+            assert_eq!(
+                source.sha256,
+                format!("{:x}", Sha256::digest(format!("Fixture evidence for {id}")))
+            );
+        }
+        if kind == ProposalKind::Supersedes {
+            assert_eq!(proposal.draft.payload["olderEntryId"], SECOND);
+            assert_eq!(proposal.draft.payload["newerEntryId"], FIRST);
+            assert_eq!(proposal.draft.entry_id.as_deref(), Some(SECOND));
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_retryable_dead_letters_reuse_the_same_pair_job_after_cooldown() {
+    use asrv_storage::JobErrorClass;
+
+    for (class, attempts, retried) in [
+        (JobErrorClass::EnrichmentAuth, 1, true),
+        (JobErrorClass::Transient, 3, true),
+        (JobErrorClass::EnrichmentInput, 1, false),
+        (JobErrorClass::EnrichmentResponse, 1, false),
+        (JobErrorClass::ProviderModelMismatch, 1, false),
+    ] {
+        let fixture = Fixture::new().await;
+        fixture.config(true, "fixture-model");
+        let worker = AmemHygiene::load(fixture.dir.path()).unwrap().unwrap();
+        fixture.seed("fixture", FIRST, Some(FIRST_TIME), PrivacyTier::Standard);
+        fixture.seed("fixture", SECOND, Some(SECOND_TIME), PrivacyTier::Standard);
+        fixture.embed();
+        let mut at = now().unwrap();
+        let lease_at = |at| {
+            fixture
+                .storage
+                .lease_configured_job(at, Duration::from_secs(45), false, true)
+                .unwrap()
+        };
+        fixture
+            .storage
+            .scan_amem_hygiene(&worker.recipe, 0, at)
+            .unwrap();
+        let first = lease_at(at).unwrap();
+        let mut lease = first.clone();
+        for attempt in 1..=attempts {
+            if attempt > 1 {
+                lease = lease_at(at).unwrap();
+            }
+            assert_eq!(lease.id, first.id);
+            assert_eq!(lease.attempt, attempt);
+            assert!(fixture.storage.fail_job(&lease, at, class).unwrap());
+            at += 1_i64 << attempt;
+        }
+        assert_eq!(fixture.storage.list_dead_letter_jobs(10).unwrap().len(), 1);
+        fixture
+            .storage
+            .scan_amem_hygiene(&worker.recipe, 0, at + 299)
+            .unwrap();
+        assert!(lease_at(at + 299).is_none());
+        fixture
+            .storage
+            .scan_amem_hygiene(&worker.recipe, 0, at + 300)
+            .unwrap();
+        if retried {
+            let next = lease_at(at + 300).unwrap();
+            assert_eq!(next.id, first.id);
+            assert_eq!(next.attempt, attempts + 1);
+            assert!(!fixture.storage.complete_job(&lease, at + 300).unwrap());
+        } else {
+            assert!(lease_at(at + 300).is_none());
+        }
+    }
 }

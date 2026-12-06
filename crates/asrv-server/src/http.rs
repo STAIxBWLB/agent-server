@@ -32,6 +32,7 @@ use crate::{
     ServerConfig, ServerError,
     access_jwt::AccessVerifier,
     auth::{Authenticated, Principal},
+    enrichment::amem_hygiene::HygieneStatus,
     read_token,
 };
 
@@ -49,6 +50,7 @@ pub(crate) struct AppState {
     // Readers may dispatch provider requests; destructive writes wait for those readers.
     pub(crate) screen_policy: Arc<RwLock<asrv_index::ScreenPolicy>>,
     pub(crate) storage: Arc<dyn StorageBackend>,
+    pub(crate) hygiene_status: Arc<RwLock<HygieneStatus>>,
     access: Option<AccessVerifier>,
     started: Instant,
 }
@@ -82,11 +84,13 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         lifetime: CONNECTION_LIFETIME,
     };
     let screen_policy = Arc::new(RwLock::new(screen_policy));
+    let hygiene_status = Arc::new(RwLock::new(HygieneStatus::Disabled));
     let worker = (!config.no_worker).then(|| {
         tokio::spawn(work_loop(
             Arc::clone(&storage),
             config.data_dir.clone(),
             Arc::clone(&screen_policy),
+            Arc::clone(&hygiene_status),
         ))
     });
     let result = axum::serve(
@@ -96,6 +100,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
             load_embedding_config: asrv_providers::EmbeddingConfig::load,
             screen_policy,
             storage,
+            hygiene_status,
             access,
             started: Instant::now(),
         }),
@@ -252,6 +257,7 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         "machineCount": stats.machine_count,
         "storageSizeBytes": stats.storage_size_bytes,
         "vmemEnrichment": enrichment,
+        "amemHygiene": state.hygiene_status.read().await.report(),
         "jobs": {
             "queued": stats.jobs.queued,
             "leased": stats.jobs.leased,
@@ -310,11 +316,11 @@ async fn work_loop(
     storage: Arc<dyn StorageBackend>,
     data_dir: PathBuf,
     policy: Arc<RwLock<asrv_index::ScreenPolicy>>,
+    hygiene_status: Arc<RwLock<HygieneStatus>>,
 ) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_config_error = None;
-    let mut last_hygiene_error = None;
     let mut hygiene_after = 0;
     let mut hygiene_skipped = 0usize;
     let mut last_hygiene_skipped = 0usize;
@@ -357,14 +363,18 @@ async fn work_loop(
             let worker = crate::enrichment::amem_hygiene::AmemHygiene::load(&hygiene_dir)?;
             let scan = worker
                 .as_ref()
-                .and_then(|worker| worker.scan(hygiene_storage.as_ref(), hygiene_after).ok());
+                .map(|worker| worker.scan(hygiene_storage.as_ref(), hygiene_after));
             Ok::<_, asrv_providers::ProviderError>((worker, scan))
         })
         .await;
-        let hygiene = match hygiene {
+        let (hygiene, status) = match hygiene {
             Ok(Ok((worker, scan))) => {
-                last_hygiene_error = None;
-                if let Some(scan) = scan {
+                let status = match &scan {
+                    None => HygieneStatus::Disabled,
+                    Some(Ok(_)) => HygieneStatus::Active,
+                    Some(Err(_)) => HygieneStatus::ScanFailed,
+                };
+                if let Some(Ok(scan)) = scan {
                     let previous = hygiene_after;
                     hygiene_after = scan.next_after;
                     hygiene_skipped = hygiene_skipped.saturating_add(scan.skipped_missing_time);
@@ -378,20 +388,12 @@ async fn work_loop(
                         hygiene_skipped = 0;
                     }
                 }
-                worker
+                (worker, status)
             }
-            Ok(Err(error)) => {
-                let cause = error.to_string();
-                if last_hygiene_error.as_deref() != Some(cause.as_str()) {
-                    eprintln!(
-                        "amem hygiene configuration failed: {cause}. Check activeAmemHygiene and llmProviders in config.json."
-                    );
-                    last_hygiene_error = Some(cause);
-                }
-                None
-            }
-            Err(_) => None,
+            Ok(Err(error)) => (None, HygieneStatus::Misconfigured(error.to_string())),
+            Err(_) => (None, HygieneStatus::ScanFailed),
         };
+        hygiene_status.write().await.update(status);
         let allow_hygiene = hygiene.is_some();
         let allow_vmem = enricher.is_some();
         let Ok(Some(job)) = tokio::task::spawn_blocking(move || {
@@ -589,6 +591,7 @@ mod tests {
             .unwrap()
             .token
             .unwrap();
+        let hygiene_status = Arc::new(RwLock::new(HygieneStatus::Disabled));
         let app = router(AppState {
             data_dir: dir.path().to_path_buf(),
             load_embedding_config: asrv_providers::EmbeddingConfig::load,
@@ -596,6 +599,7 @@ mod tests {
             storage: Arc::new(SqliteStorageBackend::open(dir.path()).unwrap()),
             access: None,
             started: Instant::now(),
+            hygiene_status: Arc::clone(&hygiene_status),
         });
 
         for (auth, expected) in [
@@ -628,6 +632,10 @@ mod tests {
             }
         }
 
+        hygiene_status
+            .write()
+            .await
+            .update(HygieneStatus::ScanFailed);
         std::fs::write(dir.path().join("config.json"), json!({
             "activeVmemEnrichment":"fixture",
             "llmProviders":{"fixture":{
@@ -649,6 +657,15 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let hygiene = &payload["amemHygiene"];
+        assert_eq!(hygiene["state"], "scan_failed");
+        assert!(
+            hygiene["cause"]
+                .as_str()
+                .unwrap()
+                .contains("could not scan")
+        );
+        assert!(hygiene["next"].as_str().unwrap().contains("storage health"));
         let diagnostic = &payload["vmemEnrichment"];
         assert_eq!(diagnostic["state"], "misconfigured");
         assert!(
@@ -739,6 +756,7 @@ mod tests {
             storage,
             access: None,
             started: Instant::now(),
+            hygiene_status: Default::default(),
         });
         for credential in [token, machine_token] {
             let response = app
