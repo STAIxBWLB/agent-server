@@ -12,8 +12,11 @@ fn validate(item: &IndexItem<'_>) -> Result<()> {
     if item.key.scope == ItemScope::Amem && item.session_id.is_none_or(|id| id.trim().is_empty()) {
         return Err(invalid("amem session ID is required"));
     }
-    if item.key.item_id.is_empty() || item.key.scope_id.is_empty() || item.machine_id.is_empty() {
-        return Err(invalid("index attribution is required"));
+    if item.key.item_id.trim().is_empty()
+        || item.key.scope_id.trim().is_empty()
+        || item.machine_id.trim().is_empty()
+    {
+        return Err(invalid("scope, item, and machine IDs are required"));
     }
     Ok(())
 }

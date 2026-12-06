@@ -537,3 +537,49 @@ pub fn ingests_large_bodies_and_preserves_embedding_input(factory: Factory) {
     assert_eq!(candidate.body, body);
     assert_eq!(candidate.content_sha256, sha);
 }
+
+pub fn rejects_blank_ingest_attribution(factory: Factory) {
+    use asrv_storage::{IndexError, IndexItem, ItemKey, ItemScope, PrivacyTier, SearchFilter};
+
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let sha = "b".repeat(64);
+    for (scope_id, item_id, machine_id) in [
+        ("fixture", " \t", "machine"),
+        (" \n", "entry", "machine"),
+        ("fixture", "entry", " \t"),
+    ] {
+        let key = ItemKey {
+            scope: ItemScope::Amem,
+            scope_id: scope_id.into(),
+            item_id: item_id.into(),
+        };
+        let error = storage
+            .ingest_amem(
+                &[IndexItem {
+                    key: &key,
+                    machine_id,
+                    session_id: Some("fixture-session"),
+                    content_sha256: &sha,
+                    body: "fixture",
+                    privacy_tier: PrivacyTier::Standard,
+                }],
+                100,
+            )
+            .err()
+            .expect("blank attribution must be refused");
+        assert!(matches!(
+            error.downcast_ref::<IndexError>(),
+            Some(IndexError::Invalid(
+                "scope, item, and machine IDs are required"
+            ))
+        ));
+    }
+    assert_eq!(storage.stats().unwrap().machine_count, 0);
+    assert!(
+        storage
+            .lexical_search("fixture", SearchFilter::default(), 10)
+            .unwrap()
+            .is_empty()
+    );
+}

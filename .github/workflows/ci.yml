@@ -93,7 +93,9 @@ jobs:
         env:
           ASRV_TEST_PG_URL: postgres://postgres@localhost:${{ job.services.pgvector.ports[5432] }}/postgres
           CARGO_BUILD_JOBS: 2
-        run: cargo test --locked -p asrv-storage --features postgres -- --test-threads=2
+        run: |
+          cargo clippy --locked -p asrv-storage --all-targets --features postgres -- -D warnings
+          cargo test --locked -p asrv-storage --features postgres -- --test-threads=2
       - if: matrix.os == 'ubuntu-latest'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:

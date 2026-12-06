@@ -15,7 +15,9 @@ pub(super) fn stage(tx: &mut Transaction<'_>, stage: &EmbeddingStage, now: i64) 
         "PostgreSQL requires dimensions when staging a namespace. Rebuild with a configured embedding provider."
     ))?;
     if dimensions == 0 {
-        return Err(invalid("embedding dimensions must be positive"));
+        return Err(invalid(
+            "embedding dimensions must be positive. Set dimensions to the provider output size in embeddingProviders.",
+        ));
     }
     if dimensions > 16000 {
         return Err(StorageError::PostgresDimensions.into());

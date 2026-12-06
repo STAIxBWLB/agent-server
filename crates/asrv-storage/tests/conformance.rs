@@ -34,6 +34,7 @@ macro_rules! core_cases {
             put_vectors_keeps_namespaces_separate,
             amem_dedupe_preserves_attribution_and_fences_tier_changes,
             ingests_large_bodies_and_preserves_embedding_input,
+            rejects_blank_ingest_attribution,
         );
     };
     (@run $factory:path, $enabled:expr, $($case:ident),+ $(,)?) => {
