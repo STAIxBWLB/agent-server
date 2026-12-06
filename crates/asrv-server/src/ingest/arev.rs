@@ -275,6 +275,11 @@ pub(crate) async fn ingest_arev(
                 }),
             }
         }
+        // Edges first: if storage fails later the cursor has not moved, so a retry
+        // re-sends these rows and rewrites the same idempotent edges.
+        for edge in &edges {
+            state.storage.upsert_lineage_edge(edge)?;
+        }
         let source = arev_source(&bundle.project_id);
         let report = state.storage.ingest_arev(
             &ArevIngest {
@@ -290,9 +295,6 @@ pub(crate) async fn ingest_arev(
             },
             unix_seconds()?,
         )?;
-        for edge in &edges {
-            state.storage.upsert_lineage_edge(edge)?;
-        }
         counts.uploaded = report.uploaded;
         counts.deduped = report.deduped;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(counts)

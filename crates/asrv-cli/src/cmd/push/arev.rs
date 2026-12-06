@@ -58,6 +58,22 @@ fn source_error(why: &'static str) -> Failure {
     )
 }
 
+fn invalid_project() -> Failure {
+    Failure::new(
+        "could not push arev records",
+        "--arev-project is empty, too long, has control characters or starts with '-'",
+        "Pass the project ID shown by arev, for example --arev-project github.com/OWNER/REPO.",
+    )
+}
+
+fn upload_error(why: &'static str) -> Failure {
+    Failure::new(
+        "could not push arev records",
+        why,
+        "Reproduce the page with arev export --to jsonl --project ID --limit 25 and report the oversized record. The stored cursor was not moved.",
+    )
+}
+
 fn read_command(args: &[&str], limit: usize) -> Result<Vec<u8>, Failure> {
     let mut child = Command::new("arev")
         .args(args)
@@ -137,7 +153,7 @@ pub(super) async fn push(
     counts: &mut IngestCounts,
 ) -> Result<(ArevPush, Result<(), ApiError>), Failure> {
     if !asrv_server::ingest::valid_project_id(project) || project.starts_with('-') {
-        return Err(source_error("the project ID is invalid"));
+        return Err(invalid_project());
     }
     if !pinned(&read_command(&["--version"], 256)?) {
         return Err(source_error("arev must report version 0.20.1"));
@@ -189,10 +205,12 @@ pub(super) async fn push(
             }),
         };
         if let Some(client) = client {
-            let body =
-                serde_json::to_vec(&bundle).map_err(|_| failed("could not encode bundle"))?;
+            let body = serde_json::to_vec(&bundle)
+                .map_err(|_| upload_error("an arev page could not be encoded as JSON"))?;
             if body.len() > MAX_INGEST_BYTES {
-                return Err(failed("an arev page exceeds the upload bound"));
+                return Err(upload_error(
+                    "an arev export page of up to 100 records exceeds the 4 MiB upload bound",
+                ));
             }
             let report: IngestCounts = match client.post(client.url("/v1/ingest/arev")?, body).await
             {
