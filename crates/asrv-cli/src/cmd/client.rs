@@ -170,6 +170,15 @@ impl ApiError {
                 "lineage_ref_ambiguous" => "Use a unique reference from the desired source.",
                 "invalid_insight_groups" => "Check insightGroups in the server config.json.",
                 "lineage_unavailable" => "Check server storage health and retry.",
+                "dead_letter_not_found" => {
+                    "Run asrv jobs list to find a dead-lettered job ID; the job may already be queued or completed."
+                }
+                "retry_ceiling_reached" => {
+                    "The job spent the 30-attempt ceiling for this revision and recipe. Push a new note revision or change the provider recipe to queue a fresh job."
+                }
+                "invalid_job_query" => {
+                    "List jobs with state=dead_letter and a limit from 1 to 200."
+                }
                 _ => "Check the endpoint, authentication and server status.",
             },
             _ => "Check the endpoint, authentication and server status.",

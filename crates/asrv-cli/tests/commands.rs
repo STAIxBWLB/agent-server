@@ -1784,3 +1784,57 @@ async fn split_worker_processes_each_job_once_and_drains_on_sigterm() {
             .is_err()
     );
 }
+
+#[test]
+fn jobs_retry_at_the_ceiling_names_a_specific_next_step() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    let data = tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = BufReader::new(&mut stream);
+        let mut line = String::new();
+        request.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), "POST /v1/jobs/42/retry HTTP/1.1");
+        let mut length = 0;
+        loop {
+            line.clear();
+            request.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        request.read_exact(&mut body).unwrap();
+        let body = r#"{"error":"retry_ceiling_reached"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let output = run(
+        data.path(),
+        &["jobs", "retry", "42", "--endpoint", &endpoint],
+    );
+    server.join().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("retry_ceiling_reached"), "{stderr}");
+    assert!(stderr.contains("30-attempt ceiling"), "{stderr}");
+    assert!(stderr.contains("new note revision"), "{stderr}");
+    assert!(!stderr.contains("authentication"), "{stderr}");
+}
