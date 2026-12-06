@@ -208,7 +208,7 @@ pub(super) fn scan(db: &mut Connection, recipe: &str, after: i64, now: i64) -> R
                  OR jobs.enrichment_error_class='enrichment_auth')
              RETURNING id",
                 params![key, AMEM_HYGIENE, now, ATTEMPTS_PER_ROUND,
-                    now.saturating_sub(DEAD_JOB_COOLDOWN_SECONDS), u32::MAX - ATTEMPTS_PER_ROUND],
+                    now.saturating_sub(DEAD_JOB_COOLDOWN_SECONDS), crate::MAX_TOTAL_ATTEMPTS - ATTEMPTS_PER_ROUND],
                 |r| r.get(0),
             )
             .optional()?;

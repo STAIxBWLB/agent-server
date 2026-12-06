@@ -432,13 +432,20 @@ async fn work_loop(
             Err(_) => (None, HygieneStatus::ScanFailed),
         };
         hygiene_status.write().await.update(status);
+        let lease = [
+            enricher.as_ref().map(|worker| worker.job_lease()),
+            hygiene.as_ref().map(|worker| worker.job_lease()),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(JOB_LEASE, Duration::max);
         let allow_hygiene = hygiene.is_some();
         let allow_vmem = enricher.is_some();
         let Ok(Some(job)) = tokio::task::spawn_blocking(move || {
             read_storage
                 .lease_configured_job(
                     crate::unix_seconds().ok()?,
-                    JOB_LEASE,
+                    lease,
                     allow_vmem,
                     allow_hygiene,
                 )

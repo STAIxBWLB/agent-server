@@ -5,7 +5,7 @@ use super::*;
 
 const COOLDOWN: i64 = 300;
 const ATTEMPTS: i64 = 3;
-const MAX_PRIOR_ATTEMPTS: i64 = u32::MAX as i64 - ATTEMPTS;
+const MAX_PRIOR_ATTEMPTS: i64 = crate::MAX_TOTAL_ATTEMPTS as i64 - ATTEMPTS;
 const HYGIENE_NEIGHBOURS: i64 = 8;
 
 fn backlog(tx: &mut Transaction<'_>, kind: &str) -> Result<bool> {

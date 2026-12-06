@@ -649,3 +649,38 @@ async fn batch_pair_fences_privacy_ledger_provenance_and_spend() {
     );
     primary_task.abort();
 }
+
+#[tokio::test]
+async fn permanently_failing_provider_stops_at_the_total_attempt_ceiling() {
+    let fixture = Fixture::new().await;
+    fixture.seed("vault", "slow", "A note", PrivacyTier::Standard);
+    let worker = fixture.config(false, "1");
+    let mut clock = now().unwrap();
+    let mut attempts = 0;
+    for _ in 0..(asrv_storage::MAX_TOTAL_ATTEMPTS * 2) {
+        clock += 10_000;
+        fixture
+            .storage
+            .queue_vmem_enrichment(
+                &VmemEnrichmentRecipe {
+                    fingerprint: &worker.recipe,
+                },
+                clock,
+            )
+            .unwrap();
+        while let Some(lease) = fixture
+            .storage
+            .lease_next_job(clock, Duration::from_secs(45))
+            .unwrap()
+        {
+            attempts += 1;
+            fixture
+                .storage
+                .fail_job(&lease, clock, JobErrorClass::Transient)
+                .unwrap();
+            clock += 10_000;
+        }
+    }
+    assert_eq!(attempts, asrv_storage::MAX_TOTAL_ATTEMPTS);
+    assert_eq!(fixture.storage.list_dead_letter_jobs(10).unwrap().len(), 1);
+}

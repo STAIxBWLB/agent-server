@@ -64,7 +64,7 @@ fn candidates(
             params![
                 recipe.fingerprint,
                 now.saturating_sub(DEAD_JOB_COOLDOWN_SECONDS),
-                u32::MAX - ATTEMPTS_PER_ROUND
+                crate::MAX_TOTAL_ATTEMPTS - ATTEMPTS_PER_ROUND
             ],
             |row| {
                 Ok(Candidate {

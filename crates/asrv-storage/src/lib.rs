@@ -38,7 +38,9 @@ pub use postgres::{PostgresStorageBackend, StorageError};
 pub use proposals::*;
 pub use sqlite::SqliteStorageBackend;
 pub use vault::{VaultOwnershipError, VaultTakeover};
-pub use vmem_enrichment::{VMEM_ENRICH, VmemEnrichmentInput, VmemEnrichmentRecipe};
+pub use vmem_enrichment::{
+    MAX_TOTAL_ATTEMPTS, VMEM_ENRICH, VmemEnrichmentInput, VmemEnrichmentRecipe,
+};
 
 use std::{error::Error, path::Path, time::Duration};
 
