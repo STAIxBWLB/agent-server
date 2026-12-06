@@ -36,6 +36,7 @@ mod sqlite_backend {
             advances_scoped_cursors_monotonically,
             ingests_vmem_with_replay_and_revision_fences,
             embeds_exact_float32_vectors_with_stable_ties,
+            put_vectors_keeps_namespaces_separate,
         );
     }
 
@@ -51,6 +52,9 @@ mod sqlite_backend {
             rescreen_and_delete_remove_current_rows,
             hygiene_requires_times_and_preserves_pair_provenance,
             usage_round_trips_operational_metadata,
+            inserts_proposal_with_binding_and_scope,
+            lineage_filters_scopes_and_deletes_edges,
+            lineage_bounds_depth_and_node_count_including_cycles,
         );
     }
 }

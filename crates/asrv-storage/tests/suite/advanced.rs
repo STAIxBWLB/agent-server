@@ -246,12 +246,94 @@ pub fn amem_reconciliation_fences_stale_manifests_and_only_withdraws_the_selecte
     );
 }
 
-pub fn proposals_commit_only_for_current_sources(factory: Factory) {
+fn summary_draft(sha: &str) -> asrv_storage::NewProposal {
     use asrv_storage::{
-        NewProposal, ProposalAck, ProposalKind, ProposalProducer, ProposalQuery, ProposalSourceRef,
-        ProposalStatus, ProposalTarget,
+        NewProposal, ProposalKind, ProposalProducer, ProposalSourceRef, ProposalTarget,
     };
     use serde_json::json;
+    NewProposal {
+        target: ProposalTarget::Vmem,
+        scope: "vault".into(),
+        kind: ProposalKind::Summary,
+        producer: ProposalProducer {
+            provider: "fixture".into(),
+            model: "model-1".into(),
+            version: "1".into(),
+            prompt_sha256: "e".repeat(64),
+            created_at: "2026-12-06T00:00:00Z".into(),
+        },
+        source_refs: vec![ProposalSourceRef {
+            kind: ProposalTarget::Vmem,
+            id: "source".into(),
+            sha256: sha.into(),
+        }],
+        expected_sha: Some(sha.into()),
+        entry_id: None,
+        payload: json!({"text":"summary"}),
+        uncertainty: None,
+        competing_interpretations: vec![],
+    }
+}
+
+fn pending_vmem(scope: &str) -> asrv_storage::ProposalQuery {
+    use asrv_storage::{ProposalQuery, ProposalStatus, ProposalTarget};
+    ProposalQuery {
+        target: ProposalTarget::Vmem,
+        scope: scope.into(),
+        status: ProposalStatus::Pending,
+        after_id: 0,
+        limit: 10,
+    }
+}
+
+pub fn inserts_proposal_with_binding_and_scope(factory: Factory) {
+    use asrv_storage::{ProposalError, ProposalTarget};
+
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let key = ItemKey {
+        scope: ItemScope::Vmem,
+        scope_id: "vault".into(),
+        item_id: "source".into(),
+    };
+    let sha = "a".repeat(64);
+    super::core::seed_vmem(storage.as_ref(), &key, &sha, "source");
+    let mut invalid = summary_draft(&sha);
+    invalid.expected_sha = Some("b".repeat(64));
+    assert!(
+        storage
+            .insert_proposal(&invalid)
+            .unwrap_err()
+            .is::<ProposalError>()
+    );
+    let id = storage.insert_proposal(&summary_draft(&sha)).unwrap();
+    let page = storage.list_proposals(&pending_vmem("vault")).unwrap();
+    let [proposal] = page.items.as_slice() else {
+        panic!("expected one direct proposal");
+    };
+    assert_eq!(proposal.id, id);
+    assert_eq!(proposal.draft.expected_sha.as_deref(), Some(sha.as_str()));
+    assert_eq!(proposal.draft.source_refs[0].sha256, sha);
+    assert!(
+        storage
+            .list_proposals(&pending_vmem("other"))
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    let mut other_target = pending_vmem("vault");
+    other_target.target = ProposalTarget::Amem;
+    assert!(
+        storage
+            .list_proposals(&other_target)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+}
+
+pub fn proposals_commit_only_for_current_sources(factory: Factory) {
+    use asrv_storage::{ProposalAck, ProposalStatus};
 
     let dir = tempdir().unwrap();
     let storage = factory(&dir);
@@ -276,46 +358,23 @@ pub fn proposals_commit_only_for_current_sources(factory: Factory) {
             .stem,
         "source"
     );
-    let draft = |sha: &str| NewProposal {
-        target: ProposalTarget::Vmem,
-        scope: "vault".into(),
-        kind: ProposalKind::Summary,
-        producer: ProposalProducer {
-            provider: "fixture".into(),
-            model: "model-1".into(),
-            version: "1".into(),
-            prompt_sha256: "e".repeat(64),
-            created_at: "2026-12-06T00:00:00Z".into(),
-        },
-        source_refs: vec![ProposalSourceRef {
-            kind: ProposalTarget::Vmem,
-            id: "source".into(),
-            sha256: sha.into(),
-        }],
-        expected_sha: Some(sha.into()),
-        entry_id: None,
-        payload: json!({"text":"summary"}),
-        uncertainty: None,
-        competing_interpretations: vec![],
-    };
-    let query = || ProposalQuery {
-        target: ProposalTarget::Vmem,
-        scope: "vault".into(),
-        status: ProposalStatus::Pending,
-        after_id: 0,
-        limit: 10,
-    };
     super::core::seed_vmem(storage.as_ref(), &key, &next_sha, "updated source");
     storage
-        .finish_vmem_enrichment(&lease, &[draft(&sha)], 101)
+        .finish_vmem_enrichment(&lease, &[summary_draft(&sha)], 101)
         .unwrap();
-    assert!(storage.list_proposals(&query()).unwrap().items.is_empty());
+    assert!(
+        storage
+            .list_proposals(&pending_vmem("vault"))
+            .unwrap()
+            .items
+            .is_empty()
+    );
     storage.queue_vmem_enrichment(&recipe, 102).unwrap();
     let current = storage.lease_next_job(102, LEASE).unwrap().unwrap();
     storage
-        .finish_vmem_enrichment(&current, &[draft(&next_sha)], 102)
+        .finish_vmem_enrichment(&current, &[summary_draft(&next_sha)], 102)
         .unwrap();
-    let page = storage.list_proposals(&query()).unwrap();
+    let page = storage.list_proposals(&pending_vmem("vault")).unwrap();
     let [proposal] = page.items.as_slice() else {
         panic!("expected one proposal");
     };
@@ -488,4 +547,108 @@ pub fn usage_round_trips_operational_metadata(factory: Factory) {
     assert_eq!(entry.completion_tokens, usage.completion_tokens);
     assert_eq!(entry.latency_ms, usage.latency_ms);
     assert_eq!(entry.status, usage.status);
+}
+
+pub fn lineage_filters_scopes_and_deletes_edges(factory: Factory) {
+    use asrv_storage::{LineageEdge, LineageNode, LineageScope};
+
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let project = LineageScope::parse("project:fixture").unwrap();
+    let vault = LineageScope::parse("vault:fixture").unwrap();
+    let from = LineageNode {
+        reference: "fixture/repo#1".into(),
+        scope: project.clone(),
+    };
+    let to = LineageNode {
+        reference: "vault:fixture:note".into(),
+        scope: vault.clone(),
+    };
+    let edge = LineageEdge {
+        from: from.clone(),
+        to: to.clone(),
+    };
+    storage.upsert_lineage_edge(&edge).unwrap();
+    // HTTP authorization controls whether the caller may supply extra scopes.
+    let local = lineage(storage.as_ref(), &from.reference, &[]);
+    assert_eq!(local.nodes, std::slice::from_ref(&from));
+    assert!(local.boundary);
+    assert!(!local.truncated);
+    let expanded = lineage(
+        storage.as_ref(),
+        &from.reference,
+        std::slice::from_ref(&vault),
+    );
+    assert_eq!(expanded.nodes, [from.clone(), to.clone()]);
+    assert_eq!(expanded.edges, [(0, 1)].into());
+    assert!(!expanded.boundary);
+    let group = [project, vault.clone()].into_iter().collect();
+    let asrv_storage::LineageLookup::Found(grouped) =
+        storage.lineage(&from.reference, &[group], &[]).unwrap()
+    else {
+        panic!("expected lineage graph");
+    };
+    assert_eq!(grouped.nodes, [from.clone(), to]);
+    assert!(!grouped.boundary);
+
+    storage.delete_lineage_edge(&edge).unwrap();
+    let remaining = lineage(storage.as_ref(), &from.reference, &[vault]);
+    assert_eq!(remaining.nodes, [from]);
+    assert!(remaining.edges.is_empty());
+    assert!(!remaining.boundary);
+}
+
+fn lineage(
+    storage: &dyn StorageBackend,
+    reference: &str,
+    extra: &[asrv_storage::LineageScope],
+) -> asrv_storage::LineageGraph {
+    let asrv_storage::LineageLookup::Found(graph) = storage.lineage(reference, &[], extra).unwrap()
+    else {
+        panic!("expected lineage graph");
+    };
+    graph
+}
+
+pub fn lineage_bounds_depth_and_node_count_including_cycles(factory: Factory) {
+    use asrv_storage::{LineageEdge, LineageNode, LineageScope};
+
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let scope = LineageScope::parse("project:fixture").unwrap();
+    let node = |id: usize| LineageNode {
+        reference: format!("task:fixture:{id:03}"),
+        scope: scope.clone(),
+    };
+    let link = |from, to| {
+        storage
+            .upsert_lineage_edge(&LineageEdge {
+                from: node(from),
+                to: node(to),
+            })
+            .unwrap()
+    };
+
+    for i in 0..5 {
+        link(i, i + 1);
+    }
+    let depth = lineage(storage.as_ref(), &node(0).reference, &[]);
+    assert_eq!(depth.nodes, (0..=4).map(node).collect::<Vec<_>>());
+    assert!(depth.truncated);
+    assert!(!depth.boundary);
+
+    link(2, 0);
+    let cycle = lineage(storage.as_ref(), &node(0).reference, &[]);
+    assert_eq!(cycle.nodes.len(), 6);
+    assert_eq!(cycle.edges.len(), 6);
+    assert!(!cycle.truncated);
+    assert!(!cycle.boundary);
+
+    for id in (6..=215).rev() {
+        link(0, id);
+    }
+    let wide = lineage(storage.as_ref(), &node(0).reference, &[]);
+    assert_eq!(wide.nodes.len(), 200);
+    assert!(wide.truncated);
+    assert!(!wide.boundary);
 }

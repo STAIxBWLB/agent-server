@@ -305,3 +305,75 @@ pub fn embeds_exact_float32_vectors_with_stable_ties(factory: Factory) {
         assert_eq!(entry.upstream_model.as_deref(), Some("emb-fixture"));
     }
 }
+
+pub fn put_vectors_keeps_namespaces_separate(factory: Factory) {
+    use asrv_storage::{EmbeddingNamespace, ItemKey, ItemScope, ItemVector, SearchFilter};
+
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let key = ItemKey {
+        scope: ItemScope::Vmem,
+        scope_id: "vault".into(),
+        item_id: "source".into(),
+    };
+    let sha = "a".repeat(64);
+    seed_vmem(storage.as_ref(), &key, &sha, "fixture");
+    let first = EmbeddingNamespace {
+        model: "emb-fixture",
+        version: "1",
+        dimensions: 2,
+    };
+    let second = EmbeddingNamespace {
+        model: "emb-other",
+        version: "2",
+        dimensions: 3,
+    };
+    // The public delta reads only worker-published revisions. Seed a delta in
+    // each namespace, then verify that it reads the bytes written by put_vectors.
+    write_active_vectors(storage.as_ref(), &first, |_| &[1.0, 0.0]);
+    write_active_vectors(storage.as_ref(), &second, |_| &[0.0, 0.0, 1.0]);
+    let write = |namespace: &EmbeddingNamespace<'_>, values: &[f32]| {
+        storage.put_vectors(
+            namespace,
+            &[ItemVector {
+                key: &key,
+                expected_sha256: &sha,
+                values,
+            }],
+        )
+    };
+    let first_values = [0.8_f32, 0.6];
+    let second_values = [0.6_f32, 0.8, 0.0];
+    assert_eq!(write(&first, &first_values).unwrap().written, 1);
+    assert!(write(&second, &first_values).is_err());
+    assert_eq!(write(&second, &second_values).unwrap().written, 1);
+
+    for (namespace, values) in [
+        (&first, first_values.as_slice()),
+        (&second, second_values.as_slice()),
+    ] {
+        let delta = storage
+            .enrichment_delta("vault", &namespace.id(), 0, 10)
+            .unwrap();
+        let [item] = delta.as_slice() else {
+            panic!("expected one vector in this namespace");
+        };
+        assert_eq!(
+            item.bytes,
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(item.expected_sha, sha);
+        assert_eq!(item.model, namespace.model);
+        assert_eq!(item.version, namespace.version);
+        assert_eq!(item.dimensions as usize, namespace.dimensions);
+        let hits = storage
+            .vector_search(namespace, values, SearchFilter::default(), 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, key);
+        assert!((hits[0].score - 1.0).abs() <= 1e-6);
+    }
+}
