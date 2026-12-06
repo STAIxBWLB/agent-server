@@ -2,8 +2,12 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-use super::*;
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+
+use crate::migrate::*;
 use crate::*;
+use crate::{postgres::import, sqlite::export};
 
 const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const LEASE: Duration = Duration::from_secs(30);
@@ -13,7 +17,10 @@ const OTHER_ID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 fn temp_schema(data: &TempDir) -> String {
     format!(
         "asrv_migrate_{}",
-        &hex_hash(&Sha256::digest(data.path().as_os_str().as_encoded_bytes()))[..20]
+        &format!(
+            "{:x}",
+            Sha256::digest(data.path().as_os_str().as_encoded_bytes())
+        )[..20]
     )
 }
 
@@ -221,13 +228,7 @@ fn copies_canonical_rows_and_matches_read_apis() {
     let schema = temp_schema(&data);
     let preview = migrate_impl(&source, &url, None, &schema, MigrationMode::DryRun, || {}).unwrap();
     assert!(!preview.cutover_ready);
-    let mut inspector = postgres::inspect_target(&url, &schema, None).unwrap();
-    assert!(
-        !inspector
-            .query_one("SELECT to_regnamespace($1) IS NOT NULL", &[&schema])
-            .unwrap()
-            .get::<_, bool>(0)
-    );
+    assert!(!import::target_schema_exists(&url, &schema).unwrap());
 
     let report = migrate_impl(&source, &url, None, &schema, MigrationMode::Confirm, || {}).unwrap();
     assert!(report.cutover_ready);
@@ -345,6 +346,9 @@ fn source_update_rolls_back_target_copy() {
             .unwrap();
     });
     assert!(matches!(result, Err(MigrationError::SourceChanged)));
-    let mut target = postgres::inspect_target(&url, &schema, None).unwrap();
-    target_empty(&mut target, &schema).unwrap();
+    let tables: Vec<_> = export::PROJECTIONS
+        .iter()
+        .map(|projection| projection.table)
+        .collect();
+    import::check_empty(&url, &schema, None, &tables).unwrap();
 }

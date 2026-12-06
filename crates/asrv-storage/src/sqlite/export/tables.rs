@@ -16,33 +16,33 @@ WITH indexed_items AS (
 )
 ";
 
-pub(super) struct Table {
-    pub name: &'static str,
-    pub columns: &'static str,
-    pub from_sqlite: &'static str,
-    pub pg_projection: Option<&'static str>,
-    pub identity: bool,
+use crate::migrate::Table;
+
+pub(crate) struct Projection {
+    pub table: Table,
+    pub query: &'static str,
 }
 
 macro_rules! table {
     ($name:literal, $columns:literal, $query:literal) => {
-        Table {
-            name: $name,
-            columns: $columns,
-            from_sqlite: $query,
-            pg_projection: None,
-            identity: false,
-        }
+        table!($name, $columns, $query, false)
     };
     ($name:literal, $columns:literal, $query:literal, identity) => {
-        Table {
-            identity: true,
-            ..table!($name, $columns, $query)
+        table!($name, $columns, $query, true)
+    };
+    ($name:literal, $columns:literal, $query:literal, $identity:literal) => {
+        Projection {
+            table: Table {
+                name: $name,
+                columns: $columns,
+                identity: $identity,
+            },
+            query: $query,
         }
     };
 }
 
-pub(super) const TABLES: &[Table] = &[
+pub(crate) const PROJECTIONS: &[Projection] = &[
     table!("machines","machine_id,last_seen_at","SELECT machine_id,last_seen_at FROM machines"),
     table!("cursors","machine_id,stream,scope_id,position","SELECT machine_id,stream,scope_id,position FROM cursors"),
     table!("fingerprints","machine_id,scope_id,digest","SELECT machine_id,vault_id,fingerprint FROM vmem_bundle_fingerprints"),
@@ -55,13 +55,10 @@ pub(super) const TABLES: &[Table] = &[
                 coalesce(j.enrichment_error_class,j.error_class)
          FROM jobs j WHERE j.id NOT IN(SELECT job_id FROM dropped_stages)",identity),
     table!("namespaces","id,model,version,dimensions","SELECT id,model,version,dimensions FROM embedding_namespaces"),
-    Table {
-        pg_projection:Some("namespace_id,dimensions,item_id,content_sha256,embedding::real[]"),
-        ..table!("vectors","namespace_id,dimensions,item_id,content_sha256,embedding",
+    table!("vectors","namespace_id,dimensions,item_id,content_sha256,embedding",
             "SELECT v.namespace_id,n.dimensions,i.id,v.content_sha256,v.vector FROM item_vectors v
              JOIN embedding_namespaces n ON n.id=v.namespace_id
-             LEFT JOIN item_ids i ON i.kind=v.kind AND i.scope_id=v.scope_id AND i.item_id=v.item_id")
-    },
+             LEFT JOIN item_ids i ON i.kind=v.kind AND i.scope_id=v.scope_id AND i.item_id=v.item_id"),
     table!("stages","namespace_id,provider,on_prem,job_id,upstream_model,dimensions",
         "SELECT s.namespace_id,s.provider,s.on_prem,s.job_id,s.upstream_model,n.dimensions
          FROM embedding_stages s JOIN embedding_namespaces n ON n.id=s.namespace_id"),

@@ -14,6 +14,7 @@ use crate::*;
 
 mod embedding;
 mod enrichment;
+pub(crate) mod import;
 pub(crate) mod ingest;
 mod jobs;
 mod lineage;

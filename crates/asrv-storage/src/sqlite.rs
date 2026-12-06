@@ -1,4 +1,6 @@
 mod embedding;
+#[cfg(feature = "postgres")]
+pub(crate) mod export;
 mod hygiene;
 mod index_maintenance;
 mod ingest;

@@ -141,7 +141,7 @@ docker compose --env-file .env.example --profile pg run --rm asrv-pg \
   --to 'postgres://asrv@asrv-postgres/asrv?sslmode=disable' --dry-run --json
 ```
 
-Review the schema, table counts and skipped stages. Repeat with `--confirm` in place of `--dry-run`, and verify `cutoverReady: true` after row counts and SHA-256 manifests match. Legacy deltas retain absent provenance and the target rebuilds lexical indexes. Pre-vector rebuild stages are reported by namespace ID. Complete those rebuilds before migration if they are needed at cutover.
+Review the schema, table counts and skipped stages. Repeat with `--confirm` in place of `--dry-run`, and verify `cutoverReady: true` after row counts and SHA-256 manifests match. Legacy deltas retain absent provenance and the target rebuilds lexical indexes. Pre-vector rebuild stages are reported by namespace ID. The report lists the rebuild command, `asrv index rebuild --provider NAME`, for each skipped stage. While that command requires SQLite, complete any rebuilds you need on the source before cutover.
 
 Start only `asrv-pg` and check health, status and representative queries. Preserve the SQLite snapshot until cutover is verified. If verification fails, keep the source unchanged, discard the failed target schema, and rerun with source writers stopped.
 
