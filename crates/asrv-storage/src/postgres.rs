@@ -12,6 +12,7 @@ use r2d2_postgres::PostgresConnectionManager;
 
 use crate::*;
 
+mod arev;
 mod cjk;
 mod embedding;
 mod enrichment;
@@ -33,6 +34,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("postgres/cjk.sql"),
     include_str!("postgres/llm_attempt_times.sql"),
     include_str!("postgres/proposal_lifecycle.sql"),
+    include_str!("postgres/arev.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -669,6 +671,14 @@ impl StorageBackend for PostgresStorageBackend {
 
     fn llm_usage_summary(&self, since: i64) -> Result<Vec<crate::UsageSummary>> {
         usage::summary(&mut *self.client()?, since)
+    }
+
+    fn ingest_arev(&self, batch: &ArevIngest<'_>, now: i64) -> Result<IngestReport> {
+        self.write(|tx| arev::ingest(tx, batch, now))
+    }
+
+    fn arev_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {
+        arev::cursor(&mut *self.client()?, machine_id, source)
     }
 }
 

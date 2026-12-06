@@ -1,5 +1,7 @@
 #[path = "push/amem.rs"]
 mod amem;
+#[path = "push/arev.rs"]
+mod arev;
 
 use std::{
     fs,
@@ -31,7 +33,7 @@ pub struct PushCommand {
     #[arg(
         long,
         value_name = "ID:DIR",
-        required_unless_present = "amem_home",
+        required_unless_present_any = ["amem_home", "arev"],
         requires = "machine_id"
     )]
     vmem_vault: Vec<String>,
@@ -42,6 +44,11 @@ pub struct PushCommand {
     /// Withdraw entries absent from this machine's complete amem project export.
     #[arg(long, requires_all = ["amem_home", "amem_project", "machine_id"])]
     amem_reconcile: bool,
+    /// Push agent-review ledger rows read through `arev export --to jsonl` (v0.20.1).
+    #[arg(long, requires_all = ["arev_project", "machine_id"])]
+    arev: bool,
+    #[arg(long, value_name = "ID", requires = "arev")]
+    arev_project: Option<String>,
     #[arg(long)]
     dry_run: bool,
     #[arg(long)]
@@ -202,6 +209,34 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
             Err(error) => return Err(push_failure(error)),
         }
     }
+    let mut arev_push = None;
+    if let Some(project) = cmd
+        .arev_project
+        .as_deref()
+        .filter(|_| cmd.arev && !deferred)
+    {
+        let machine = cmd
+            .machine_id
+            .as_deref()
+            .expect("clap requires a machine ID");
+        let (push, result) =
+            arev::push(client.as_ref(), machine, project, &policy, &mut counts).await?;
+        candidates += push.candidates;
+        if let Some(gap) = &push.gap {
+            eprintln!(
+                "arev export gap: incomplete={}, skipped={}, unread={}; rows were sent and the cursor was kept, so the next push reads this range again.",
+                gap.incomplete,
+                gap.skipped,
+                gap.unread.len()
+            );
+        }
+        arev_push = Some(push);
+        match result {
+            Ok(()) => {}
+            Err(ApiError::Unreachable) if cmd.fail_open => deferred = true,
+            Err(error) => return Err(push_failure(error)),
+        }
+    }
     let mut vault_ids = std::collections::HashSet::new();
     for spec in &cmd.vmem_vault {
         if deferred {
@@ -250,6 +285,11 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
         result["skippedSessionless"] = serde_json::json!(skipped_sessionless);
         result["withheldAmem"] = serde_json::json!(withheld);
     }
+    if let Some(push) = &arev_push {
+        result["arevPages"] = serde_json::json!(push.pages);
+        result["arevCursorAdvanced"] = serde_json::json!(push.cursor_advanced);
+        result["arevGap"] = serde_json::to_value(&push.gap).expect("gap is JSON");
+    }
     let mut fields = vec![
         ("Candidates", candidates.to_string()),
         ("Uploaded", counts.uploaded.to_string()),
@@ -266,6 +306,18 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
         fields.push((
             "Blocked purged revisions",
             counts.blocked_purged.to_string(),
+        ));
+    }
+    if let Some(push) = &arev_push {
+        fields.push((
+            "Arev cursor",
+            if push.gap.is_some() {
+                "kept (export gap)".into()
+            } else if push.cursor_advanced {
+                "advanced".into()
+            } else {
+                "unchanged".into()
+            },
         ));
     }
     if cmd.amem_home.is_some() {
