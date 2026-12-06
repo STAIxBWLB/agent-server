@@ -80,7 +80,7 @@ fn advances_scoped_cursors_monotonically_and_backs_up_live_database() {
     let source = tempdir().unwrap();
     let snapshot = tempdir().unwrap();
     let storage = SqliteStorageBackend::open(source.path()).unwrap();
-    assert_eq!(storage.ping().unwrap(), 10);
+    assert_eq!(storage.ping().unwrap(), 11);
     assert!(storage.advance_cursor("machine", "events", "a", 7).is_err());
     storage
         .upsert_machine(MachineMeta {

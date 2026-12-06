@@ -73,6 +73,7 @@ async fn enrichment_proposals_page_and_ack_without_polluting_search() {
 
         access: None,
         started: Instant::now(),
+        hygiene_status: Default::default(),
     });
     let text = "Original searchable note";
     let hash = format!("{:x}", Sha256::digest(text));

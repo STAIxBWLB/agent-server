@@ -247,7 +247,7 @@ pub(crate) async fn ingest_amem(
     {
         return machine_forbidden();
     }
-    let policy = Arc::clone(&state.screen_policy).read_owned().await;
+    let policy = Arc::clone(&state.screen_policy).write_owned().await;
     let response = tokio::task::spawn_blocking(move || {
         let mut counts = IngestCounts::default();
         let accepted = match prepare_amem(&bundle, &policy, &mut counts) {
@@ -265,7 +265,13 @@ pub(crate) async fn ingest_amem(
                 privacy_tier: item.privacy_tier.into(),
             })
             .collect();
-        let report = state.storage.ingest_amem(&items, unix_seconds()?)?;
+        let authored: Vec<_> = accepted
+            .iter()
+            .map(|(_, _, item)| item.entry["at"].as_str().expect("validated authored time"))
+            .collect();
+        let report = state
+            .storage
+            .ingest_amem_with_times(&items, &authored, unix_seconds()?)?;
         counts.uploaded = report.uploaded;
         counts.deduped = report.deduped;
         counts.queued_embeddings = report.queued_embeddings;

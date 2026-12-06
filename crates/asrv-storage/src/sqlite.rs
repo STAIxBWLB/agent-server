@@ -1,4 +1,5 @@
 mod embedding;
+mod hygiene;
 mod index_maintenance;
 mod ingest;
 mod lineage;
@@ -67,6 +68,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     vmem_enrichment::SCHEMA,
     index_maintenance::SCHEMA,
     lineage::SCHEMA,
+    hygiene::SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -264,9 +266,30 @@ impl StorageBackend for SqliteStorageBackend {
         index_maintenance::reconcile(&mut db, manifest)
     }
 
-    fn ingest_amem(&self, items: &[IndexItem<'_>], now: i64) -> Result<IngestReport> {
-        let mut db = self.lock()?;
-        ingest::ingest_amem(&mut db, items, now)
+    fn ingest_amem_with_times(
+        &self,
+        items: &[IndexItem<'_>],
+        authored: &[&str],
+        now: i64,
+    ) -> Result<IngestReport> {
+        ingest::ingest_amem(&mut *self.lock()?, items, authored, now)
+    }
+
+    fn scan_amem_hygiene(&self, recipe: &str, after: i64, now: i64) -> Result<crate::HygieneScan> {
+        hygiene::scan(&mut *self.lock()?, recipe, after, now)
+    }
+
+    fn amem_hygiene_input(&self, lease: &JobLease, now: i64) -> Result<Option<crate::HygienePair>> {
+        hygiene::input(&*self.lock()?, lease, now)
+    }
+
+    fn finish_amem_hygiene(
+        &self,
+        lease: &JobLease,
+        drafts: &[NewProposal],
+        now: i64,
+    ) -> Result<()> {
+        hygiene::finish(&mut *self.lock()?, lease, drafts, now)
     }
 
     fn ingest_vmem(&self, batch: VmemIngest<'_>, now: i64) -> Result<IngestReport> {
@@ -474,11 +497,12 @@ impl StorageBackend for SqliteStorageBackend {
         Ok(id)
     }
 
-    fn lease_worker_job(
+    fn lease_configured_job(
         &self,
         now: i64,
         lease_for: Duration,
         allow_vmem: bool,
+        allow_hygiene: bool,
     ) -> Result<Option<JobLease>> {
         let seconds = i64::try_from(lease_for.as_secs())?;
         if seconds == 0 || lease_for.subsec_nanos() != 0 {
@@ -509,7 +533,7 @@ impl StorageBackend for SqliteStorageBackend {
                 "UPDATE jobs SET state = 'leased', attempts = attempts + 1, leased_until = ?2
                  WHERE id = (
                     SELECT id FROM jobs WHERE state IN ('queued', 'failed') AND available_at <= ?1
-                    AND (?3 OR kind <> ?4)
+                    AND (?3 OR kind <> ?4) AND (?6 OR kind <> ?7)
                     ORDER BY CASE
                         WHEN kind = ?5 THEN 0
                         WHEN kind = ?4 AND attempts > 0 THEN 2
@@ -521,7 +545,9 @@ impl StorageBackend for SqliteStorageBackend {
                     expires,
                     allow_vmem,
                     crate::VMEM_ENRICH,
-                    crate::EMBED_BATCH
+                    crate::EMBED_BATCH,
+                    allow_hygiene,
+                    crate::AMEM_HYGIENE
                 ],
                 |row| {
                     Ok(JobLease {
