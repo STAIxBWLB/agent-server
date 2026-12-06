@@ -2,7 +2,7 @@
 
 Optional container-first central archive, hybrid vector recall, asynchronous enrichment, and cross-project insight server for the agent tool family (`ahub`, `amem`, `vmem`, `acon`, `ares`, `adec`, `arev`), built as a Rust workspace whose core indexing crate (`crates/asrv-index`) can support local shared indexing.
 
-Status: `0.1.0` covers the S2 archive and search plus S3 vmem enrichment and reviewed proposal export. The plan of record and delivery phases live in issue #1.
+Status: `0.2.0` ships screened amem and vmem ingest, hybrid search, lineage, reviewed vmem export, server-side amem hygiene proposals, MCP and Agent Console integration, and controls for indexed data, credentials and backups. The plan of record and delivery phases live in issue #1.
 
 ## Install and release
 
