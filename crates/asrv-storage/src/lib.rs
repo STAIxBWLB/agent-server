@@ -1,5 +1,6 @@
 //! Storage contract shared by the server and CLI.
 
+mod arev;
 mod capture;
 pub use capture::*;
 
@@ -20,6 +21,7 @@ mod vmem_enrichment;
 
 pub use asrv_index::lineage::{LineageEdge, LineageGraph, LineageNode, LineageScope, ScopeKind};
 
+pub use arev::{ArevConflict, ArevCursorAdvance, ArevIngest, ArevResolution, ArevReview};
 pub use asrv_index::{
     EmbeddingNamespace, IndexError, IndexItem, ItemKey, ItemScope, ItemVector, PrivacyTier,
     PutReport, SchemaTooNew, SearchFilter, SearchHit,
@@ -342,6 +344,12 @@ pub trait StorageBackend: Send + Sync {
     fn embedding_coverage(&self) -> Result<Vec<NamespaceCoverage>>;
     /// LLM usage recorded at or after `since`, grouped by provider, model, task class and status.
     fn llm_usage_summary(&self, since: i64) -> Result<Vec<UsageSummary>>;
+
+    /// Store text-free arev export rows and, when given, move the upstream cursor in the
+    /// same write. Fails with `ArevConflict` on a changed row or a moved cursor.
+    fn ingest_arev(&self, batch: &ArevIngest<'_>, now: i64) -> Result<IngestReport>;
+    /// The upstream cursor last stored for `(machine_id, source)`.
+    fn arev_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>>;
 }
 
 #[cfg(test)]

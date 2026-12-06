@@ -34,7 +34,7 @@ fn table_exists(source: &Connection, table: &str) -> MigrationResult<bool> {
 
 fn source_preflight(source: &Connection) -> MigrationResult<(u32, SkippedStages, u64)> {
     let schema = asrv_index::schema_version(source).map_err(|_| MigrationError::Source)?;
-    if !(13..=SQLITE_SCHEMA).contains(&schema) {
+    if !matches!(schema, 13..=SQLITE_SCHEMA) {
         return Err(MigrationError::SourceSchema(schema));
     }
     let oversized: bool = source
@@ -151,8 +151,10 @@ impl Snapshot<'_> {
         PROJECTIONS
             .iter()
             .copied()
+            // Schemas before 16 have no arev tables; their targets stay empty.
+            .filter(|projection| self.schema >= 16 || !projection.table.name.starts_with("arev_"))
             .filter(|projection| {
-                self.schema >= 17
+                self.schema >= 18
                     || !matches!(projection.table.name, "distill_jobs" | "capture_sources")
             })
             .map(|mut projection| {

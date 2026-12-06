@@ -361,6 +361,12 @@ fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(crate::ingest::MAX_INGEST_BYTES)),
         )
         .route("/v1/ingest/cursors", get(crate::ingest::cursors))
+        .route(
+            "/v1/ingest/arev",
+            post(crate::ingest::ingest_arev)
+                .layer(DefaultBodyLimit::max(crate::ingest::MAX_INGEST_BYTES)),
+        )
+        .route("/v1/ingest/arev/cursor", get(crate::ingest::arev_cursor))
         .route("/v1/jobs", get(crate::jobs_routes::list))
         .route("/v1/jobs/{id}/retry", post(crate::jobs_routes::retry))
         .route("/v1/usage/summary", get(crate::jobs_routes::usage_summary))
@@ -1672,3 +1678,7 @@ mod proposal_tests;
 #[cfg(test)]
 #[path = "../tests/s4/index_maintenance.rs"]
 mod index_maintenance_tests;
+
+#[cfg(test)]
+#[path = "../tests/s4/arev_ingest.rs"]
+mod arev_ingest_tests;

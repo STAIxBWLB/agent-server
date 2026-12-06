@@ -56,6 +56,24 @@ esac
     let url = format!("http://{}", endpoint.local_addr().unwrap());
     assert!(!run(root.path(), &url, &[]).status.success());
     assert_eq!(endpoint.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    let mixed = run(
+        root.path(),
+        &url,
+        &[
+            "--arev",
+            "--arev-project",
+            "github.com/example/demo",
+            "--machine-id",
+            "test-machine",
+        ],
+    );
+    assert!(!mixed.status.success());
+    let error = String::from_utf8_lossy(&mixed.stderr);
+    assert!(
+        error.contains("--arev") && error.contains("--capture-session"),
+        "{error}"
+    );
+    assert_eq!(endpoint.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     let export = root.path().join("export");
     fs::write(&export, FIXTURE.lines().next().unwrap()).unwrap();
     assert!(!run(root.path(), &url, &[]).status.success());

@@ -1977,3 +1977,167 @@ esac
     assert_eq!(receipt["exported"], 1);
     assert_eq!(receipt["refused"], fixture["exportRefusals"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn arev_push_advances_the_cursor_only_after_a_complete_export() {
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        os::unix::fs::PermissionsExt,
+        sync::mpsc,
+        time::Duration,
+    };
+
+    let data = tempdir().unwrap();
+    let fake = tempdir().unwrap();
+    let bin = tempdir().unwrap();
+    let executable = bin.path().join("arev");
+    // A fake agent-review: it logs its arguments and prints a canned export page.
+    fs::write(
+        &executable,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{dir}/args'
+if [ "$*" = --version ]; then
+    /bin/cat '{dir}/version'
+    exit 0
+fi
+/bin/cat '{dir}/export'
+"#,
+            dir = fake.path().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(fake.path().join("version"), "0.20.1\n").unwrap();
+
+    // A fake asrv server: it answers the cursor lookup and records each upload.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (uploads, received) = mpsc::channel::<(String, Value)>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            let target = line.split(' ').nth(1).unwrap().to_owned();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                request.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; length];
+            request.read_exact(&mut bytes).unwrap();
+            let reply = if target.starts_with("/v1/ingest/arev/cursor") {
+                json!({"cursor":"stored-cursor"})
+            } else {
+                let input: Value = serde_json::from_slice(&bytes).unwrap();
+                let uploaded = input["rows"].as_array().unwrap().len();
+                uploads.send((target, input)).unwrap();
+                json!({"uploaded":uploaded,"deduped":0,"droppedSecret":0,
+                    "droppedDenyPath":0,"droppedPii":0,"queuedEmbeddings":0})
+            };
+            let body = reply.to_string();
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    let push = |project: &str| {
+        Command::new(env!("CARGO_BIN_EXE_asrv"))
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("ASRV_HOME", data.path())
+            .args(["push", "--arev", "--arev-project", project])
+            .args(["--machine-id", "fixture", "--endpoint", &endpoint, "--json"])
+            .output()
+            .unwrap()
+    };
+    let args = || fs::read_to_string(fake.path().join("args")).unwrap();
+
+    // Complete trailer: rows are sent with a cursor move from the stored cursor.
+    let page = include_str!("fixtures/arev-v0.20.1-page.jsonl");
+    let next =
+        serde_json::from_str::<Value>(page.lines().last().unwrap()).unwrap()["nextCursor"].clone();
+    fs::write(fake.path().join("export"), page).unwrap();
+    let complete = push("github.com/example/demo");
+    assert!(complete.status.success(), "{:?}", complete.stderr);
+    let report: Value = serde_json::from_slice(&complete.stdout).unwrap();
+    assert_eq!(report["arevCursorAdvanced"], true);
+    assert_eq!(report["arevGap"], Value::Null);
+    assert_eq!(report["uploaded"], 3);
+    let (target, upload) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(target, "/v1/ingest/arev");
+    assert_eq!(upload["machineId"], "fixture");
+    assert_eq!(upload["projectId"], "github.com/example/demo");
+    assert_eq!(
+        upload["cursor"],
+        json!({"expected":"stored-cursor","next":next})
+    );
+    assert!(!upload.to_string().contains("\"text\""));
+    assert_eq!(
+        args(),
+        "--version\nexport --to jsonl --project github.com/example/demo --cursor stored-cursor --limit 100\n"
+    );
+
+    // Incomplete trailers (skipped rows or unread ledgers) send rows but keep the cursor.
+    let skipped = include_str!("fixtures/arev-v0.20.1-skipped.jsonl");
+    let unread = page.replace(
+        "\"unread\":[],\"incomplete\":false",
+        "\"unread\":[\"github.com/example/other\"],\"incomplete\":true",
+    );
+    for (project, export, gap) in [
+        (
+            "github.com/example/mixed",
+            skipped.to_owned(),
+            json!({"incomplete":true,"skipped":1,"unread":[]}),
+        ),
+        (
+            "github.com/example/demo",
+            unread,
+            json!({"incomplete":true,"skipped":0,"unread":["github.com/example/other"]}),
+        ),
+    ] {
+        fs::write(fake.path().join("export"), export).unwrap();
+        let partial = push(project);
+        assert!(partial.status.success(), "{:?}", partial.stderr);
+        let report: Value = serde_json::from_slice(&partial.stdout).unwrap();
+        assert_eq!(report["arevGap"], gap);
+        assert_eq!(report["arevCursorAdvanced"], false);
+        assert!(String::from_utf8_lossy(&partial.stderr).contains("arev export gap"));
+        let (_, upload) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(upload.get("cursor").is_none(), "{upload}");
+    }
+
+    // A text-bearing export is refused before anything is sent.
+    fs::write(
+        fake.path().join("export"),
+        page.replacen(
+            "\"path\":\"src/lib.rs\"",
+            "\"path\":\"src/lib.rs\",\"text\":\"x\"",
+            1,
+        ),
+    )
+    .unwrap();
+    assert!(!push("github.com/example/demo").status.success());
+
+    // Only the pinned release is accepted.
+    fs::write(fake.path().join("version"), "0.20.0\n").unwrap();
+    let old = push("github.com/example/demo");
+    assert!(!old.status.success());
+    assert!(String::from_utf8_lossy(&old.stderr).contains("0.20.1"));
+    assert!(received.try_recv().is_err());
+    assert!(!args().contains("--with-text"));
+}

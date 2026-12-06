@@ -19,6 +19,14 @@ use sha2::{Digest, Sha256};
 
 use crate::{auth::Authenticated, http::AppState, unix_seconds};
 
+#[path = "ingest/arev.rs"]
+mod arev;
+pub use arev::{
+    AREV_EXPORT_SCHEMA, ArevBundle, ArevCursor, ArevCursorState, ArevFinding, ArevRecordRow,
+    ArevResolveRow, ArevReviewer, ArevRow, arev_edges, arev_source, screen_arev,
+};
+pub(crate) use arev::{arev_cursor, ingest_arev};
+
 pub const MAX_INGEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_INGEST_ITEMS: usize = 500;
 
@@ -164,7 +172,7 @@ pub fn valid_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
-pub(crate) fn valid_project_id(value: &str) -> bool {
+pub fn valid_project_id(value: &str) -> bool {
     !value.trim().is_empty()
         && value.encode_utf16().count() <= 400
         && !value.chars().any(char::is_control)

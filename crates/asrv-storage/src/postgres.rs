@@ -12,6 +12,7 @@ use r2d2_postgres::PostgresConnectionManager;
 
 use crate::*;
 
+mod arev;
 mod capture;
 mod cjk;
 mod embedding;
@@ -34,7 +35,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("postgres/cjk.sql"),
     include_str!("postgres/llm_attempt_times.sql"),
     include_str!("postgres/proposal_lifecycle.sql"),
-    "ALTER TABLE proposals ADD CONSTRAINT proposals_privacy_tier CHECK
+    include_str!("postgres/arev.sql"),
+    "ALTER TABLE proposals DROP CONSTRAINT IF EXISTS proposals_privacy_tier;
+     ALTER TABLE proposals ADD CONSTRAINT proposals_privacy_tier CHECK
         (draft::jsonb->>'privacyTier' IS NULL OR
             (target = 'amem' AND draft::jsonb->>'privacyTier' IN ('public', 'private', 'pii')));",
     include_str!("postgres/capture_proposals.sql"),
@@ -694,6 +697,14 @@ impl StorageBackend for PostgresStorageBackend {
     fn llm_usage_summary(&self, since: i64) -> Result<Vec<crate::UsageSummary>> {
         usage::summary(&mut *self.client()?, since)
     }
+
+    fn ingest_arev(&self, batch: &ArevIngest<'_>, now: i64) -> Result<IngestReport> {
+        self.write(|tx| arev::ingest(tx, batch, now))
+    }
+
+    fn arev_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {
+        arev::cursor(&mut *self.client()?, machine_id, source)
+    }
 }
 
 #[cfg(test)]
@@ -820,7 +831,6 @@ mod tests {
             .unwrap();
         client.batch_execute(
             "DROP TABLE capture_sources, distill_jobs;
-             ALTER TABLE proposals DROP CONSTRAINT proposals_privacy_tier;
              ALTER TABLE items DROP COLUMN cjk_document, DROP COLUMN cjk_text, DROP COLUMN cjk_exact;
              ALTER TABLE llm_usage DROP COLUMN recorded_at;
              UPDATE schema_version SET version=4",
