@@ -446,7 +446,10 @@ pub fn rescreen_and_delete_remove_current_rows(factory: Factory) {
 }
 
 pub fn hygiene_requires_times_and_preserves_pair_provenance(factory: Factory) {
-    use asrv_storage::EmbeddingNamespace;
+    use asrv_storage::{
+        EmbeddingNamespace, ProposalKind, ProposalQuery, ProposalSourceRef, ProposalStatus,
+        ProposalTarget,
+    };
 
     let dir = tempdir().unwrap();
     let storage = factory(&dir);
@@ -505,8 +508,56 @@ pub fn hygiene_requires_times_and_preserves_pair_provenance(factory: Factory) {
         assert_eq!(entry.authored_at, authored);
         assert_eq!(entry.tier, PrivacyTier::Private);
     }
-    storage.finish_amem_hygiene(&lease, &[], 102).unwrap();
+    let mut draft = summary_draft(&sha);
+    draft.target = ProposalTarget::Amem;
+    draft.scope = "project".into();
+    draft.kind = ProposalKind::Contradicts;
+    draft.expected_sha = None;
+    draft.entry_id = Some(left.item_id.clone());
+    draft.source_refs = input
+        .entries
+        .iter()
+        .map(|entry| ProposalSourceRef {
+            kind: ProposalTarget::Amem,
+            id: entry.id.clone(),
+            sha256: entry.sha.clone(),
+        })
+        .collect();
+    storage
+        .finish_amem_hygiene(&lease, std::slice::from_ref(&draft), 102)
+        .unwrap();
     assert!(storage.amem_hygiene_input(&lease, 102).unwrap().is_none());
+    let query = ProposalQuery {
+        target: ProposalTarget::Amem,
+        scope: "project".into(),
+        status: ProposalStatus::Pending,
+        after_id: 0,
+        limit: 10,
+    };
+    let before = storage.list_proposals(&query).unwrap().items;
+    let [proposal] = before.as_slice() else {
+        panic!("expected a committed hygiene proposal");
+    };
+    assert_eq!(proposal.draft.source_refs, draft.source_refs);
+
+    storage.scan_amem_hygiene("next-recipe", 0, 103).unwrap();
+    let stale_lease = storage
+        .lease_configured_job(103, LEASE, false, true)
+        .unwrap()
+        .unwrap();
+    let mut tightened = item(&left);
+    tightened.privacy_tier = PrivacyTier::Pii;
+    storage
+        .ingest_amem_with_times(&[tightened], &[first], 104)
+        .unwrap();
+    storage
+        .finish_amem_hygiene(&stale_lease, &[draft], 104)
+        .unwrap();
+    let after = storage.list_proposals(&query).unwrap().items;
+    assert_eq!(
+        after.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [proposal.id]
+    );
 }
 
 pub fn usage_round_trips_operational_metadata(factory: Factory) {

@@ -51,16 +51,16 @@ fn prior(tx: &mut Transaction<'_>, item: &IndexItem<'_>) -> Result<Option<Prior>
 }
 
 fn purged(tx: &mut Transaction<'_>, item: &IndexItem<'_>) -> Result<bool> {
+    let fingerprint = super::maintenance::fingerprint(
+        kind(item.key.scope),
+        &item.key.scope_id,
+        &item.key.item_id,
+        item.content_sha256,
+    );
     Ok(tx
         .query_one(
-            "SELECT EXISTS(SELECT 1 FROM purged_revisions
-         WHERE kind=$1 AND scope_id=$2 AND item_id=$3 AND content_sha256=$4)",
-            &[
-                &kind(item.key.scope),
-                &item.key.scope_id,
-                &item.key.item_id,
-                &item.content_sha256,
-            ],
+            "SELECT EXISTS(SELECT 1 FROM purged_fingerprints WHERE fingerprint=$1)",
+            &[&&fingerprint[..]],
         )?
         .get(0))
 }
