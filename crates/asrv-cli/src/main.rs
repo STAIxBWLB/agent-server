@@ -3,6 +3,8 @@ mod api_client;
 mod cli;
 #[path = "cmd/index_admin.rs"]
 mod index_admin;
+#[path = "cmd/jobs.rs"]
+mod jobs;
 #[path = "cmd/lineage.rs"]
 mod lineage;
 #[path = "cmd/manifest.rs"]
@@ -99,6 +101,7 @@ async fn main() -> ExitCode {
 async fn run(cli: &Cli) -> Result<(), Failure> {
     match &cli.command {
         Command::Proposals { command } => proposals::run(cli, command).await,
+        Command::Jobs { command } => jobs::run(cli, command).await,
         Command::Push(command) => push::run(cli, command).await,
         Command::Rescreen(connection) => {
             let client = api_client::ApiClient::new(connection)?;

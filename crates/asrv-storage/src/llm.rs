@@ -51,7 +51,7 @@ impl LlmUsageStatus {
         }
     }
 
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Generated => "generated",
             Self::LowMargin => "low_margin",

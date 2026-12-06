@@ -440,3 +440,41 @@ pub(super) fn switch(db: &mut Connection, id: &str) -> Result<EmbeddingProgress>
     tx.commit()?;
     Ok(progress)
 }
+
+pub(super) fn coverage(db: &Connection) -> Result<Vec<crate::NamespaceCoverage>> {
+    let stages = db
+        .prepare(
+            "SELECT s.namespace_id, s.provider, s.on_prem, j.state,
+                    EXISTS(SELECT 1 FROM active_embedding_namespace a WHERE a.namespace_id = s.namespace_id)
+             FROM embedding_stages s JOIN jobs j ON j.id = s.job_id ORDER BY s.namespace_id",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, bool>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    stages
+        .into_iter()
+        .map(|(namespace_id, provider, on_prem, job_state, active)| {
+            let remaining: i64 = db.query_row(
+                &format!("SELECT COUNT(*) {UNCOVERED}"),
+                params![namespace_id, on_prem],
+                |row| row.get(0),
+            )?;
+            Ok(crate::NamespaceCoverage {
+                progress: progress(db, &namespace_id)?,
+                remaining: u64::try_from(remaining)?,
+                namespace_id,
+                provider,
+                on_prem,
+                active,
+                job_state,
+            })
+        })
+        .collect()
+}

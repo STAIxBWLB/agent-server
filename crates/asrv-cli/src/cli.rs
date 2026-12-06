@@ -117,6 +117,11 @@ pub enum Command {
         #[command(subcommand)]
         command: crate::proposals::ProposalsCommand,
     },
+    /// Inspect and retry dead-lettered background jobs.
+    Jobs {
+        #[command(subcommand)]
+        command: crate::jobs::JobsCommand,
+    },
     /// Export a page of vmem enrichment vectors as JSON.
     VmemSync(crate::vmem_sync::VmemSyncCommand),
     /// Print the binary version.

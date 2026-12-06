@@ -130,21 +130,51 @@ pub(super) fn fail(
 pub(super) fn dead(client: &mut Client, limit: u32) -> Result<Vec<DeadLetter>> {
     client.query("SELECT id,kind,attempts,error_class FROM jobs WHERE state='dead_letter' ORDER BY id LIMIT $1",
         &[&i64::from(limit)])?.into_iter().map(|row| {
-        let error = match row.get::<_, &str>(3) {
-            "unsupported_kind" => JobErrorClass::UnsupportedKind,
-            "lease_expired" => JobErrorClass::LeaseExpired,
-            "transient" => JobErrorClass::Transient,
-            "embedding_config" => JobErrorClass::EmbeddingConfig,
-            "embedding_client" => JobErrorClass::EmbeddingClient,
-            "embedding_response" => JobErrorClass::EmbeddingResponse,
-            "embedding_transient" => JobErrorClass::EmbeddingTransient,
-            "provider_model_mismatch" => JobErrorClass::ProviderModelMismatch,
-            "enrichment_input" => JobErrorClass::EnrichmentInput,
-            "enrichment_response" => JobErrorClass::EnrichmentResponse,
-            "enrichment_config" => JobErrorClass::EnrichmentConfig,
-            "enrichment_auth" => JobErrorClass::EnrichmentAuth,
-            _ => return Err(IndexError::Corrupt("unknown job error class").into()),
-        };
+        let error = JobErrorClass::from_storage(row.get::<_, &str>(3))
+            .ok_or(IndexError::Corrupt("unknown job error class"))?;
         Ok(DeadLetter {id:row.get(0),kind:row.get(1),attempts:u32::try_from(row.get::<_,i64>(2))?,error})
     }).collect()
+}
+
+pub(super) fn dead_classes(client: &mut Client) -> Result<Vec<(JobErrorClass, u64)>> {
+    client
+        .query(
+            "SELECT error_class, count(*) FROM jobs WHERE state='dead_letter'
+             GROUP BY 1 ORDER BY 1",
+            &[],
+        )?
+        .into_iter()
+        .map(|row| {
+            let class = JobErrorClass::from_storage(row.get::<_, &str>(0))
+                .ok_or(IndexError::Corrupt("unknown job error class"))?;
+            Ok((class, u64::try_from(row.get::<_, i64>(1))?))
+        })
+        .collect()
+}
+
+pub(super) fn retry(client: &mut Client, id: i64, now: i64) -> Result<crate::JobRetry> {
+    let ceiling = i64::from(crate::MAX_TOTAL_ATTEMPTS);
+    let changed = client.execute(
+        "UPDATE jobs SET state='queued', available_at=$2,
+            max_attempts=CASE WHEN kind IN ('vmem_enrich','amem_hygiene')
+                THEN LEAST(attempts+$3,$4) ELSE attempts+$3 END,
+            error_class=NULL
+         WHERE id=$1 AND state='dead_letter'
+           AND (kind NOT IN ('vmem_enrich','amem_hygiene') OR attempts<$4)",
+        &[&id, &now, &i64::from(crate::RETRY_ATTEMPTS), &ceiling],
+    )?;
+    if changed == 1 {
+        return Ok(crate::JobRetry::Requeued);
+    }
+    let dead: bool = client
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=$1 AND state='dead_letter')",
+            &[&id],
+        )?
+        .get(0);
+    Ok(if dead {
+        crate::JobRetry::CeilingReached
+    } else {
+        crate::JobRetry::NotDeadLetter
+    })
 }

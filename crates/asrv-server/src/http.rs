@@ -355,6 +355,9 @@ fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(crate::ingest::MAX_INGEST_BYTES)),
         )
         .route("/v1/ingest/cursors", get(crate::ingest::cursors))
+        .route("/v1/jobs", get(crate::jobs_routes::list))
+        .route("/v1/jobs/{id}/retry", post(crate::jobs_routes::retry))
+        .route("/v1/usage/summary", get(crate::jobs_routes::usage_summary))
         .route(
             "/v1/vmem/{vault}/enrichment-delta",
             get(crate::search::delta),
@@ -427,14 +430,32 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     }
     let storage = Arc::clone(&state.storage);
     let data_dir = state.data_dir.clone();
-    let Ok(Ok((stats, enrichment, batch))) = tokio::task::spawn_blocking(move || {
-        let stats = storage.stats()?;
-        let enrichment = crate::enrichment::vmem_enrich::configuration_status(&data_dir);
-        let batch =
-            crate::enrichment::batch_status(&data_dir, storage.as_ref(), crate::unix_seconds()?)?;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((stats, enrichment, batch))
-    })
-    .await
+    let Ok(Ok((stats, enrichment, batch, reasons, active_namespace))) =
+        tokio::task::spawn_blocking(move || {
+            let stats = storage.stats()?;
+            let mut reasons = serde_json::Map::new();
+            for (class, count) in storage.dead_letter_classes()? {
+                let entry = reasons
+                    .entry(class.dead_letter_reason())
+                    .or_insert(json!(0));
+                *entry = json!(entry.as_u64().unwrap_or_default() + count);
+            }
+            let active_namespace = storage.active_embedding_namespace()?;
+            let enrichment = crate::enrichment::vmem_enrich::configuration_status(&data_dir);
+            let batch = crate::enrichment::batch_status(
+                &data_dir,
+                storage.as_ref(),
+                crate::unix_seconds()?,
+            )?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                stats,
+                enrichment,
+                batch,
+                reasons,
+                active_namespace,
+            ))
+        })
+        .await
     else {
         return unavailable();
     };
@@ -453,7 +474,9 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "failed": stats.jobs.failed,
             "deadLetter": stats.jobs.dead_letter,
             "retryExhausted": stats.jobs.retry_exhausted,
+            "deadLetterReasons": reasons,
         },
+        "activeEmbeddingNamespace": active_namespace,
     }))
     .into_response()
 }
@@ -1224,6 +1247,146 @@ mod tests {
         .await;
         server.abort();
         assert_eq!(health.unwrap().unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn jobs_and_usage_routes_report_dead_letters_retry_and_summarize() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = crate::create_token(dir.path(), None)
+            .unwrap()
+            .token
+            .unwrap();
+        let storage = Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+        let now = crate::unix_seconds().unwrap();
+        let mut dead = Vec::new();
+        for (key, error) in [
+            ("exhausted", JobErrorClass::Transient),
+            ("terminal", JobErrorClass::EnrichmentInput),
+        ] {
+            let id = storage
+                .enqueue_job(
+                    asrv_storage::NewJob {
+                        dedupe_key: key,
+                        kind: "fixture",
+                        max_attempts: 1,
+                    },
+                    now,
+                )
+                .unwrap();
+            let lease = storage.lease_next_job(now, JOB_LEASE).unwrap().unwrap();
+            assert!(storage.fail_job(&lease, now, error).unwrap());
+            dead.push(id);
+        }
+        storage
+            .record_llm_usage(&asrv_storage::LlmUsage {
+                job_id: dead[0],
+                task_class: asrv_storage::LlmTaskClass::VmemEnrich,
+                provider: "local".into(),
+                model: "fixture".into(),
+                prompt_tokens: Some(13),
+                completion_tokens: Some(2),
+                latency_ms: 1,
+                recorded_at: Some(now),
+                status: asrv_storage::LlmUsageStatus::Generated,
+            })
+            .unwrap();
+        let app = router(AppState {
+            data_dir: dir.path().to_path_buf(),
+            load_embedding_config: asrv_providers::EmbeddingConfig::load,
+            screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
+            storage,
+            access: None,
+            started: Instant::now(),
+            hygiene_status: Arc::new(RwLock::new(HygieneStatus::Disabled)),
+            storage_driver: Default::default(),
+        });
+        let call = |method: &str, uri: &str, bearer: bool| {
+            let mut request = axum::http::Request::builder().method(method).uri(uri);
+            if bearer {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let app = app.clone();
+            let request = request.body(Body::empty()).unwrap();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = to_bytes(response.into_body(), 65536).await.unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                )
+            }
+        };
+
+        for (method, uri) in [
+            ("GET", "/v1/jobs?state=dead_letter"),
+            ("POST", "/v1/jobs/1/retry"),
+            ("GET", "/v1/usage/summary"),
+        ] {
+            assert_eq!(call(method, uri, false).await.0, StatusCode::UNAUTHORIZED);
+        }
+        for uri in [
+            "/v1/jobs",
+            "/v1/jobs?state=queued",
+            "/v1/jobs?state=dead_letter&limit=0",
+            "/v1/jobs?state=dead_letter&limit=201",
+        ] {
+            assert_eq!(
+                call("GET", uri, true).await.0,
+                StatusCode::BAD_REQUEST,
+                "{uri}"
+            );
+        }
+
+        let (status, page) = call("GET", "/v1/jobs?state=dead_letter", true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            page["jobs"],
+            json!([
+                {"id": dead[0], "kind": "fixture", "state": "dead_letter", "attempts": 1,
+                 "errorClass": "transient", "reason": "retry_exhausted"},
+                {"id": dead[1], "kind": "fixture", "state": "dead_letter", "attempts": 1,
+                 "errorClass": "enrichment_input", "reason": "enrichment_input"},
+            ])
+        );
+        let (status, report) = call("GET", "/v1/status", true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            report["jobs"]["deadLetterReasons"],
+            json!({"enrichment_input": 1, "retry_exhausted": 1})
+        );
+        assert_eq!(report["activeEmbeddingNamespace"], json!(null));
+
+        let retry = format!("/v1/jobs/{}/retry", dead[0]);
+        let (status, body) = call("POST", &retry, true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"id": dead[0], "state": "queued"}));
+        assert_eq!(call("POST", &retry, true).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            call("POST", "/v1/jobs/x/retry", true).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (_, page) = call("GET", "/v1/jobs?state=dead_letter&limit=5", true).await;
+        assert_eq!(page["jobs"].as_array().unwrap().len(), 1);
+
+        let (status, usage) = call("GET", "/v1/usage/summary", true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            usage["since"],
+            json!(asrv_storage::utc_month_start(now).unwrap())
+        );
+        assert_eq!(
+            usage["entries"],
+            json!([{"provider": "local", "model": "fixture", "taskClass": "vmem_enrich",
+                    "status": "generated", "calls": 1, "promptTokens": 13,
+                    "completionTokens": 2}])
+        );
+        let later = format!("/v1/usage/summary?since={}", now + 1);
+        assert_eq!(call("GET", &later, true).await.1["entries"], json!([]));
+        assert_eq!(
+            call("GET", "/v1/usage/summary?since=soon", true).await.0,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]

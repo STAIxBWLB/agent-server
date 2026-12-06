@@ -123,6 +123,18 @@ fn index_rebuild_queues_configured_provider_and_switch_requires_confirmation() {
     }
     assert!(queued["upstreamModel"].is_null());
 
+    let status = run(dir.path(), &["index", "status", "--json"]);
+    assert!(status.status.success(), "{:?}", status.stderr);
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    let [namespace] = status["namespaces"].as_array().unwrap().as_slice() else {
+        panic!("expected the staged namespace");
+    };
+    assert_eq!(namespace["namespaceId"], id);
+    assert_eq!(namespace["provider"], "local");
+    assert_eq!(namespace["active"], false);
+    assert_eq!(namespace["jobState"], "queued");
+    assert_eq!(namespace["remaining"], 0);
+
     let unconfirmed = run(dir.path(), &["index", "switch", "--namespace", id]);
     assert!(!unconfirmed.status.success());
     assert!(
