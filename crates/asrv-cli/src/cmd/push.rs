@@ -1,3 +1,5 @@
+#[path = "push/adec.rs"]
+mod adec;
 #[path = "push/amem.rs"]
 pub(super) mod amem;
 #[path = "push/arev.rs"]
@@ -33,7 +35,7 @@ pub struct PushCommand {
     #[arg(
         long,
         value_name = "ID:DIR",
-        required_unless_present_any = ["amem_home", "arev"],
+        required_unless_present_any = ["amem_home", "arev", "adec"],
         requires = "machine_id"
     )]
     vmem_vault: Vec<String>,
@@ -49,6 +51,11 @@ pub struct PushCommand {
     arev: bool,
     #[arg(long, value_name = "ID", requires = "arev")]
     arev_project: Option<String>,
+    /// Push agent-decide shadow rows read through `adec shadow export --format jsonl` (v0.3.1).
+    #[arg(long, requires_all = ["adec_project", "machine_id"])]
+    adec: bool,
+    #[arg(long, value_name = "ID", requires = "adec")]
+    adec_project: Option<String>,
     #[arg(long)]
     dry_run: bool,
     #[arg(long)]
@@ -237,6 +244,32 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
             Err(error) => return Err(push_failure(error)),
         }
     }
+    let mut adec_push = None;
+    if let Some(project) = cmd
+        .adec_project
+        .as_deref()
+        .filter(|_| cmd.adec && !deferred)
+    {
+        let machine = cmd
+            .machine_id
+            .as_deref()
+            .expect("clap requires a machine ID");
+        let (push, result) =
+            adec::push(client.as_ref(), machine, project, &policy, &mut counts).await?;
+        candidates += push.candidates;
+        if let Some(gap) = &push.gap {
+            eprintln!(
+                "adec export gap: incomplete={}, tornLines={}, invalidRows={}; rows were sent and the cursor was kept, so the next push reads this range again.",
+                gap.incomplete, gap.torn_lines, gap.invalid_rows
+            );
+        }
+        adec_push = Some(push);
+        match result {
+            Ok(()) => {}
+            Err(ApiError::Unreachable) if cmd.fail_open => deferred = true,
+            Err(error) => return Err(push_failure(error)),
+        }
+    }
     let mut vault_ids = std::collections::HashSet::new();
     for spec in &cmd.vmem_vault {
         if deferred {
@@ -290,6 +323,10 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
         result["arevCursorAdvanced"] = serde_json::json!(push.cursor_advanced);
         result["arevGap"] = serde_json::to_value(&push.gap).expect("gap is JSON");
     }
+    if let Some(push) = &adec_push {
+        result["adecCursorAdvanced"] = serde_json::json!(push.cursor_advanced);
+        result["adecGap"] = serde_json::to_value(&push.gap).expect("gap is JSON");
+    }
     let mut fields = vec![
         ("Candidates", candidates.to_string()),
         ("Uploaded", counts.uploaded.to_string()),
@@ -311,6 +348,18 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
     if let Some(push) = &arev_push {
         fields.push((
             "Arev cursor",
+            if push.gap.is_some() {
+                "kept (export gap)".into()
+            } else if push.cursor_advanced {
+                "advanced".into()
+            } else {
+                "unchanged".into()
+            },
+        ));
+    }
+    if let Some(push) = &adec_push {
+        fields.push((
+            "Adec cursor",
             if push.gap.is_some() {
                 "kept (export gap)".into()
             } else if push.cursor_advanced {

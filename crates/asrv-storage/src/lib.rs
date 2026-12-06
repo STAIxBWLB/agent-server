@@ -1,5 +1,6 @@
 //! Storage contract shared by the server and CLI.
 
+mod adec;
 mod arev;
 mod embedding;
 mod hygiene;
@@ -18,6 +19,9 @@ mod vmem_enrichment;
 
 pub use asrv_index::lineage::{LineageEdge, LineageGraph, LineageNode, LineageScope, ScopeKind};
 
+pub use adec::{
+    AdecConflict, AdecCursorAdvance, AdecIngest, AdecOutcome, AdecProposal, AdecShadow,
+};
 pub use arev::{ArevConflict, ArevCursorAdvance, ArevIngest, ArevResolution, ArevReview};
 pub use asrv_index::{
     EmbeddingNamespace, IndexError, IndexItem, ItemKey, ItemScope, ItemVector, PrivacyTier,
@@ -329,6 +333,14 @@ pub trait StorageBackend: Send + Sync {
     fn ingest_arev(&self, batch: &ArevIngest<'_>, now: i64) -> Result<IngestReport>;
     /// The upstream cursor last stored for `(machine_id, source)`.
     fn arev_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>>;
+
+    /// Store content-free adec shadow rows and, when given, move the upstream cursor in
+    /// the same write. Fails with `AdecConflict` on changed content or a moved cursor.
+    fn ingest_adec(&self, batch: &AdecIngest<'_>, now: i64) -> Result<IngestReport>;
+    /// The upstream cursor last stored for `(machine_id, source)`.
+    fn adec_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>>;
+    /// The stored content-free view of one shadow.
+    fn adec_shadow(&self, machine_id: &str, shadow_id: &str) -> Result<Option<AdecShadow>>;
 }
 
 #[cfg(test)]

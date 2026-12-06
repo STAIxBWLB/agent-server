@@ -1,0 +1,178 @@
+use asrv_storage::{
+    AdecConflict, AdecCursorAdvance, AdecIngest, AdecOutcome, AdecProposal, StorageBackend,
+};
+use tempfile::TempDir;
+
+use crate::Factory;
+
+const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const SOURCE: &str = "adec:example/demo";
+
+fn route(id: &'static str, pii: Option<bool>, sha: &'static str) -> AdecProposal<'static> {
+    AdecProposal {
+        shadow_id: id,
+        kind: "route",
+        at: "2026-11-30T11:00:00.000Z",
+        pii,
+        subject_id: "coding",
+        choice: Some("fast"),
+        effort: Some("low"),
+        margin: "0.2",
+        abstain: None,
+        fallback_applied: Some(false),
+        content_sha256: sha,
+        row: "{}",
+    }
+}
+
+fn outcome(
+    id: &'static str,
+    at: &'static str,
+    label: &'static str,
+    sha: &'static str,
+) -> AdecOutcome<'static> {
+    AdecOutcome {
+        shadow_id: id,
+        at,
+        label,
+        content_sha256: sha,
+    }
+}
+
+fn batch<'a>(
+    proposals: &'a [AdecProposal<'a>],
+    outcomes: &'a [AdecOutcome<'a>],
+    cursor: Option<AdecCursorAdvance<'a>>,
+) -> AdecIngest<'a> {
+    AdecIngest {
+        machine_id: "m1",
+        project_id: "example/demo",
+        source: SOURCE,
+        proposals,
+        outcomes,
+        cursor,
+    }
+}
+
+fn conflict(storage: &dyn StorageBackend, ingest: &AdecIngest<'_>) -> AdecConflict {
+    let error = storage.ingest_adec(ingest, 1).err().expect("conflict");
+    *error.downcast_ref::<AdecConflict>().expect("adec conflict")
+}
+
+pub fn adec_shadows_keep_pii_and_outcomes_and_fence_the_cursor(factory: Factory) {
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    let storage: &dyn StorageBackend = storage.as_ref();
+
+    // An outcome can arrive before its proposal; pii stays unknown, never public.
+    let early = [outcome("s2", "2026-12-01T00:00:00.000Z", "accepted", SHA_A)];
+    let report = storage
+        .ingest_adec(
+            &batch(
+                &[],
+                &early,
+                Some(AdecCursorAdvance {
+                    expected: None,
+                    next: "c1",
+                }),
+            ),
+            10,
+        )
+        .unwrap();
+    assert_eq!(report.uploaded, 1);
+    let proposals = [route("s1", Some(true), SHA_A), route("s2", None, SHA_B)];
+    let report = storage
+        .ingest_adec(
+            &batch(
+                &proposals,
+                &[],
+                Some(AdecCursorAdvance {
+                    expected: Some("c1"),
+                    next: "c2",
+                }),
+            ),
+            11,
+        )
+        .unwrap();
+    assert_eq!((report.uploaded, report.deduped), (2, 0));
+    assert_eq!(
+        storage.adec_cursor("m1", SOURCE).unwrap().as_deref(),
+        Some("c2")
+    );
+    let s1 = storage.adec_shadow("m1", "s1").unwrap().unwrap();
+    assert_eq!(s1.pii, Some(true));
+    assert_eq!(s1.kind.as_deref(), Some("route"));
+    assert_eq!(s1.margin.as_deref(), Some("0.2"));
+    assert_eq!(s1.outcome_label, None);
+    let s2 = storage.adec_shadow("m1", "s2").unwrap().unwrap();
+    assert_eq!(s2.pii, None);
+    assert_eq!(s2.outcome_label.as_deref(), Some("accepted"));
+    assert_eq!(s2.project_id, "example/demo");
+
+    // Replays dedupe; a later relabel wins and an older one is ignored.
+    let relabel = [
+        outcome("s2", "2026-12-02T00:00:00.000Z", "rejected", SHA_B),
+        outcome("s2", "2026-12-01T00:00:00.000Z", "accepted", SHA_A),
+    ];
+    let report = storage
+        .ingest_adec(&batch(&proposals, &relabel, None), 12)
+        .unwrap();
+    assert_eq!((report.uploaded, report.deduped), (1, 3));
+    assert_eq!(
+        storage
+            .adec_shadow("m1", "s2")
+            .unwrap()
+            .unwrap()
+            .outcome_label
+            .as_deref(),
+        Some("rejected")
+    );
+
+    // Changed content, a same-time relabel and a stale cursor are conflicts.
+    assert_eq!(
+        conflict(
+            storage,
+            &batch(&[route("s1", Some(false), SHA_B)], &[], None)
+        ),
+        AdecConflict::Row
+    );
+    assert_eq!(
+        conflict(
+            storage,
+            &batch(
+                &[],
+                &[outcome("s2", "2026-12-02T00:00:00.000Z", "x", SHA_A)],
+                None
+            )
+        ),
+        AdecConflict::Row
+    );
+    assert_eq!(
+        conflict(
+            storage,
+            &batch(
+                &[],
+                &[],
+                Some(AdecCursorAdvance {
+                    expected: Some("c1"),
+                    next: "c3"
+                })
+            )
+        ),
+        AdecConflict::Cursor
+    );
+    assert_eq!(
+        storage.adec_cursor("m1", SOURCE).unwrap().as_deref(),
+        Some("c2")
+    );
+    assert_eq!(storage.adec_cursor("m2", SOURCE).unwrap(), None);
+
+    // The same shadow ID under another project is refused, not merged.
+    let other = AdecIngest {
+        project_id: "example/other",
+        source: "adec:example/other",
+        ..batch(&proposals, &[], None)
+    };
+    assert_eq!(conflict(storage, &other), AdecConflict::Row);
+}

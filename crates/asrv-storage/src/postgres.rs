@@ -12,6 +12,7 @@ use r2d2_postgres::PostgresConnectionManager;
 
 use crate::*;
 
+mod adec;
 mod arev;
 mod cjk;
 mod embedding;
@@ -39,6 +40,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
      ALTER TABLE proposals ADD CONSTRAINT proposals_privacy_tier CHECK
         (draft::jsonb->>'privacyTier' IS NULL OR
             (target = 'amem' AND draft::jsonb->>'privacyTier' IN ('public', 'private', 'pii')));",
+    include_str!("postgres/adec.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -683,6 +685,18 @@ impl StorageBackend for PostgresStorageBackend {
 
     fn arev_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {
         arev::cursor(&mut *self.client()?, machine_id, source)
+    }
+
+    fn ingest_adec(&self, batch: &AdecIngest<'_>, now: i64) -> Result<IngestReport> {
+        self.write(|tx| adec::ingest(tx, batch, now))
+    }
+
+    fn adec_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {
+        adec::cursor(&mut *self.client()?, machine_id, source)
+    }
+
+    fn adec_shadow(&self, machine_id: &str, shadow_id: &str) -> Result<Option<AdecShadow>> {
+        adec::shadow(&mut *self.client()?, machine_id, shadow_id)
     }
 }
 
