@@ -146,9 +146,10 @@ impl StorageBackend for SqliteStorageBackend {
                     COUNT(*) FILTER (WHERE state = 'queued'),
                     COUNT(*) FILTER (WHERE state = 'leased'),
                     COUNT(*) FILTER (WHERE state = 'failed'),
-                    COUNT(*) FILTER (WHERE state = 'dead_letter')
+                    COUNT(*) FILTER (WHERE state = 'dead_letter'),
+                    COUNT(*) FILTER (WHERE state = 'dead_letter' AND kind IN (?1, ?2) AND attempts >= ?3)
              FROM jobs",
-            [],
+            params![crate::VMEM_ENRICH, crate::AMEM_HYGIENE, crate::MAX_TOTAL_ATTEMPTS],
             |row| {
                 // SQLite COUNT returns a nonnegative signed integer.
                 Ok(Stats {
@@ -160,6 +161,7 @@ impl StorageBackend for SqliteStorageBackend {
                         leased: row.get::<_, i64>(3)? as u64,
                         failed: row.get::<_, i64>(4)? as u64,
                         dead_letter: row.get::<_, i64>(5)? as u64,
+                        retry_exhausted: row.get::<_, i64>(6)? as u64,
                     },
                 })
             },

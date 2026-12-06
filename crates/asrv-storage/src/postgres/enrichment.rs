@@ -5,7 +5,7 @@ use super::*;
 
 const COOLDOWN: i64 = 300;
 const ATTEMPTS: i64 = 3;
-const MAX_PRIOR_ATTEMPTS: i64 = u32::MAX as i64 - ATTEMPTS;
+const MAX_ATTEMPTS: i64 = crate::MAX_TOTAL_ATTEMPTS as i64;
 const HYGIENE_NEIGHBOURS: i64 = 8;
 
 fn backlog(tx: &mut Transaction<'_>, kind: &str) -> Result<bool> {
@@ -27,15 +27,15 @@ pub(super) fn queue_vmem(
          FROM items i LEFT JOIN vmem_enrichment_jobs e
            ON e.recipe=$1 AND e.item_id=i.id AND e.sha=i.content_sha256 AND e.tier=i.privacy_tier
          LEFT JOIN jobs j ON j.id=e.job_id WHERE i.kind='vmem'
-         AND (e.job_id IS NULL OR (j.state='dead_letter' AND j.available_at<=$2 AND j.attempts<=$3
+         AND (e.job_id IS NULL OR (j.state='dead_letter' AND j.available_at<=$2 AND j.attempts<$3
                  AND j.error_class IN ('transient','lease_expired','enrichment_auth')))
          ORDER BY (e.job_id IS NOT NULL),i.id LIMIT 32",
-        &[&recipe.fingerprint, &ready, &MAX_PRIOR_ATTEMPTS],
+        &[&recipe.fingerprint, &ready, &MAX_ATTEMPTS],
     )?;
     for row in rows {
         if let Some(job) = row.get::<_, Option<i64>>(5) {
-            tx.execute("UPDATE jobs SET state='queued',available_at=$2,max_attempts=attempts+$3,error_class=NULL
-                        WHERE id=$1 AND state='dead_letter'",&[&job,&now,&ATTEMPTS])?;
+            tx.execute("UPDATE jobs SET state='queued',available_at=$2,max_attempts=LEAST(attempts+$3,$4),error_class=NULL
+                        WHERE id=$1 AND state='dead_letter'",&[&job,&now,&ATTEMPTS,&MAX_ATTEMPTS])?;
             continue;
         }
         let item: i64 = row.get(0);
@@ -222,10 +222,10 @@ pub(super) fn scan(
         let Some(job)=tx.query_opt(
             "INSERT INTO jobs(dedupe_key,kind,state,available_at,max_attempts) VALUES ($1,$2,'queued',$3,$4)
              ON CONFLICT(dedupe_key) DO UPDATE SET state='queued',available_at=excluded.available_at,
-                 max_attempts=jobs.attempts+excluded.max_attempts,error_class=NULL
-             WHERE jobs.state='dead_letter' AND jobs.available_at<=$5 AND jobs.attempts<=$6
+                 max_attempts=LEAST(jobs.attempts+excluded.max_attempts,$6),error_class=NULL
+             WHERE jobs.state='dead_letter' AND jobs.available_at<=$5 AND jobs.attempts<$6
                    AND jobs.error_class IN ('transient','lease_expired','enrichment_auth') RETURNING id",
-            &[&key,&AMEM_HYGIENE,&now,&ATTEMPTS,&now.saturating_sub(COOLDOWN),&MAX_PRIOR_ATTEMPTS],
+            &[&key,&AMEM_HYGIENE,&now,&ATTEMPTS,&now.saturating_sub(COOLDOWN),&MAX_ATTEMPTS],
         )? else {continue;};
         tx.execute("INSERT INTO amem_hygiene_jobs VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(job_id) DO NOTHING",
             &[&job.get::<_,i64>(0),&recipe,&namespace,&project,&a.row_id,&b.row_id,&a.sha,&b.sha,&a.tier,&b.tier])?;

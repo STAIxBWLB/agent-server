@@ -38,7 +38,9 @@ pub use postgres::{PostgresStorageBackend, StorageError};
 pub use proposals::*;
 pub use sqlite::SqliteStorageBackend;
 pub use vault::{VaultOwnershipError, VaultTakeover};
-pub use vmem_enrichment::{VMEM_ENRICH, VmemEnrichmentInput, VmemEnrichmentRecipe};
+pub use vmem_enrichment::{
+    MAX_TOTAL_ATTEMPTS, VMEM_ENRICH, VmemEnrichmentInput, VmemEnrichmentRecipe,
+};
 
 use std::{error::Error, path::Path, time::Duration};
 
@@ -58,6 +60,8 @@ pub struct JobCounts {
     pub leased: u64,
     pub failed: u64,
     pub dead_letter: u64,
+    /// Enrichment and hygiene jobs that spent the whole retry budget (a terminal failure).
+    pub retry_exhausted: u64,
 }
 
 pub struct MachineMeta<'a> {

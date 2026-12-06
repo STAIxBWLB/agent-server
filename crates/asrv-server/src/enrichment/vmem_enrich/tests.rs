@@ -1,6 +1,6 @@
 use std::sync::{
     Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -21,6 +21,7 @@ struct Fixture {
     model: Arc<Mutex<String>>,
     task: JoinHandle<()>,
     endpoint: String,
+    stall: Arc<AtomicBool>,
 }
 
 impl Fixture {
@@ -35,13 +36,19 @@ impl Fixture {
         let items = Arc::clone(&outputs);
         let model = Arc::new(Mutex::new(String::from("served-model")));
         let served_model = Arc::clone(&model);
+        let stall = Arc::new(AtomicBool::new(false));
+        let stalled = Arc::clone(&stall);
         let app = Router::new().route(
             "/v1/chat/completions",
             post(move || {
                 count.fetch_add(1, Ordering::Relaxed);
                 let content = json!({"items":items.lock().unwrap().clone()}).to_string();
                 let model = served_model.lock().unwrap().clone();
+                let stalled = stalled.load(Ordering::Relaxed);
                 async move {
+                    if stalled {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
                     Json(json!({
                         "model":model, "usage":{"prompt_tokens":9,"completion_tokens":4},
                         "choices":[{"finish_reason":"stop","message":{"content":content}}]
@@ -58,6 +65,7 @@ impl Fixture {
             model,
             task,
             endpoint,
+            stall,
         }
     }
 
@@ -648,4 +656,53 @@ async fn batch_pair_fences_privacy_ledger_provenance_and_spend() {
         json!({"state":"stopped","provider":"batch","usedTokens":13,"cap":13})
     );
     primary_task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn permanently_timing_out_provider_stops_at_the_total_attempt_ceiling() {
+    let fixture = Fixture::new().await;
+    fixture.seed("vault", "slow", "A note", PrivacyTier::Standard);
+    fixture.stall.store(true, Ordering::Relaxed);
+    std::fs::write(fixture.dir.path().join("config.json"), json!({
+        "activeVmemEnrichment":"fixture",
+        "llmProviders":{"fixture":{
+            "endpoint":fixture.endpoint, "model":"requested-model", "version":"1",
+            "onPrem":false,"allowGatewayFallback":false,"acceptedResponseModels":["served-model"],
+            "timeoutSeconds":1
+        }}
+    }).to_string()).unwrap();
+    let worker = VmemEnricher::load(fixture.dir.path()).unwrap().unwrap();
+    let mut clock = now().unwrap();
+    let mut attempts = 0;
+    for round in 0..(asrv_storage::MAX_TOTAL_ATTEMPTS * 2) {
+        clock += 10_000;
+        fixture
+            .storage
+            .queue_vmem_enrichment(
+                &VmemEnrichmentRecipe {
+                    fingerprint: &worker.recipe,
+                },
+                clock,
+            )
+            .unwrap();
+        while let Some(lease) = fixture
+            .storage
+            .lease_next_job(clock, Duration::from_secs(45))
+            .unwrap()
+        {
+            attempts += 1;
+            // Every attempt takes the real provider path and hits its 1 s timeout.
+            let error = worker
+                .run(&fixture.storage, lease.clone())
+                .await
+                .unwrap_err();
+            let class = error.job_class();
+            assert_eq!(class, JobErrorClass::Transient, "round {round}");
+            fixture.storage.fail_job(&lease, clock, class).unwrap();
+            clock += 10_000;
+        }
+    }
+    assert_eq!(attempts, asrv_storage::MAX_TOTAL_ATTEMPTS);
+    assert_eq!(fixture.storage.list_dead_letter_jobs(10).unwrap().len(), 1);
+    assert_eq!(fixture.storage.stats().unwrap().jobs.retry_exhausted, 1);
 }

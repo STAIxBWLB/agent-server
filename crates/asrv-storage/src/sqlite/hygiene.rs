@@ -201,14 +201,14 @@ pub(super) fn scan(db: &mut Connection, recipe: &str, after: i64, now: i64) -> R
              VALUES (?1,?2,'queued',?3,?4)
              ON CONFLICT(dedupe_key) DO UPDATE SET
                  state='queued', available_at=excluded.available_at,
-                 max_attempts=jobs.attempts+excluded.max_attempts,
+                 max_attempts=min(jobs.attempts+excluded.max_attempts,?7),
                  error_class=NULL, enrichment_error_class=NULL
-             WHERE jobs.state='dead_letter' AND jobs.available_at<=?5 AND jobs.attempts<=?6
+             WHERE jobs.state='dead_letter' AND jobs.available_at<=?5 AND jobs.attempts<?6
                AND ((jobs.enrichment_error_class IS NULL AND jobs.error_class IN ('transient','lease_expired'))
                  OR jobs.enrichment_error_class='enrichment_auth')
              RETURNING id",
                 params![key, AMEM_HYGIENE, now, ATTEMPTS_PER_ROUND,
-                    now.saturating_sub(DEAD_JOB_COOLDOWN_SECONDS), u32::MAX - ATTEMPTS_PER_ROUND],
+                    now.saturating_sub(DEAD_JOB_COOLDOWN_SECONDS), crate::MAX_TOTAL_ATTEMPTS, crate::MAX_TOTAL_ATTEMPTS],
                 |r| r.get(0),
             )
             .optional()?;
