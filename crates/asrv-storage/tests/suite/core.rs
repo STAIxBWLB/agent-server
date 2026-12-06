@@ -1,0 +1,379 @@
+use std::time::Duration;
+
+use asrv_storage::{JobErrorClass, MachineMeta, NewJob, StorageBackend};
+use tempfile::tempdir;
+
+use crate::Factory;
+
+const LEASE: Duration = Duration::from_secs(10);
+
+fn enqueue(storage: &dyn StorageBackend, max_attempts: u32) -> i64 {
+    storage
+        .enqueue_job(
+            NewJob {
+                dedupe_key: "test-key",
+                kind: "test-job",
+                max_attempts,
+            },
+            100,
+        )
+        .unwrap()
+}
+
+pub fn deduplicates_jobs_and_fences_expired_leases_across_reopen(factory: Factory) {
+    let data = tempdir().unwrap();
+    let storage = factory(&data);
+    let id = enqueue(storage.as_ref(), 2);
+    assert_eq!(enqueue(storage.as_ref(), 2), id);
+    assert_eq!(storage.stats().unwrap().jobs.queued, 1);
+    let abandoned = storage.lease_next_job(100, LEASE).unwrap().unwrap();
+    assert_eq!(abandoned.id, id);
+    drop(storage);
+
+    let resumed = factory(&data);
+    assert!(resumed.lease_next_job(109, LEASE).unwrap().is_none());
+    let recovered = resumed.lease_next_job(110, LEASE).unwrap().unwrap();
+    assert_eq!(recovered.id, id);
+    assert_eq!(recovered.attempt, 2);
+    assert!(!resumed.complete_job(&abandoned, 110).unwrap());
+    assert!(
+        !resumed
+            .fail_job(&abandoned, 110, JobErrorClass::Transient)
+            .unwrap()
+    );
+    assert!(
+        resumed
+            .fail_job(&recovered, 111, JobErrorClass::UnsupportedKind)
+            .unwrap()
+    );
+    assert_eq!(resumed.stats().unwrap().jobs.dead_letter, 1);
+    let dead = resumed.list_dead_letter_jobs(1).unwrap().pop().unwrap();
+    assert_eq!(dead.id, id);
+    assert_eq!(dead.attempts, 2);
+    assert_eq!(dead.error, JobErrorClass::UnsupportedKind);
+    assert_eq!(enqueue(resumed.as_ref(), 2), id);
+    assert!(resumed.lease_next_job(200, LEASE).unwrap().is_none());
+}
+
+pub fn retries_failed_jobs_and_dead_letters_exhausted_crash_leases(factory: Factory) {
+    let data = tempdir().unwrap();
+    let storage = factory(&data);
+    let id = enqueue(storage.as_ref(), 2);
+    let first_attempt = storage.lease_next_job(100, LEASE).unwrap().unwrap();
+    assert!(
+        storage
+            .fail_job(&first_attempt, 100, JobErrorClass::Transient)
+            .unwrap()
+    );
+    assert_eq!(storage.stats().unwrap().jobs.failed, 1);
+    assert!(storage.lease_next_job(101, LEASE).unwrap().is_none());
+    let final_attempt = storage.lease_next_job(102, LEASE).unwrap().unwrap();
+    assert_eq!(final_attempt.id, id);
+    assert!(!storage.complete_job(&final_attempt, 112).unwrap());
+    assert!(storage.lease_next_job(112, LEASE).unwrap().is_none());
+    let dead = storage.list_dead_letter_jobs(1).unwrap().pop().unwrap();
+    assert_eq!(dead.error, JobErrorClass::LeaseExpired);
+}
+
+pub fn advances_scoped_cursors_monotonically(factory: Factory) {
+    let source = tempdir().unwrap();
+    let storage = factory(&source);
+    assert_eq!(
+        storage.ping().unwrap(),
+        storage.stats().unwrap().schema_version
+    );
+    assert!(storage.advance_cursor("machine", "events", "a", 7).is_err());
+    storage
+        .upsert_machine(MachineMeta {
+            machine_id: "machine",
+            last_seen_at: 100,
+        })
+        .unwrap();
+    let cursor =
+        |db: &dyn StorageBackend, scope| db.get_cursor("machine", "events", scope).unwrap();
+    assert_eq!(cursor(storage.as_ref(), "a"), None);
+    for value in [7, u64::MAX, 6] {
+        storage
+            .advance_cursor("machine", "events", "a", value)
+            .unwrap();
+    }
+    assert_eq!(cursor(storage.as_ref(), "a"), Some(u64::MAX));
+    assert_eq!(cursor(storage.as_ref(), "b"), None);
+}
+
+pub fn ingests_vmem_with_replay_and_revision_fences(factory: Factory) {
+    use asrv_storage::{
+        IndexItem, IngestRevisionConflict, ItemKey, ItemScope, PrivacyTier, SearchFilter,
+        VmemIngest,
+    };
+
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let key = ItemKey {
+        scope: ItemScope::Vmem,
+        scope_id: "vault".into(),
+        item_id: "source".into(),
+    };
+    let sha = "a".repeat(64);
+    let items = [IndexItem {
+        key: &key,
+        machine_id: "fixture",
+        session_id: None,
+        content_sha256: &sha,
+        body: "fixture body",
+        privacy_tier: PrivacyTier::Standard,
+    }];
+    let batch = |fingerprint| VmemIngest {
+        machine_id: "fixture",
+        vault_id: "vault",
+        revision: 1,
+        fingerprint,
+        items: &items,
+        manifest: None,
+        remove: &[],
+    };
+    assert_eq!(
+        storage.ingest_vmem(batch([1; 32]), 100).unwrap().uploaded,
+        1
+    );
+    assert_eq!(storage.ingest_vmem(batch([1; 32]), 101).unwrap().deduped, 1);
+    assert!(
+        storage
+            .ingest_vmem(batch([2; 32]), 102)
+            .err()
+            .unwrap()
+            .is::<IngestRevisionConflict>()
+    );
+    let cursors = storage.ingest_cursors("fixture").unwrap();
+    assert_eq!(cursors.len(), 1);
+    assert_eq!(cursors[0].scope_id, "vault");
+    assert_eq!(cursors[0].revision, 1);
+    let hits = storage
+        .lexical_search("fixture", SearchFilter::default(), 10)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].key, key);
+    assert_eq!(hits[0].content_sha256, sha);
+    let details = storage.search_details(&key, &sha).unwrap().unwrap();
+    assert_eq!(details.machine_id, "fixture");
+    assert!(details.snippet.contains("fixture"));
+}
+
+pub fn seed_vmem(storage: &dyn StorageBackend, key: &asrv_storage::ItemKey, sha: &str, body: &str) {
+    storage
+        .upsert_items(&[asrv_storage::IndexItem {
+            key,
+            machine_id: "fixture",
+            session_id: None,
+            content_sha256: sha,
+            body,
+            privacy_tier: asrv_storage::PrivacyTier::Standard,
+        }])
+        .unwrap();
+}
+
+pub fn write_active_vectors(
+    storage: &dyn StorageBackend,
+    namespace: &asrv_storage::EmbeddingNamespace<'_>,
+    vector: impl Fn(&asrv_storage::EmbeddingCandidate) -> &'static [f32],
+) {
+    use asrv_storage::{EmbeddingOutcome, EmbeddingResult, EmbeddingStage};
+    let stage = EmbeddingStage::new("fixture".into(), namespace, true);
+    storage.stage_embedding(&stage, 100).unwrap();
+    let lease = storage.lease_next_job(100, LEASE).unwrap().unwrap();
+    assert_eq!(
+        storage
+            .embedding_stage(lease.id)
+            .unwrap()
+            .unwrap()
+            .namespace_id,
+        stage.namespace_id
+    );
+    let candidates = storage.embedding_candidates(&stage, 50).unwrap();
+    let results = candidates
+        .iter()
+        .map(|item| EmbeddingResult {
+            item,
+            outcome: EmbeddingOutcome::Written {
+                values: vector(item),
+                upstream_model: "emb-fixture",
+            },
+        })
+        .collect::<Vec<_>>();
+    storage
+        .finish_embedding_batch(&lease, namespace, &results, 100)
+        .unwrap();
+    assert_eq!(
+        storage
+            .embedding_progress(&stage.namespace_id)
+            .unwrap()
+            .written,
+        results.len() as u64
+    );
+    storage.switch_embedding(&stage.namespace_id).unwrap();
+    assert_eq!(
+        storage.active_embedding_namespace().unwrap().as_deref(),
+        Some(stage.namespace_id.as_str())
+    );
+    assert_eq!(
+        storage.active_embedding_stage().unwrap().unwrap().provider,
+        "fixture"
+    );
+}
+
+pub fn embeds_exact_float32_vectors_with_stable_ties(factory: Factory) {
+    use asrv_storage::{EmbeddingNamespace, ItemKey, ItemScope, SearchFilter};
+
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let sha = "a".repeat(64);
+    for stem in ["z-tie", "a-tie", "different"] {
+        seed_vmem(
+            storage.as_ref(),
+            &ItemKey {
+                scope: ItemScope::Vmem,
+                scope_id: "vault".into(),
+                item_id: stem.into(),
+            },
+            &sha,
+            "fixture",
+        );
+    }
+    let namespace = EmbeddingNamespace {
+        model: "emb-fixture",
+        version: "1",
+        dimensions: 2,
+    };
+    let top: &[f32] = &[0.6, 0.8];
+    let vector = |item: &asrv_storage::EmbeddingCandidate| -> &'static [f32] {
+        if item.key.item_id == "different" {
+            &[0.0, 1.0]
+        } else {
+            &[0.6, 0.8]
+        }
+    };
+    write_active_vectors(storage.as_ref(), &namespace, vector);
+    let filter = || SearchFilter {
+        scope: Some(ItemScope::Vmem),
+        project_id: None,
+        vault_id: Some("vault"),
+    };
+    let hits = storage
+        .vector_search(&namespace, &[1.0, 0.0], filter(), 3)
+        .unwrap();
+    assert_eq!(
+        hits.iter()
+            .map(|hit| hit.key.item_id.as_str())
+            .collect::<Vec<_>>(),
+        ["a-tie", "z-tie", "different"]
+    );
+    for (hit, expected) in hits.iter().zip([0.6, 0.6, 0.0]) {
+        assert!((hit.score - expected).abs() <= 1e-6);
+        assert_eq!(hit.content_sha256, sha);
+    }
+    let other = EmbeddingNamespace {
+        version: "2",
+        ..namespace.clone()
+    };
+    assert!(
+        storage
+            .vector_search(&other, &[1.0, 0.0], filter(), 3)
+            .unwrap()
+            .is_empty()
+    );
+    let delta = storage
+        .enrichment_delta("vault", &namespace.id(), 0, 10)
+        .unwrap();
+    assert_eq!(delta.len(), 3);
+    for entry in delta {
+        let expected = if entry.stem == "different" {
+            &[0.0, 1.0]
+        } else {
+            top
+        };
+        assert_eq!(
+            entry.bytes,
+            expected
+                .iter()
+                .flat_map(|&value| f32::to_le_bytes(value))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(entry.expected_sha, sha);
+        assert_eq!(entry.model, namespace.model);
+        assert_eq!(entry.version, namespace.version);
+        assert_eq!(entry.dimensions, 2);
+        assert_eq!(entry.upstream_model.as_deref(), Some("emb-fixture"));
+    }
+}
+
+pub fn put_vectors_keeps_namespaces_separate(factory: Factory) {
+    use asrv_storage::{EmbeddingNamespace, ItemKey, ItemScope, ItemVector, SearchFilter};
+
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let key = ItemKey {
+        scope: ItemScope::Vmem,
+        scope_id: "vault".into(),
+        item_id: "source".into(),
+    };
+    let sha = "a".repeat(64);
+    seed_vmem(storage.as_ref(), &key, &sha, "fixture");
+    let first = EmbeddingNamespace {
+        model: "emb-fixture",
+        version: "1",
+        dimensions: 2,
+    };
+    let second = EmbeddingNamespace {
+        model: "emb-other",
+        version: "2",
+        dimensions: 3,
+    };
+    // The public delta reads only worker-published revisions. Seed a delta in
+    // each namespace, then verify that it reads the bytes written by put_vectors.
+    write_active_vectors(storage.as_ref(), &first, |_| &[1.0, 0.0]);
+    write_active_vectors(storage.as_ref(), &second, |_| &[0.0, 0.0, 1.0]);
+    let write = |namespace: &EmbeddingNamespace<'_>, values: &[f32]| {
+        storage.put_vectors(
+            namespace,
+            &[ItemVector {
+                key: &key,
+                expected_sha256: &sha,
+                values,
+            }],
+        )
+    };
+    let first_values = [0.8_f32, 0.6];
+    let second_values = [0.6_f32, 0.8, 0.0];
+    assert_eq!(write(&first, &first_values).unwrap().written, 1);
+    assert!(write(&second, &first_values).is_err());
+    assert_eq!(write(&second, &second_values).unwrap().written, 1);
+
+    for (namespace, values) in [
+        (&first, first_values.as_slice()),
+        (&second, second_values.as_slice()),
+    ] {
+        let delta = storage
+            .enrichment_delta("vault", &namespace.id(), 0, 10)
+            .unwrap();
+        let [item] = delta.as_slice() else {
+            panic!("expected one vector in this namespace");
+        };
+        assert_eq!(
+            item.bytes,
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(item.expected_sha, sha);
+        assert_eq!(item.model, namespace.model);
+        assert_eq!(item.version, namespace.version);
+        assert_eq!(item.dimensions as usize, namespace.dimensions);
+        let hits = storage
+            .vector_search(namespace, values, SearchFilter::default(), 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, key);
+        assert!((hits[0].score - 1.0).abs() <= 1e-6);
+    }
+}
