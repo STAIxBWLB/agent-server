@@ -33,7 +33,10 @@ fn manifest_validates_and_setup_is_print_only() {
         .validate(&manifest)
         .unwrap();
     assert_eq!(manifest["mcp"]["server"], "asrv");
-    assert!(manifest.get("consolePlugin").is_none());
+    assert_eq!(
+        manifest["consolePlugin"],
+        json!({"path":"console/plugin.ts","api":1})
+    );
     assert_eq!(
         manifest["skills"],
         json!([{"name":"asrv","path":"skills/asrv"}])

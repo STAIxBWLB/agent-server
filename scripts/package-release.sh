@@ -26,15 +26,19 @@ stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
 install -m 0755 "$binary" "$stage/asrv"
 install -m 0644 "$root/LICENSE" "$stage/LICENSE"
-mkdir -p "$stage/skills/asrv"
+mkdir -p "$stage/skills/asrv" "$stage/console"
 install -m 0644 "$root/skills/asrv/SKILL.md" "$stage/skills/asrv/SKILL.md"
+install -m 0644 "$root/console/plugin.ts" "$stage/console/plugin.ts"
 # Keep the paths reported by the binary in agreement with the shipped layout.
-"$stage/asrv" manifest --json | jq -e '.skills == [{"name":"asrv","path":"skills/asrv"}]' >/dev/null
+"$stage/asrv" manifest --json | jq -e '
+  .skills == [{"name":"asrv","path":"skills/asrv"}]
+  and .consolePlugin == {"path":"console/plugin.ts","api":1}
+' >/dev/null
 "$stage/asrv" --json version | jq -e --arg version "${tag#v}" '.version == $version' >/dev/null
 
 stem="asrv-$tag-$target"
 # Exclude local macOS metadata from installable archives.
-COPYFILE_DISABLE=1 tar -C "$stage" -czf "$dist/$stem.tar.gz" asrv LICENSE skills/asrv/SKILL.md
+COPYFILE_DISABLE=1 tar -C "$stage" -czf "$dist/$stem.tar.gz" asrv LICENSE console/plugin.ts skills/asrv/SKILL.md
 (
   cd "$dist"
   shasum -a 256 "$stem.tar.gz" > "$stem.sha256"
