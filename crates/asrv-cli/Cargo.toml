@@ -23,8 +23,9 @@ staix-cli-output.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
 
+time = { version = "0.3", features = ["formatting", "parsing"] }
+
 [dev-dependencies]
-time = { version = "0.3", features = ["formatting"] }
 jsonschema = { version = "0.63.2", default-features = false }
 
 [features]

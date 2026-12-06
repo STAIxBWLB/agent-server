@@ -35,6 +35,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("postgres/llm_attempt_times.sql"),
     include_str!("postgres/proposal_lifecycle.sql"),
     include_str!("postgres/arev.sql"),
+    "ALTER TABLE proposals DROP CONSTRAINT IF EXISTS proposals_privacy_tier;
+     ALTER TABLE proposals ADD CONSTRAINT proposals_privacy_tier CHECK
+        (draft::jsonb->>'privacyTier' IS NULL OR
+            (target = 'amem' AND draft::jsonb->>'privacyTier' IN ('public', 'private', 'pii')));",
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 

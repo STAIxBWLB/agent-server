@@ -38,7 +38,7 @@ fn source_error(why: &'static str) -> Failure {
     )
 }
 
-fn read_command(home: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, Failure> {
+pub(crate) fn read_command(home: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, Failure> {
     let mut child = Command::new("amem")
         .args(args)
         .env("AMEM_HOME", home)

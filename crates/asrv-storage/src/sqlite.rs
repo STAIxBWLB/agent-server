@@ -78,6 +78,10 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     llm::ATTEMPT_TIMES,
     proposals::LIFECYCLE_SCHEMA,
     arev::SCHEMA,
+    "ALTER TABLE proposals ADD COLUMN privacy_tier TEXT
+        GENERATED ALWAYS AS (json_extract(draft, '$.privacyTier')) VIRTUAL
+        CHECK (privacy_tier IS NULL OR
+            (target = 'amem' AND privacy_tier IN ('public', 'private', 'pii')));",
 ];
 
 pub struct SqliteStorageBackend {

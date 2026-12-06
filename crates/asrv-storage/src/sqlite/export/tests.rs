@@ -117,6 +117,7 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
     storage.scan_amem_hygiene("fixture", 0, 105).unwrap();
     storage
         .insert_proposal(&NewProposal {
+            privacy_tier: None,
             target: ProposalTarget::Vmem,
             scope: "vault".into(),
             kind: ProposalKind::Summary,

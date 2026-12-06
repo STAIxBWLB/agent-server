@@ -224,6 +224,7 @@ fn draft(
         return Ok(None);
     }
     Ok(Some(NewProposal {
+        privacy_tier: None,
         target: ProposalTarget::Vmem,
         scope: note.vault.clone(),
         kind,

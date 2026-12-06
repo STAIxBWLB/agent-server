@@ -16,7 +16,7 @@ use crate::{
 pub enum ProposalsCommand {
     /// List a page of model-derived proposals.
     List(ListCommand),
-    /// Export pending vmem proposals as portable JSON.
+    /// Export pending proposals for local review.
     Export(export::ExportCommand),
     /// Acknowledge a reviewed proposal after local action.
     Ack(AckCommand),

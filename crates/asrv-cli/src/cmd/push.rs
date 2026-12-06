@@ -1,5 +1,5 @@
 #[path = "push/amem.rs"]
-mod amem;
+pub(super) mod amem;
 #[path = "push/arev.rs"]
 mod arev;
 

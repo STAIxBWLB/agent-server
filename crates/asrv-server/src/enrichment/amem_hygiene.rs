@@ -194,6 +194,7 @@ fn draft(
         _ => return None,
     };
     Some(NewProposal {
+        privacy_tier: Some(asrv_storage::ProposalPrivacyTier::from(a.tier).max(b.tier.into())),
         target: ProposalTarget::Amem,
         scope: pair.project.clone(),
         kind,

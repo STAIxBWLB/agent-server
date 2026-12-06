@@ -1,8 +1,11 @@
+#[path = "export/amem.rs"]
+mod amem;
+
 use std::{collections::BTreeSet, fs, io::Write, path::PathBuf};
 
 use asrv_storage::{
-    ProposalKind, ProposalProducer, ProposalSourceRef, ProposalStatus, ProposalTarget,
-    VmemAssertion,
+    ProposalKind, ProposalPrivacyTier, ProposalProducer, ProposalSourceRef, ProposalStatus,
+    ProposalTarget, VmemAssertion,
 };
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -20,10 +23,16 @@ const MAX_PAGES: usize = 100;
 pub struct ExportCommand {
     #[command(flatten)]
     connection: ConnectionArgs,
-    #[arg(long, value_parser = ["vmem"])]
+    #[arg(long, value_parser = ["vmem", "amem"])]
     target: String,
-    #[arg(long)]
-    vault: String,
+    #[arg(long, required_if_eq("target", "vmem"), conflicts_with_all = ["scope", "amem_home", "after_id"])]
+    vault: Option<String>,
+    #[arg(long, visible_alias = "project", required_if_eq("target", "amem"))]
+    scope: Option<String>,
+    #[arg(long, required_if_eq("target", "amem"))]
+    amem_home: Option<PathBuf>,
+    #[arg(long, value_parser = clap::value_parser!(i64).range(0..))]
+    after_id: Option<i64>,
     #[arg(long)]
     out: PathBuf,
     /// Export a reviewed pending assertion by proposal ID. Repeat for each selected assertion.
@@ -47,6 +56,8 @@ struct Proposal {
     status: ProposalStatus,
     origin: String,
     expected_sha: Option<String>,
+    entry_id: Option<String>,
+    privacy_tier: Option<ProposalPrivacyTier>,
     producer: ProposalProducer,
     source_refs: Vec<ProposalSourceRef>,
     payload: Value,
@@ -77,7 +88,11 @@ fn invalid(why: &'static str) -> Failure {
 }
 
 pub(super) async fn run(command: &ExportCommand) -> Result<(), Failure> {
-    if !ProposalTarget::Vmem.valid_scope(&command.vault) {
+    if command.target == "amem" {
+        return amem::run(command).await;
+    }
+    let vault = command.vault.as_deref().expect("clap requires --vault");
+    if !ProposalTarget::Vmem.valid_scope(vault) {
         return Err(invalid("invalid --vault ID"));
     }
     let prefix = command.evidence_prefix.as_deref().unwrap_or_default();
@@ -108,7 +123,7 @@ pub(super) async fn run(command: &ExportCommand) -> Result<(), Failure> {
     let mut url = client.url("/v1/proposals")?;
     url.query_pairs_mut()
         .append_pair("target", &command.target)
-        .append_pair("scope", &command.vault)
+        .append_pair("scope", vault)
         .append_pair("status", "pending")
         .append_pair("limit", "50");
     let mut after_id = 0;
@@ -132,9 +147,9 @@ pub(super) async fn run(command: &ExportCommand) -> Result<(), Failure> {
             let (suffix, value) = if assertions.remove(&after_id) {
                 (
                     "fact",
-                    export.add_fact(&command.vault, proposal, prefix, &mut declarations)?,
+                    export.add_fact(vault, proposal, prefix, &mut declarations)?,
                 )
-            } else if let Some(result) = export.add(&command.vault, proposal)? {
+            } else if let Some(result) = export.add(vault, proposal)? {
                 result
             } else {
                 continue;
