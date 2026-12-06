@@ -9,7 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use asrv_storage::{EMBED_BATCH, JobErrorClass, SqliteStorageBackend, StorageBackend};
+#[cfg(test)]
+use asrv_storage::SqliteStorageBackend;
+use asrv_storage::{EMBED_BATCH, JobErrorClass, StorageBackend};
 use axum::{
     Json, Router,
     body::Body,
@@ -50,6 +52,7 @@ pub(crate) struct AppState {
     // Readers may dispatch provider requests; destructive writes wait for those readers.
     pub(crate) screen_policy: Arc<RwLock<asrv_index::ScreenPolicy>>,
     pub(crate) storage: Arc<dyn StorageBackend>,
+    pub(crate) storage_driver: crate::storage_config::StorageDriver,
     pub(crate) hygiene_status: Arc<RwLock<HygieneStatus>>,
     access: Option<AccessVerifier>,
     started: Instant,
@@ -74,12 +77,20 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         return Err(ServerError::AuthenticationRequired);
     }
 
-    let storage: Arc<dyn StorageBackend> =
-        Arc::new(SqliteStorageBackend::open(&config.data_dir).map_err(ServerError::storage_open)?);
-    let listener = BoundedListener {
-        tcp: TcpListener::bind(config.address)
+    let data_dir = config.data_dir.clone();
+    let (storage, storage_driver) =
+        tokio::task::spawn_blocking(move || crate::storage_config::open(&data_dir))
             .await
-            .map_err(|_| ServerError::Listen)?,
+            .map_err(|_| ServerError::Storage)??;
+    let tcp = match TcpListener::bind(config.address).await {
+        Ok(tcp) => tcp,
+        Err(_) => {
+            let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
+            return Err(ServerError::Listen);
+        }
+    };
+    let listener = BoundedListener {
+        tcp,
         slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         lifetime: CONNECTION_LIFETIME,
     };
@@ -99,7 +110,8 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
             data_dir: config.data_dir,
             load_embedding_config: asrv_providers::EmbeddingConfig::load,
             screen_policy,
-            storage,
+            storage: Arc::clone(&storage),
+            storage_driver,
             hygiene_status,
             access,
             started: Instant::now(),
@@ -112,6 +124,8 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         worker.abort();
         let _ = worker.await;
     }
+    // The synchronous PostgreSQL client owns a runtime and closes on a blocking thread.
+    let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
     result
 }
 
@@ -240,7 +254,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
-        "storage": "sqlite",
+        "storage": state.storage_driver.as_str(),
         "schemaVersion": schema_version,
     }))
     .into_response()
@@ -269,6 +283,7 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     Json(json!({
         "uptimeSeconds": state.started.elapsed().as_secs(),
         "schemaVersion": stats.schema_version,
+        "storage": state.storage_driver.as_str(),
         "machineCount": stats.machine_count,
         "storageSizeBytes": stats.storage_size_bytes,
         "vmemEnrichment": enrichment,
@@ -615,6 +630,7 @@ mod tests {
             access: None,
             started: Instant::now(),
             hygiene_status: Arc::clone(&hygiene_status),
+            storage_driver: Default::default(),
         });
 
         for (auth, expected) in [
@@ -772,6 +788,7 @@ mod tests {
             access: None,
             started: Instant::now(),
             hygiene_status: Default::default(),
+            storage_driver: Default::default(),
         });
         for credential in [token, machine_token] {
             let response = app

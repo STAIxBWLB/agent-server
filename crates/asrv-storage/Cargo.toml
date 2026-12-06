@@ -17,7 +17,7 @@ time = { version = "0.3", features = ["parsing"] }
 tempfile = "3"
 
 [features]
-postgres = ["dep:postgres", "dep:r2d2", "dep:r2d2_postgres"]
+postgres = ["dep:postgres", "dep:r2d2", "dep:r2d2_postgres", "dep:native-tls", "dep:postgres-native-tls"]
 
 [dependencies.postgres]
 version = "=0.19.12"
@@ -29,4 +29,13 @@ optional = true
 
 [dependencies.r2d2_postgres]
 version = "=0.18.2"
+optional = true
+
+
+[dependencies.native-tls]
+version = "=0.2.18"
+optional = true
+
+[dependencies.postgres-native-tls]
+version = "=0.5.3"
 optional = true

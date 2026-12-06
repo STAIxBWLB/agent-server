@@ -29,6 +29,7 @@ fn stage_with_config(
     provider_name: &str,
     config: EmbeddingConfig,
 ) -> Result<(String, i64, EmbeddingProgress), ServerError> {
+    crate::require_sqlite_storage(data_dir)?;
     if !data_dir.join("server.db").is_file() {
         return Err(ServerError::StorageMissing);
     }

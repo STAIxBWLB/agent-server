@@ -2,7 +2,11 @@
 
 use std::{io, path::Path, time::Duration};
 
-use ::postgres::{Client, Config, NoTls, Transaction};
+use ::postgres::{
+    Client, Config, Transaction,
+    config::{Host, SslMode},
+};
+use postgres_native_tls::MakeTlsConnector;
 use r2d2::{Pool, PooledConnection};
 use r2d2_postgres::PostgresConnectionManager;
 
@@ -22,12 +26,15 @@ const MIGRATIONS: &[&str] = &[
     include_str!("postgres/schema.sql"),
     include_str!("postgres/advanced.sql"),
 ];
-type Manager = PostgresConnectionManager<NoTls>;
+type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
 #[derive(Debug)]
 pub enum StorageError {
     PostgresUseConnect,
     PostgresUsePgDump,
+    PostgresTlsRequired,
+    PostgresTlsSetup,
+    PostgresUrlInvalid,
     PostgresDimensions,
     PostgresSchemaTooNew { found: i32, supported: i32 },
 }
@@ -37,6 +44,9 @@ impl std::fmt::Display for StorageError {
         match self {
             Self::PostgresUseConnect => f.write_str("A local data directory cannot open PostgreSQL. Set storage.url and use PostgresStorageBackend::connect."),
             Self::PostgresUsePgDump => f.write_str("A PostgreSQL database cannot be backed up as a SQLite file. Use pg_dump."),
+            Self::PostgresTlsRequired => f.write_str("A remote PostgreSQL connection cannot disable TLS. Configure server TLS and set sslmode=require in storage.url."),
+            Self::PostgresTlsSetup => f.write_str("Cannot initialize PostgreSQL TLS. Check the system certificate store."),
+            Self::PostgresUrlInvalid => f.write_str("Invalid PostgreSQL connection settings. Check storage.url or ASRV_STORAGE_URL."),
             Self::PostgresDimensions => f.write_str("PostgreSQL supports at most 16000 embedding dimensions. Choose a smaller embedding model or use the sqlite driver."),
             Self::PostgresSchemaTooNew { found, supported } => write!(f,
                 "PostgreSQL schema {found} is newer than supported schema {supported}. Upgrade asrv before opening this schema."),
@@ -52,6 +62,10 @@ pub struct PostgresStorageBackend {
 
 impl PostgresStorageBackend {
     pub fn connect(url: &str, schema: &str) -> Result<Self> {
+        Self::connect_with_password(url, schema, None)
+    }
+
+    pub fn connect_with_password(url: &str, schema: &str, password: Option<&str>) -> Result<Self> {
         if schema.is_empty()
             || schema.len() > 63
             || !schema.as_bytes()[0].is_ascii_lowercase()
@@ -66,10 +80,11 @@ impl PostgresStorageBackend {
             )
             .into());
         }
-        let mut config: Config = url.parse()?;
-        config.connect_timeout(Duration::from_secs(5));
-        config.options(&format!("-c search_path=\"{schema}\",public"));
-        let mut client = config.connect(NoTls)?;
+        let config = connection_config(url, schema, password)?;
+        let tls = MakeTlsConnector::new(
+            native_tls::TlsConnector::new().map_err(|_| StorageError::PostgresTlsSetup)?,
+        );
+        let mut client = config.connect(tls.clone())?;
         let mut tx = client.transaction()?;
         // Extension installation and version inspection must be serialized across initializers.
         tx.query_one("SELECT pg_advisory_xact_lock(137817231)", &[])?;
@@ -108,7 +123,7 @@ impl PostgresStorageBackend {
             .max_size(8)
             .min_idle(Some(0))
             .connection_timeout(Duration::from_secs(5))
-            .build(PostgresConnectionManager::new(config, NoTls))?;
+            .build(PostgresConnectionManager::new(config, tls))?;
         Ok(Self {
             pool,
             schema: schema.into(),
@@ -127,6 +142,45 @@ impl PostgresStorageBackend {
         tx.commit()?;
         Ok(value)
     }
+}
+
+fn connection_config(url: &str, schema: &str, password: Option<&str>) -> Result<Config> {
+    let mut config: Config = url.parse().map_err(|_| StorageError::PostgresUrlInvalid)?;
+    let loopback = config.get_hosts().iter().all(|host| match host {
+        Host::Tcp(name) => {
+            name.eq_ignore_ascii_case("localhost")
+                || name
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        }
+        Host::Unix(_) => true,
+    }) && config
+        .get_hostaddrs()
+        .iter()
+        .all(|address| address.is_loopback());
+    // The secret-file override and exact internal service alias identify the Compose path.
+    let compose_internal = password.is_some()
+        && config.get_hosts() == [Host::Tcp("asrv-postgres".into())]
+        && config.get_hostaddrs().is_empty();
+    if loopback || compose_internal {
+        // Match the previous local NoTls default. Require remains an explicit
+        // request for certificate- and hostname-verified TLS.
+        if config.get_ssl_mode() == SslMode::Prefer {
+            config.ssl_mode(SslMode::Disable);
+        }
+    } else {
+        if config.get_ssl_mode() == SslMode::Disable {
+            return Err(StorageError::PostgresTlsRequired.into());
+        }
+        config.ssl_mode(SslMode::Require);
+    }
+    if let Some(password) = password {
+        config.password(password);
+    }
+    let existing = config.get_options().unwrap_or("");
+    config.options(&format!("{existing} -c search_path=\"{schema}\",public"));
+    config.connect_timeout(Duration::from_secs(5));
+    Ok(config)
 }
 
 fn kind(scope: ItemScope) -> &'static str {
@@ -486,6 +540,53 @@ impl StorageBackend for PostgresStorageBackend {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn remote_requires_tls_and_options_are_preserved() {
+        let remote = connection_config(
+            "postgres://fixture@database.example.test/fixture?options=-c%20statement_timeout%3D2000",
+            "asrv", None,
+        ).unwrap();
+        assert_eq!(remote.get_ssl_mode(), SslMode::Require);
+        assert_eq!(
+            remote.get_options(),
+            Some("-c statement_timeout=2000 -c search_path=\"asrv\",public")
+        );
+        let refusal = connection_config(
+            "postgres://fixture@database.example.test/fixture?sslmode=disable",
+            "asrv",
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            refusal.downcast_ref::<StorageError>(),
+            Some(StorageError::PostgresTlsRequired)
+        ));
+        let local = connection_config(
+            "postgres://fixture@127.0.0.1/fixture?sslmode=disable",
+            "asrv",
+            None,
+        )
+        .unwrap();
+        assert_eq!(local.get_ssl_mode(), SslMode::Disable);
+        let loopback_prefer =
+            connection_config("postgres://fixture@localhost/fixture", "asrv", None).unwrap();
+        assert_eq!(loopback_prefer.get_ssl_mode(), SslMode::Disable);
+        let loopback_require = connection_config(
+            "postgres://fixture@localhost/fixture?sslmode=require",
+            "asrv",
+            None,
+        )
+        .unwrap();
+        assert_eq!(loopback_require.get_ssl_mode(), SslMode::Require);
+        let compose = connection_config(
+            "postgres://fixture@asrv-postgres/fixture",
+            "asrv",
+            Some("fixture"),
+        )
+        .unwrap();
+        assert_eq!(compose.get_ssl_mode(), SslMode::Disable);
+    }
 
     #[test]
     fn refuses_a_newer_postgres_schema() {

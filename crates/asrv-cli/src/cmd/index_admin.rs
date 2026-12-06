@@ -24,6 +24,17 @@ pub enum IndexCommand {
 }
 
 pub fn run(cli: &Cli, command: &IndexCommand, data_dir: &Path) -> Result<(), Failure> {
+    asrv_server::require_sqlite_storage(data_dir).map_err(|error| {
+        Failure::new(
+            "could not administer the SQLite index",
+            error.to_string(),
+            if matches!(error, asrv_server::ServerError::SqliteFileRequired) {
+                "Choose a SQLite data directory for this command."
+            } else {
+                "Check the data directory and its storage configuration."
+            },
+        )
+    })?;
     match command {
         IndexCommand::Rebuild { provider } => {
             let (namespace, job_id, progress) =
