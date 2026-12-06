@@ -74,7 +74,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let mut db = asrv_index::open(&dir.path().join("server.db")).unwrap();
-            asrv_index::migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 1]).unwrap();
+            asrv_index::migrate(&mut db, &MIGRATIONS[..12]).unwrap();
             for vault in ["mixed", "single"] {
                 let key = crate::ItemKey {
                     scope: crate::ItemScope::Vmem,

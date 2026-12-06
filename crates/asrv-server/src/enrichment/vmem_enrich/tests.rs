@@ -531,3 +531,121 @@ async fn assertion_generation_checks_vocabulary_dates_and_quote_occurrences() {
         assert!(generate(subject, relation, date, quote).is_none());
     }
 }
+
+#[tokio::test]
+async fn batch_pair_fences_privacy_ledger_provenance_and_spend() {
+    use axum::http::StatusCode;
+    use std::sync::atomic::AtomicU16;
+
+    let fixture = Fixture::new().await;
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_endpoint = format!("http://{}/v1", primary_listener.local_addr().unwrap());
+    let status = Arc::new(AtomicU16::new(503));
+    let primary = Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let status = Arc::clone(&status);
+            move || async move { StatusCode::from_u16(status.load(Ordering::Relaxed)).unwrap() }
+        }),
+    );
+    let primary_task =
+        tokio::spawn(async move { axum::serve(primary_listener, primary).await.unwrap() });
+    let path = fixture.dir.path().join("config.json");
+    let mut config = json!({
+        "activeVmemEnrichment": "local",
+        "batchProvider": "batch",
+        "llmProviders": {
+            "local": {"endpoint":primary_endpoint,"model":"local-request","version":"1",
+                      "onPrem":true,"allowGatewayFallback":false,"acceptedResponseModels":["local-served"]},
+            "batch": {"endpoint":fixture.endpoint,"model":"batch-request","version":"batch-1",
+                      "onPrem":false,"acceptedResponseModels":["served-model"]}
+        }
+    });
+    let write = |config: &Value| std::fs::write(&path, config.to_string()).unwrap();
+    write(&config);
+    assert!(matches!(
+        VmemEnricher::load(fixture.dir.path()),
+        Err(ProviderError::Config(_))
+    ));
+    config["llmProviders"]["batch"]["monthlyTokenCap"] = json!(13);
+    config["llmProviders"]["local"]["onPrem"] = json!(false);
+    write(&config);
+    assert!(matches!(
+        VmemEnricher::load(fixture.dir.path()),
+        Err(ProviderError::Config(_))
+    ));
+    config["llmProviders"]["local"]["onPrem"] = json!(true);
+    write(&config);
+    let worker = VmemEnricher::load(fixture.dir.path()).unwrap().unwrap();
+    *fixture.outputs.lock().unwrap() = json!([artifact(
+        json!({"kind":"summary","text":"A reviewable summary."})
+    )]);
+
+    for (stem, tier) in [
+        ("pii", PrivacyTier::Pii),
+        ("private", PrivacyTier::Private),
+        ("throttled", PrivacyTier::Standard),
+    ] {
+        if stem == "throttled" {
+            status.store(429, Ordering::Relaxed);
+        }
+        fixture.seed("vault", stem, stem, tier);
+        worker.queue(fixture.storage.as_ref()).unwrap();
+        let job = fixture.next().unwrap();
+        let error = worker.run(&fixture.storage, job.clone()).await.unwrap_err();
+        assert_eq!(error.job_class(), JobErrorClass::Transient);
+        let attempts = fixture.storage.llm_usage_for_job(job.id).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].provider, "local");
+        assert_eq!(attempts[0].status, LlmUsageStatus::ProviderError);
+        fixture
+            .storage
+            .finish_vmem_enrichment(&job, &[], now().unwrap())
+            .unwrap();
+        assert_eq!(fixture.requests.load(Ordering::Relaxed), 0);
+    }
+    status.store(503, Ordering::Relaxed);
+    fixture.seed("vault", "source", "Standard source.", PrivacyTier::Standard);
+    worker.queue(fixture.storage.as_ref()).unwrap();
+    let job = fixture.next().unwrap();
+    worker.run(&fixture.storage, job.clone()).await.unwrap();
+    let rows = fixture.storage.llm_usage_for_job(job.id).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.provider.as_str())
+            .collect::<Vec<_>>(),
+        ["local", "batch"]
+    );
+    assert_eq!(rows[1].status, LlmUsageStatus::Generated);
+    assert_eq!(rows[1].prompt_tokens, Some(9));
+    assert_eq!(rows[1].completion_tokens, Some(4));
+    let pending = fixture.pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].draft.producer.provider, "batch");
+    assert_eq!(pending[0].draft.producer.version, "batch-1");
+    assert_eq!(pending[0].draft.producer.model, "served-model");
+
+    fixture.seed(
+        "vault",
+        "after-cap",
+        "Another standard source.",
+        PrivacyTier::Standard,
+    );
+    worker.queue(fixture.storage.as_ref()).unwrap();
+    let job = fixture.next().unwrap();
+    assert!(worker.run(&fixture.storage, job.clone()).await.is_err());
+    let rows = fixture.storage.llm_usage_for_job(job.id).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].provider, "local");
+    assert_eq!(fixture.requests.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        crate::enrichment::batch_status(
+            fixture.dir.path(),
+            fixture.storage.as_ref(),
+            now().unwrap()
+        )
+        .unwrap(),
+        json!({"state":"stopped","provider":"batch","usedTokens":13,"cap":13})
+    );
+    primary_task.abort();
+}

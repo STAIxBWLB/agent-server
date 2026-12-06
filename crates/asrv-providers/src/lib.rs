@@ -13,5 +13,5 @@ mod llm;
 pub use decider::{DeciderAdapter, PairRelation, Triage};
 pub use llm::{
     GeneratedArtifact, GeneratedItem, Generation, LlmConfig, LlmInput, LlmProvider,
-    LlmProviderConfig, structured_prompt,
+    LlmProviderConfig, LlmProviderPair, structured_prompt,
 };

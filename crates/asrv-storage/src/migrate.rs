@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{postgres::import, sqlite::export};
 
-pub(crate) const SQLITE_SCHEMA: u32 = 13;
+pub(crate) const SQLITE_SCHEMA: u32 = 14;
 const TARGET_SCHEMA: &str = "asrv";
 const SECRET_LIMIT: u64 = 4096;
 
@@ -35,7 +35,7 @@ impl fmt::Display for MigrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Source => f.write_str("The SQLite snapshot cannot be read. Check --from and use a consistent asrv database."),
-            Self::SourceSchema(found) => write!(f, "Unsupported SQLite schema {found}. This migration requires schema {SQLITE_SCHEMA}; use the matching asrv release to upgrade or migrate the source."),
+            Self::SourceSchema(found) => write!(f, "Unsupported SQLite schema {found}. This migration supports schemas 13 and {SQLITE_SCHEMA}; use the matching asrv release to upgrade or migrate the source."),
             Self::SourceChanged => f.write_str("The SQLite source changed during migration. Stop its writers, drop the target migration schema if it was initialized, and rerun."),
             Self::Target => f.write_str("The PostgreSQL target cannot be opened or committed. Check the endpoint, authentication, TLS and schema permissions before retrying."),
             Self::TargetSchema => f.write_str("The PostgreSQL target schema is incompatible. Use an empty target initialized by this asrv release."),
@@ -166,11 +166,13 @@ pub(crate) fn migrate_impl(
     after_copy: impl FnOnce(),
 ) -> MigrationResult<MigrationReport> {
     export::with_snapshot(source, |snapshot| {
-        let tables: Vec<_> = export::PROJECTIONS
+        let projections = snapshot.projections();
+        let tables: Vec<_> = projections
             .iter()
             .map(|projection| projection.table)
             .collect();
         let target_version = import::check_empty(url, target_schema, password, &tables)?;
+        let source_schema = snapshot.schema;
         let index_sequence = snapshot.index_sequence;
         let sequence_manifest = index_manifest(index_sequence);
         let skipped_stages = snapshot.skipped_stages.clone();
@@ -178,7 +180,7 @@ pub(crate) fn migrate_impl(
         let dry_run = mode == MigrationMode::DryRun;
         let mut manifests = Vec::new();
         if dry_run {
-            for projection in export::PROJECTIONS {
+            for projection in &projections {
                 let mut hashes = Vec::new();
                 snapshot.read_rows(projection, |row| {
                     hashes.push(row_hash(&row));
@@ -189,7 +191,7 @@ pub(crate) fn migrate_impl(
         } else {
             let delta_sequence = snapshot.delta_sequence()?;
             import::with_import(url, target_schema, password, &tables, |target| {
-                for projection in export::PROJECTIONS {
+                for projection in &projections {
                     let table = &projection.table;
                     let statement = target.prepare_insert(table)?;
                     let mut hashes = Vec::new();
@@ -219,7 +221,7 @@ pub(crate) fn migrate_impl(
         }
         manifests.push(sequence_manifest);
         Ok(MigrationReport {
-            source_schema: SQLITE_SCHEMA,
+            source_schema,
             target_schema: target_version,
             cutover_ready: !dry_run,
             dry_run,

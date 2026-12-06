@@ -28,6 +28,8 @@ pub enum ProviderError {
     Credential,
     #[error("provider request failed")]
     Request,
+    #[error("provider request should be retried (HTTP {0})")]
+    RetryableStatus(StatusCode),
     #[error("provider returned HTTP {0}")]
     Upstream(StatusCode),
     #[error("provider returned an invalid response")]

@@ -74,6 +74,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     hygiene::SCHEMA,
     CJK_LEXICAL_SCHEMA,
     vault::SCHEMA,
+    llm::ATTEMPT_TIMES,
 ];
 
 pub struct SqliteStorageBackend {
@@ -195,6 +196,10 @@ impl StorageBackend for SqliteStorageBackend {
     fn llm_usage_for_job(&self, job_id: i64) -> Result<Vec<LlmUsage>> {
         let db = self.lock()?;
         llm::usage_for_job(&db, job_id)
+    }
+    fn llm_tokens_for_month(&self, provider: &str, now: i64) -> Result<u64> {
+        let db = self.lock()?;
+        llm::tokens_for_month(&db, provider, now)
     }
 
     fn insert_proposal(&self, proposal: &NewProposal) -> Result<i64> {

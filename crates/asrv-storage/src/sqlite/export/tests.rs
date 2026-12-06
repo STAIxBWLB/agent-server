@@ -158,6 +158,7 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
             prompt_tokens: Some(3),
             completion_tokens: Some(4),
             latency_ms: 5,
+            recorded_at: Some(105),
             status: LlmUsageStatus::Generated,
         })
         .unwrap();
@@ -351,4 +352,37 @@ fn source_update_rolls_back_target_copy() {
         .map(|projection| projection.table)
         .collect();
     import::check_empty(&url, &schema, None, &tables).unwrap();
+}
+
+#[test]
+fn migrates_schema_13_without_inventing_a_ledger_timestamp() {
+    let Ok(url) = std::env::var("ASRV_TEST_PG_URL") else {
+        return;
+    };
+    let data = tempfile::tempdir().unwrap();
+    drop(seed(&data));
+    let source = data.path().join("server.db");
+    Connection::open(&source)
+        .unwrap()
+        .execute_batch(
+            "DROP INDEX llm_usage_provider_time;
+         ALTER TABLE llm_usage_log DROP COLUMN recorded_at;
+         PRAGMA user_version=13",
+        )
+        .unwrap();
+    let schema = temp_schema(&data);
+    let report = migrate_impl(&source, &url, None, &schema, MigrationMode::Confirm, || {}).unwrap();
+    assert_eq!(report.source_schema, 13);
+    assert!(report.cutover_ready);
+    assert!(
+        report
+            .tables
+            .iter()
+            .any(|table| table.table == "llm_usage" && table.rows == 1)
+    );
+    let pg = PostgresStorageBackend::connect(&url, &schema).unwrap();
+    assert_eq!(pg.llm_tokens_for_month("fixture", 105).unwrap(), 0);
+    let original =
+        Connection::open_with_flags(&source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(asrv_index::schema_version(&original).unwrap(), 13);
 }

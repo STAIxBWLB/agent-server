@@ -31,6 +31,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("postgres/vault.sql"),
     include_str!("postgres/nullable_deltas.sql"),
     include_str!("postgres/cjk.sql"),
+    include_str!("postgres/llm_attempt_times.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -374,6 +375,9 @@ impl StorageBackend for PostgresStorageBackend {
 
     fn llm_usage_for_job(&self, job_id: i64) -> Result<Vec<LlmUsage>> {
         usage::list(&mut *self.client()?, job_id)
+    }
+    fn llm_tokens_for_month(&self, provider: &str, now: i64) -> Result<u64> {
+        usage::tokens_for_month(&mut *self.client()?, provider, now)
     }
 
     fn insert_proposal(&self, proposal: &NewProposal) -> Result<i64> {
@@ -754,6 +758,7 @@ mod tests {
             .unwrap();
         storage.client().unwrap().batch_execute(
             "ALTER TABLE items DROP COLUMN cjk_document, DROP COLUMN cjk_text, DROP COLUMN cjk_exact;
+             ALTER TABLE llm_usage DROP COLUMN recorded_at;
              UPDATE schema_version SET version=4",
         ).unwrap();
         drop(storage);

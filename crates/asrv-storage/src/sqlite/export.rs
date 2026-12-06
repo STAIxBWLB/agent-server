@@ -32,9 +32,9 @@ fn table_exists(source: &Connection, table: &str) -> MigrationResult<bool> {
         .map_err(|_| MigrationError::Source)
 }
 
-fn source_preflight(source: &Connection) -> MigrationResult<(SkippedStages, u64)> {
+fn source_preflight(source: &Connection) -> MigrationResult<(u32, SkippedStages, u64)> {
     let schema = asrv_index::schema_version(source).map_err(|_| MigrationError::Source)?;
-    if schema != SQLITE_SCHEMA {
+    if !matches!(schema, 13 | SQLITE_SCHEMA) {
         return Err(MigrationError::SourceSchema(schema));
     }
     let oversized: bool = source
@@ -93,6 +93,7 @@ fn source_preflight(source: &Connection) -> MigrationResult<(SkippedStages, u64)
         0
     };
     Ok((
+        schema,
         SkippedStages {
             count: namespace_ids.len(),
             namespace_ids,
@@ -112,6 +113,7 @@ pub(crate) struct Snapshot<'db> {
     source: &'db Connection,
     transaction: Transaction<'db>,
     version: i64,
+    pub schema: u32,
     pub skipped_stages: SkippedStages,
     pub skipped_shadow_rows: u64,
     pub index_sequence: i64,
@@ -127,7 +129,7 @@ pub(crate) fn with_snapshot<T>(
     let transaction = source
         .unchecked_transaction()
         .map_err(|_| MigrationError::Source)?;
-    let (skipped_stages, skipped_shadow_rows) = source_preflight(&transaction)?;
+    let (schema, skipped_stages, skipped_shadow_rows) = source_preflight(&transaction)?;
     let index_sequence = transaction
         .query_row("SELECT seq FROM index_sequence WHERE id=1", [], |row| {
             row.get(0)
@@ -137,6 +139,7 @@ pub(crate) fn with_snapshot<T>(
         source: &source,
         transaction,
         version,
+        schema,
         skipped_stages,
         skipped_shadow_rows,
         index_sequence,
@@ -144,6 +147,20 @@ pub(crate) fn with_snapshot<T>(
 }
 
 impl Snapshot<'_> {
+    pub(crate) fn projections(&self) -> Vec<tables::Projection> {
+        PROJECTIONS
+            .iter()
+            .copied()
+            .map(|mut projection| {
+                if self.schema == 13 && projection.table.name == "llm_usage" {
+                    projection.query = "SELECT id,job_id,task_class,provider,model,prompt_tokens,
+                    completion_tokens,latency_ms,status,NULL FROM llm_usage_log";
+                }
+                projection
+            })
+            .collect()
+    }
+
     pub(crate) fn read_rows(
         &self,
         projection: &tables::Projection,

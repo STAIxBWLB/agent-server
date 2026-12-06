@@ -41,7 +41,8 @@ use crate::{
 const MAX_CONNECTIONS: usize = 128;
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(30);
 const MAX_REQUESTS: usize = 16;
-const JOB_LEASE: Duration = Duration::from_secs(45);
+// A primary and batch request can each take up to 30 seconds.
+const JOB_LEASE: Duration = Duration::from_secs(75);
 
 pub(crate) struct AppState {
     pub(crate) data_dir: PathBuf,
@@ -275,10 +276,12 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     }
     let storage = Arc::clone(&state.storage);
     let data_dir = state.data_dir.clone();
-    let Ok(Ok((stats, enrichment))) = tokio::task::spawn_blocking(move || {
+    let Ok(Ok((stats, enrichment, batch))) = tokio::task::spawn_blocking(move || {
         let stats = storage.stats()?;
         let enrichment = crate::enrichment::vmem_enrich::configuration_status(&data_dir);
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((stats, enrichment))
+        let batch =
+            crate::enrichment::batch_status(&data_dir, storage.as_ref(), crate::unix_seconds()?)?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((stats, enrichment, batch))
     })
     .await
     else {
@@ -291,6 +294,7 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         "machineCount": stats.machine_count,
         "storageSizeBytes": stats.storage_size_bytes,
         "vmemEnrichment": enrichment,
+        "batch": batch,
         "amemHygiene": state.hygiene_status.read().await.report(),
         "jobs": {
             "queued": stats.jobs.queued,
@@ -626,11 +630,48 @@ mod tests {
             .token
             .unwrap();
         let hygiene_status = Arc::new(RwLock::new(HygieneStatus::Disabled));
+        let storage = Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+        let now = crate::unix_seconds().unwrap();
+        let job_id = storage
+            .enqueue_job(
+                asrv_storage::NewJob {
+                    dedupe_key: "batch-status",
+                    kind: "vmem_enrich",
+                    max_attempts: 1,
+                },
+                now,
+            )
+            .unwrap();
+        storage
+            .record_llm_usage(&asrv_storage::LlmUsage {
+                job_id,
+                task_class: asrv_storage::LlmTaskClass::VmemEnrich,
+                provider: "batch".into(),
+                model: "fixture".into(),
+                prompt_tokens: Some(13),
+                completion_tokens: Some(2),
+                latency_ms: 1,
+                recorded_at: Some(now),
+                status: asrv_storage::LlmUsageStatus::Generated,
+            })
+            .unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            json!({
+                "batchProvider":"batch",
+                "llmProviders":{"batch":{
+                    "endpoint":"http://127.0.0.1:1/v1", "model":"fixture", "version":"1",
+                    "onPrem":false, "acceptedResponseModels":["fixture"], "monthlyTokenCap":15
+                }},
+            })
+            .to_string(),
+        )
+        .unwrap();
         let app = router(AppState {
             data_dir: dir.path().to_path_buf(),
             load_embedding_config: asrv_providers::EmbeddingConfig::load,
             screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
-            storage: Arc::new(SqliteStorageBackend::open(dir.path()).unwrap()),
+            storage,
             access: None,
             started: Instant::now(),
             hygiene_status: Arc::clone(&hygiene_status),
@@ -662,6 +703,13 @@ mod tests {
             let body = to_bytes(response.into_body(), 4096).await.unwrap();
             let body = String::from_utf8_lossy(&body);
             assert!(!body.contains(&token));
+            if expected == StatusCode::OK {
+                let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(
+                    payload["batch"],
+                    json!({"state":"stopped","provider":"batch","usedTokens":15,"cap":15})
+                );
+            }
             if let Some(auth) = auth {
                 assert!(!body.contains(&auth));
             }

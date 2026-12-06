@@ -20,6 +20,22 @@ CREATE TABLE llm_usage_log (
 CREATE INDEX llm_usage_job ON llm_usage_log(job_id);
 ";
 
+pub(super) const ATTEMPT_TIMES: &str = "
+ALTER TABLE llm_usage_log ADD COLUMN recorded_at INTEGER;
+CREATE INDEX llm_usage_provider_time ON llm_usage_log(provider, recorded_at);
+";
+
+pub(super) fn tokens_for_month(db: &Connection, provider: &str, now: i64) -> Result<u64> {
+    let (start, end) = crate::llm::utc_month(now)?;
+    let total: i64 = db.query_row(
+        "SELECT coalesce(sum(coalesce(prompt_tokens,0)+coalesce(completion_tokens,0)),0)
+         FROM llm_usage_log WHERE provider=?1 AND recorded_at>=?2 AND recorded_at<?3",
+        params![provider, start, end],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(total)?)
+}
+
 pub(super) fn record_usage(db: &Connection, entry: &LlmUsage) -> Result<()> {
     for value in [&entry.provider, &entry.model] {
         if value.is_empty()
@@ -33,8 +49,8 @@ pub(super) fn record_usage(db: &Connection, entry: &LlmUsage) -> Result<()> {
     }
     db.execute(
         "INSERT INTO llm_usage_log
-         (job_id, task_class, provider, model, prompt_tokens, completion_tokens, latency_ms, status)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+         (job_id, task_class, provider, model, prompt_tokens, completion_tokens, latency_ms, status, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             entry.job_id,
             entry.task_class.as_str(),
@@ -43,7 +59,7 @@ pub(super) fn record_usage(db: &Connection, entry: &LlmUsage) -> Result<()> {
             entry.prompt_tokens,
             entry.completion_tokens,
             entry.latency_ms,
-            entry.status.as_str()
+            entry.status.as_str(), entry.recorded_at
         ],
     )?;
     Ok(())
@@ -51,7 +67,7 @@ pub(super) fn record_usage(db: &Connection, entry: &LlmUsage) -> Result<()> {
 
 pub(super) fn usage_for_job(db: &Connection, job_id: i64) -> Result<Vec<LlmUsage>> {
     let mut statement = db.prepare(
-        "SELECT task_class, provider, model, prompt_tokens, completion_tokens, latency_ms, status
+        "SELECT task_class, provider, model, prompt_tokens, completion_tokens, latency_ms, status, recorded_at
          FROM llm_usage_log WHERE job_id=?1 ORDER BY id",
     )?;
     let mut rows = statement.query([job_id])?;
@@ -67,6 +83,7 @@ pub(super) fn usage_for_job(db: &Connection, job_id: i64) -> Result<Vec<LlmUsage
             completion_tokens: row.get(4)?,
             latency_ms: row.get(5)?,
             status: LlmUsageStatus::from_db(row.get_ref(6)?.as_str()?).ok_or_else(invalid)?,
+            recorded_at: row.get(7)?,
         });
     }
     Ok(usage)
@@ -101,6 +118,7 @@ mod tests {
                 prompt_tokens: Some(57),
                 completion_tokens: Some(13),
                 latency_ms: 29,
+                recorded_at: Some(100),
                 status: LlmUsageStatus::Generated,
             })
             .unwrap();
@@ -118,6 +136,7 @@ mod tests {
                 "completion_tokens",
                 "latency_ms",
                 "status",
+                "recorded_at",
             ]
         );
         let mut rows = statement.query([]).unwrap();

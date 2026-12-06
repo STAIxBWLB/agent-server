@@ -1,8 +1,8 @@
 use std::{path::Path, sync::Arc};
 
 use asrv_providers::{
-    GeneratedArtifact, GeneratedItem, Generation, LlmConfig, LlmInput, LlmProvider, ProviderError,
-    structured_prompt,
+    GeneratedArtifact, GeneratedItem, Generation, LlmConfig, LlmInput, LlmProviderPair,
+    ProviderError, structured_prompt,
 };
 use asrv_storage::{
     HygienePair, HygieneScan, JobLease, LlmTaskClass, NewProposal, ProposalKind, ProposalProducer,
@@ -32,7 +32,7 @@ impl HygieneStatus {
             Self::Active => json!({"state":"active"}),
             Self::Misconfigured(cause) => json!({
                 "state":"misconfigured","cause":cause,
-                "next":"Check activeAmemHygiene and llmProviders in config.json.",
+                "next":"Check activeAmemHygiene and llmProviders or batchProvider in config.json.",
             }),
             Self::ScanFailed => json!({
                 "state":"scan_failed","cause":"The server could not scan the indexed amem vectors.",
@@ -59,7 +59,7 @@ impl HygieneStatus {
 }
 
 pub(crate) struct AmemHygiene {
-    provider: LlmProvider,
+    provider: LlmProviderPair,
     recipe: String,
     prompt_sha256: String,
 }
@@ -109,15 +109,15 @@ impl AmemHygiene {
                 text: &entry.body,
                 privacy_tier: entry.tier,
             });
-            if let Generation::Generated { model, items } = self
+            if let (Generation::Generated { model, items }, served) = self
                 .provider
                 .generate_structured(storage, lease.id, TASK, &input)
                 .await?
             {
                 let producer = ProposalProducer {
-                    provider: self.provider.name().into(),
+                    provider: served.name().into(),
                     model,
-                    version: self.provider.version().into(),
+                    version: served.version().into(),
                     prompt_sha256: self.prompt_sha256.clone(),
                     created_at: super::creation_timestamp(now()?)
                         .map_err(|_| EnrichmentError::Storage)?,
