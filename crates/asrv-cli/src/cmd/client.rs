@@ -109,7 +109,12 @@ pub struct ApiClient {
 
 pub enum ApiError {
     Unreachable,
-    Response { status: u16, code: Option<String> },
+    Response {
+        status: u16,
+        code: Option<String>,
+        cause: Option<String>,
+        next_step: Option<String>,
+    },
     InvalidBody,
 }
 
@@ -119,6 +124,7 @@ impl ApiError {
             Self::Response {
                 status: 409,
                 code: Some(code),
+                ..
             } if code == "revision_conflict" => {
                 "Re-run asrv push to read the latest server cursor."
             }
@@ -166,10 +172,13 @@ impl ApiError {
             Self::Response {
                 status,
                 code: Some(code),
+                ..
             } => {
                 format!("server returned HTTP {status} ({code})")
             }
-            Self::Response { status, code: None } => format!("server returned HTTP {status}"),
+            Self::Response {
+                status, code: None, ..
+            } => format!("server returned HTTP {status}"),
             Self::InvalidBody => "server returned an invalid or oversized response".into(),
         };
         Failure::new("agent-server request failed", why, next)
@@ -244,26 +253,33 @@ impl ApiClient {
             .map_err(|_| ApiError::Unreachable)?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
-            let code = read_body::<ErrorBody>(response, 4096)
+            let body = read_body::<ErrorBody>(response, 4096)
                 .await
-                .ok()
-                .map(|body| body.error)
-                .filter(|code| {
-                    !code.is_empty()
-                        && code.len() <= 64
-                        && code
-                            .bytes()
-                            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-                });
-            return Err(ApiError::Response { status, code });
+                .unwrap_or_default();
+            let code = body.error.filter(|code| {
+                !code.is_empty()
+                    && code.len() <= 64
+                    && code
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            });
+            return Err(ApiError::Response {
+                status,
+                code,
+                cause: body.cause,
+                next_step: body.next_step,
+            });
         }
         read_body(response, 16 * 1024 * 1024).await
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ErrorBody {
-    error: String,
+    error: Option<String>,
+    cause: Option<String>,
+    next_step: Option<String>,
 }
 
 async fn read_body<T: DeserializeOwned>(

@@ -635,3 +635,100 @@ async fn lineage_graph_and_insight_group_fence() {
     assert_eq!(fan["truncated"], true);
     assert_eq!(call(&app, &owner, "GET", root, json!(null)).await.1, fan);
 }
+
+#[tokio::test]
+async fn mcp_http_auth_and_tool_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token, _) = app(dir.path());
+    let status =
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"asrv_status"}});
+    assert_eq!(
+        call(&app, "wrong", "POST", "/v1/mcp", status.clone())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let absent = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/mcp")
+                .body(Body::from(status.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(absent.status(), StatusCode::UNAUTHORIZED);
+    for (name, value, code, error) in [
+        (
+            "origin",
+            "https://example.test",
+            StatusCode::FORBIDDEN,
+            "mcp_origin_forbidden",
+        ),
+        (
+            "mcp-protocol-version",
+            "2024-11-05",
+            StatusCode::BAD_REQUEST,
+            "mcp_protocol_version_unsupported",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/mcp")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(name, value)
+                    .body(Body::from(status.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), code);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], error);
+        for field in ["cause", "nextStep"] {
+            assert!(body[field].as_str().is_some_and(|text| !text.is_empty()));
+        }
+    }
+    let (code, reply) = call(&app, &token, "POST", "/v1/mcp", status).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(reply["id"], 7);
+    assert_eq!(reply["result"]["isError"], false);
+    let status: serde_json::Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(status["jobs"]["deadLetter"], 0);
+    let (_, missing) = call(
+        &app,
+        &token,
+        "POST",
+        "/v1/mcp",
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{
+            "name":"asrv_lineage","arguments":{"ref":"fixture/repo#99"}
+        }}),
+    )
+    .await;
+    assert_eq!(missing["result"]["isError"], true);
+    assert_eq!(
+        missing["result"]["structuredContent"],
+        json!({
+            "status":404,"error":"lineage_ref_missing","cause":"No indexed lineage node has that reference.",
+            "nextStep":"Check the reference or push the source again."
+        })
+    );
+    for args in [
+        json!({"id":1,"status":"applied"}),
+        json!({"id":1,"status":"pulled","reason":"fixture"}),
+    ] {
+        let (_, reply) = call(&app, &token, "POST", "/v1/mcp",
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"asrv_proposal_ack","arguments":args}})
+        ).await;
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+}

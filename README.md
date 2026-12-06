@@ -6,7 +6,7 @@ Status: `0.1.0` covers the S2 archive and search plus S3 vmem enrichment and rev
 
 ## Install and release
 
-Install published releases with `asuite install asrv`. Releases contain `asrv-vVERSION-TARGET.tar.gz` and the matching `asrv-vVERSION-TARGET.sha256` for Linux and macOS on Arm64 and x86-64. The archives contain `asrv` and `LICENSE` at their root. Linux archives use the Debian Bookworm glibc baseline. Compose uses the matching multi-architecture version of `ghcr.io/staixbwlb/agent-server`.
+Install published releases with `asuite install asrv`. Releases contain `asrv-vVERSION-TARGET.tar.gz` and the matching `asrv-vVERSION-TARGET.sha256` for Linux and macOS on Arm64 and x86-64. The archives contain `asrv` and `LICENSE` at their root. The packaging workflow also includes the MCP skill at `skills/asrv/SKILL.md`. Linux archives use the Debian Bookworm glibc baseline. Compose uses the matching multi-architecture version of `ghcr.io/staixbwlb/agent-server`.
 
 For a release, update the workspace version, Compose default image tag, README status and [CHANGELOG.md](CHANGELOG.md) together. The Release workflow's manual dispatch rehearses packaging and OCI assembly without publishing. A matching stable version tag pushed to the canonical repository publishes the checked assets.
 
@@ -32,6 +32,8 @@ Authenticated clients can send up to 500 notes and 4 MiB per request to `POST /v
 Use `asrv push --amem-home DIR --amem-project KEY --token-file FILE` to push curated notes from a project. Install agent-mem v0.49.0 or later and put `amem` on PATH. The client checks the version and runs `amem project export KEY --format jsonl --read-only` with `AMEM_HOME=DIR`, using the [v0.49.0 export contract](https://github.com/STAIxBWLB/agent-mem/blob/v0.49.0/docs/cli.md). An incomplete export or a missing completion trailer prevents upload. The client preserves each note's authored machine, project and session, skips sessionless notes, and reports `skippedSessionless` and `withheldAmem`. It screens the notes locally and uploads them as private. An identical retry is safe and deduplicated by the server. `--dry-run` checks the export and local screening without contacting asrv. `--fail-open` defers delivery when asrv is unreachable.
 
 Use `asrv push --machine-id MACHINE --vmem-vault VAULT:DIR --token-file FILE` to screen the physical Markdown files in `DIR/notes` and send changed snapshots. `--dry-run` previews screening without network access. `--fail-open` reports a deferred push when the server cannot be reached. Run pushes explicitly or from a background scheduler. The command reads the vault and sends notes as private by default. Use `--policy-file` for local deny and PII literals. The ingest body carries the original Markdown bytes as a UTF-8 string, and its digest must match `contentSha256`. A push that sends an older revision or reuses the current revision with a different bundle receives HTTP 409 and can be retried. The server independently applies its default rules and the `denyPaths` and `piiPatterns` arrays in its data directory's `config.json`.
+
+Use `asrv setup --json` to print a stdio MCP entry, or register it with `asuite sync --tools asrv`. Configure `ASRV_ENDPOINT` and `ASRV_TOKEN_FILE` in the host environment. `asrv mcp` speaks newline-delimited MCP 2025-06-18. Remote MCP clients can send JSON-RPC POST requests to authenticated `/v1/mcp`; the endpoint uses stateless JSON responses. The tools read status, search, lineage and proposals, and can acknowledge a proposal as pulled or rejected. `asrv manifest --json` lists the available tools and their read-only flags.
 
 `asrv lineage 'vault:example:note'` uses the authenticated `GET /v1/lineage?ref=...` route. The graph follows attested edges in either direction, up to four hops and 200 nodes. JSON edges are pairs of zero-based indexes into the node list. It reports `truncated` when a traversal limit cuts off the graph and `boundary` when an edge leaves the allowed scopes.
 
@@ -122,6 +124,9 @@ When a companion was absent at capture, omit its corresponding restore copy. Sto
 - `asrv proposals list` lists a page of model-derived proposals.
 - `asrv push` screens and uploads curated amem entries and changed vmem notes.
 - `asrv rescreen` re-screens stored rows and activates the current server policy.
+- `asrv mcp` serves MCP over stdio.
+- `asrv manifest` prints the JSON tool manifest.
+- `asrv setup` prints registration instructions.
 - `asrv lineage` traces attested relationships in the server index. Use `--json` for the graph.
 - `asrv search` queries the index with lexical, semantic or hybrid ranking.
 - `asrv vmem-sync` exports revision-bound vector deltas as JSON.

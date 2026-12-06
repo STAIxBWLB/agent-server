@@ -24,5 +24,4 @@ tempfile.workspace = true
 thiserror = "2"
 tokio = { workspace = true, features = ["sync"] }
 
-[dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
