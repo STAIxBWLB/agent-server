@@ -182,7 +182,7 @@ pub(super) fn finish(
     lease: &JobLease,
     drafts: &[NewProposal],
     now: i64,
-) -> Result<()> {
+) -> Result<crate::JobFinish> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let input = input(&tx, lease, now)?;
     let completed = tx.execute(
@@ -222,5 +222,9 @@ pub(super) fn finish(
         }
     }
     tx.commit()?;
-    Ok(())
+    Ok(if completed {
+        crate::JobFinish::Completed
+    } else {
+        crate::JobFinish::LeaseLost
+    })
 }

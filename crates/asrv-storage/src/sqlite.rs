@@ -262,7 +262,7 @@ impl StorageBackend for SqliteStorageBackend {
         lease: &JobLease,
         drafts: &[NewProposal],
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<crate::JobFinish> {
         let mut db = self.lock()?;
         vmem_enrichment::finish(&mut db, lease, drafts, now)
     }
@@ -338,7 +338,7 @@ impl StorageBackend for SqliteStorageBackend {
         lease: &JobLease,
         drafts: &[NewProposal],
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<crate::JobFinish> {
         hygiene::finish(&mut *self.lock()?, lease, drafts, now)
     }
 
@@ -450,7 +450,7 @@ impl StorageBackend for SqliteStorageBackend {
         namespace: &EmbeddingNamespace<'_>,
         results: &[EmbeddingResult<'_>],
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<crate::JobFinish> {
         let mut connection = self.lock()?;
         embedding::finish(&mut connection, lease, namespace, results, now)
     }

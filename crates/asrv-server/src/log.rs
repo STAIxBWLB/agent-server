@@ -130,29 +130,50 @@ pub(crate) fn provider_fields(error: &ProviderError) -> Vec<(&'static str, Value
     fields
 }
 
+/// Carries test log capture into a spawned task; a no-op outside tests.
+#[cfg(not(test))]
+pub(crate) fn inherit<F: std::future::Future>(future: F) -> F {
+    future
+}
+
+#[cfg(test)]
+pub(crate) use capture::inherit;
+
 #[cfg(test)]
 pub(crate) mod capture {
-    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
+
+    type Lines = Arc<Mutex<Vec<String>>>;
 
     tokio::task_local! {
-        static LINES: RefCell<Vec<String>>;
+        static LINES: Lines;
     }
 
     pub(super) fn push(line: &str) -> bool {
         LINES
-            .try_with(|lines| lines.borrow_mut().push(line.to_owned()))
+            .try_with(|lines| lines.lock().unwrap().push(line.to_owned()))
             .is_ok()
     }
 
-    /// Runs `future` and returns the log lines it emitted on its own task.
+    pub(crate) fn inherit<F>(
+        future: F,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send>>
+    where
+        F: std::future::Future + Send + 'static,
+    {
+        match LINES.try_with(Arc::clone) {
+            Ok(lines) => Box::pin(LINES.scope(lines, future)),
+            Err(_) => Box::pin(future),
+        }
+    }
+
+    /// Runs `future` and returns the log lines it and the tasks it spawned through
+    /// `inherit` emitted.
     pub(crate) async fn lines<F: std::future::Future>(future: F) -> (F::Output, Vec<String>) {
-        LINES
-            .scope(RefCell::new(Vec::new()), async {
-                let output = future.await;
-                let lines = LINES.with(|lines| lines.take());
-                (output, lines)
-            })
-            .await
+        let lines = Lines::default();
+        let output = LINES.scope(Arc::clone(&lines), future).await;
+        let lines = std::mem::take(&mut *lines.lock().unwrap());
+        (output, lines)
     }
 }
 

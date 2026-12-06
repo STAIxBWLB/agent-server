@@ -1,6 +1,6 @@
 use std::{
     fs::{File, OpenOptions},
-    future::{Future, pending},
+    future::Future,
     io,
     net::SocketAddr,
     ops::{Deref, DerefMut},
@@ -88,6 +88,10 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
             return Err(ServerError::Listen);
         }
     };
+    // Report the bound port, which differs from the configured one for --port 0.
+    let port = tcp
+        .local_addr()
+        .map_or(config.address.port(), |address| address.port());
     let listener = BoundedListener {
         tcp,
         slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
@@ -98,20 +102,19 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         log::Level::Info,
         "server.start",
         &[
-            ("port", config.address.port().into()),
+            ("port", port.into()),
             ("storage", storage_driver.as_str().into()),
             ("worker", (!config.no_worker).into()),
         ],
     );
     let hygiene_status = Arc::new(RwLock::new(HygieneStatus::Disabled));
     let worker = (!config.no_worker).then(|| {
-        tokio::spawn(work_loop(
+        EmbeddedWorker::spawn(
             Arc::clone(&storage),
             config.data_dir.clone(),
             Arc::clone(&screen_policy),
             Arc::clone(&hygiene_status),
-            pending(),
-        ))
+        )
     });
     let result = axum::serve(
         listener,
@@ -130,8 +133,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
     .await
     .map_err(|_| ServerError::Listen);
     if let Some(worker) = worker {
-        worker.abort();
-        let _ = worker.await;
+        worker.stop(EMBEDDED_WORKER_GRACE).await;
     }
     // The synchronous PostgreSQL client owns a runtime and closes on a blocking thread.
     let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
@@ -145,6 +147,46 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         &[("clean", result.is_ok().into())],
     );
     result
+}
+
+/// How long `serve` waits for the embedded worker to finish its job after shutdown.
+const EMBEDDED_WORKER_GRACE: Duration = Duration::from_secs(10);
+
+/// The worker `serve` runs beside the API, stopped through the same path as `asrv worker`.
+struct EmbeddedWorker {
+    stop: tokio::sync::oneshot::Sender<()>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl EmbeddedWorker {
+    fn spawn(
+        storage: Arc<dyn StorageBackend>,
+        data_dir: PathBuf,
+        policy: Arc<RwLock<asrv_index::ScreenPolicy>>,
+        hygiene_status: Arc<RwLock<HygieneStatus>>,
+    ) -> Self {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(log::inherit(work_loop(
+            storage,
+            data_dir,
+            policy,
+            hygiene_status,
+            async move {
+                let _ = stopped.await;
+            },
+        )));
+        Self { stop, handle }
+    }
+
+    /// Signal shutdown and wait for the loop to log `worker.stop`, aborting after `grace`.
+    async fn stop(self, grace: Duration) {
+        let _ = self.stop.send(());
+        let mut handle = self.handle;
+        if tokio::time::timeout(grace, &mut handle).await.is_err() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
 }
 
 pub async fn worker(data_dir: PathBuf) -> Result<(), ServerError> {
@@ -604,8 +646,7 @@ async fn work_loop(
                     job.clone(),
                 )
                 .await
-                .err()
-                .map(|error| {
+                .map_err(|error| {
                     let provider = match &error {
                         ServerError::EmbeddingProvider(error) => Some(log::provider_fields(error)),
                         _ => None,
@@ -615,13 +656,13 @@ async fn work_loop(
             } else if job.kind == asrv_storage::VMEM_ENRICH {
                 let worker = enricher.expect("enrichment leases require a loaded enricher");
                 let result = worker.run(&storage, job.clone()).await;
-                result.err().map(enrichment_failure)
+                result.map_err(enrichment_failure)
             } else if job.kind == asrv_storage::AMEM_HYGIENE {
                 let worker = hygiene.expect("hygiene leases require a loaded provider");
                 let result = worker.run(&storage, job.clone()).await;
-                result.err().map(enrichment_failure)
+                result.map_err(enrichment_failure)
             } else {
-                Some((JobErrorClass::UnsupportedKind, None))
+                Err((JobErrorClass::UnsupportedKind, None))
             }
         })
         .await;
@@ -636,11 +677,12 @@ async fn work_loop(
                 log::emit(log::Level::Warn, "job.lease_refused", &job_fields);
                 continue;
             }
-            Some(None) => {
-                log::emit(log::Level::Info, "job.completed", &job_fields);
+            Some(Ok(finish)) => {
+                let (level, event) = finish_event(finish);
+                log::emit(level, event, &job_fields);
                 continue;
             }
-            Some(Some(failure)) => failure,
+            Some(Err(failure)) => failure,
         };
         if let Some(provider) = provider {
             let mut fields = job_fields.to_vec();
@@ -655,7 +697,8 @@ async fn work_loop(
         .await;
         let mut fields = job_fields.to_vec();
         fields.push(("class", error.as_str().into()));
-        fields.push(("terminal", error.is_terminal().into()));
+        // Whether the class alone is terminal; a retryable class can still dead-letter at max_attempts.
+        fields.push(("errorClassTerminal", error.is_terminal().into()));
         fields.push(("recorded", matches!(failed, Ok(Some(true))).into()));
         let level = if error.is_terminal() {
             log::Level::Error
@@ -665,6 +708,15 @@ async fn work_loop(
         log::emit(level, "job.failed", &fields);
     }
     log::emit(log::Level::Info, "worker.stop", &[]);
+}
+
+/// Report what storage committed, not merely that the runner returned.
+fn finish_event(finish: asrv_storage::JobFinish) -> (log::Level, &'static str) {
+    match finish {
+        asrv_storage::JobFinish::Completed => (log::Level::Info, "job.completed"),
+        asrv_storage::JobFinish::Requeued => (log::Level::Info, "job.requeued"),
+        asrv_storage::JobFinish::LeaseLost => (log::Level::Warn, "job.lease_lost"),
+    }
 }
 
 type JobFailure = (JobErrorClass, Option<Vec<(&'static str, log::Value)>>);
@@ -820,7 +872,56 @@ mod tests {
     use axum::body::to_bytes;
     use tower::ServiceExt;
 
+    use std::future::pending;
+
     use super::*;
+
+    #[test]
+    fn job_events_follow_the_committed_finish() {
+        use asrv_storage::JobFinish;
+        let names: Vec<_> = [
+            JobFinish::Completed,
+            JobFinish::Requeued,
+            JobFinish::LeaseLost,
+        ]
+        .map(|finish| finish_event(finish).1)
+        .into();
+        assert_eq!(names, ["job.completed", "job.requeued", "job.lease_lost"]);
+        assert!(matches!(
+            finish_event(JobFinish::LeaseLost).0,
+            log::Level::Warn
+        ));
+    }
+
+    #[tokio::test]
+    async fn embedded_worker_logs_stop_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StorageBackend> =
+            Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+        let ((), lines) = log::capture::lines(async {
+            let worker = EmbeddedWorker::spawn(
+                storage,
+                dir.path().to_path_buf(),
+                Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
+                Arc::new(RwLock::new(HygieneStatus::Disabled)),
+            );
+            sleep(Duration::from_millis(100)).await;
+            tokio::time::timeout(Duration::from_secs(5), worker.stop(Duration::from_secs(5)))
+                .await
+                .expect("the embedded worker stops within its grace period");
+        })
+        .await;
+        let events: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["event"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(events, ["worker.start", "worker.stop"]);
+    }
 
     #[tokio::test]
     async fn worker_logs_are_content_free_json() {
@@ -919,7 +1020,7 @@ mod tests {
             .find(|event| event["event"] == "job.failed")
             .expect("job outcome logged");
         assert_eq!(failed["class"], "enrichment_response");
-        assert_eq!(failed["terminal"], true);
+        assert_eq!(failed["errorClassTerminal"], true);
         assert_eq!(failed["recorded"], true);
         let all = lines.join("\n");
         for secret in [

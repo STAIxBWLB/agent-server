@@ -101,7 +101,7 @@ impl AmemHygiene {
         &self,
         storage: &Arc<dyn StorageBackend>,
         lease: JobLease,
-    ) -> Result<(), EnrichmentError> {
+    ) -> Result<asrv_storage::JobFinish, EnrichmentError> {
         let read = Arc::clone(storage);
         let probe = lease.clone();
         let pair = tokio::task::spawn_blocking(move || {

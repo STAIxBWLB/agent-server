@@ -61,7 +61,7 @@ pub async fn run_embed_batch(
     storage: Arc<dyn StorageBackend>,
     data_dir: PathBuf,
     lease: JobLease,
-) -> Result<(), ServerError> {
+) -> Result<asrv_storage::JobFinish, ServerError> {
     run_with_config_loader(storage, data_dir, lease, EmbeddingConfig::load).await
 }
 
@@ -70,7 +70,7 @@ async fn run_with_config_loader(
     data_dir: PathBuf,
     lease: JobLease,
     load_config: fn(&Path) -> Result<EmbeddingConfig, ProviderError>,
-) -> Result<(), ServerError> {
+) -> Result<asrv_storage::JobFinish, ServerError> {
     let read_storage = Arc::clone(&storage);
     let job_id = lease.id;
     let (candidates, provider) = tokio::task::spawn_blocking(move || {

@@ -132,12 +132,12 @@ pub(super) fn finish(
     ns: &EmbeddingNamespace<'_>,
     results: &[EmbeddingResult<'_>],
     now: i64,
-) -> Result<()> {
+) -> Result<crate::JobFinish> {
     let Some(row)=tx.query_opt(
         "SELECT s.namespace_id,s.on_prem,s.upstream_model,s.dimensions FROM stages s JOIN jobs j ON j.id=s.job_id
          WHERE j.id=$1 AND j.attempts=$2 AND j.state='leased' AND j.leased_until>$3 FOR UPDATE OF j",
         &[&lease.id,&i64::from(lease.attempt),&now],
-    )? else {return Ok(());};
+    )? else {return Ok(crate::JobFinish::LeaseLost);};
     let id: String = row.get(0);
     let on_prem: bool = row.get(1);
     let mut upstream: Option<String> = row.get(2);
@@ -239,13 +239,19 @@ pub(super) fn finish(
         "UPDATE stages SET upstream_model=$2 WHERE namespace_id=$1",
         &[&id, &upstream],
     )?;
-    tx.execute(
-        "UPDATE jobs SET state=CASE WHEN EXISTS(SELECT 1 FROM pending WHERE namespace_id=$3)
+    let state: String = tx
+        .query_one(
+            "UPDATE jobs SET state=CASE WHEN EXISTS(SELECT 1 FROM pending WHERE namespace_id=$3)
             THEN 'queued' ELSE 'completed' END,available_at=$2,leased_until=NULL,error_class=NULL,
-            max_attempts=attempts+3 WHERE id=$1",
-        &[&lease.id, &now, &id],
-    )?;
-    Ok(())
+            max_attempts=attempts+3 WHERE id=$1 RETURNING state",
+            &[&lease.id, &now, &id],
+        )?
+        .get(0);
+    Ok(if state == "queued" {
+        crate::JobFinish::Requeued
+    } else {
+        crate::JobFinish::Completed
+    })
 }
 
 pub(super) fn progress(

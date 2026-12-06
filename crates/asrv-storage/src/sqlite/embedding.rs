@@ -189,7 +189,7 @@ pub(super) fn finish(
     namespace: &EmbeddingNamespace<'_>,
     results: &[EmbeddingResult<'_>],
     now: i64,
-) -> Result<()> {
+) -> Result<crate::JobFinish> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let stage: Option<(String, bool, Option<String>)> = tx
         .query_row(
@@ -201,7 +201,7 @@ pub(super) fn finish(
         )
         .optional()?;
     let Some((id, on_prem, mut pinned_upstream)) = stage else {
-        return Ok(());
+        return Ok(crate::JobFinish::LeaseLost);
     };
     if id != namespace.id() {
         return Err(io::Error::other("embedding provider namespace changed").into());
@@ -341,7 +341,11 @@ pub(super) fn finish(
         ],
     )?;
     tx.commit()?;
-    Ok(())
+    Ok(if remaining {
+        crate::JobFinish::Requeued
+    } else {
+        crate::JobFinish::Completed
+    })
 }
 
 fn has_uncovered(db: &Connection, id: &str, on_prem: bool) -> rusqlite::Result<bool> {

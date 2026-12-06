@@ -320,7 +320,7 @@ pub(super) fn finish(
     lease: &JobLease,
     drafts: &[NewProposal],
     now: i64,
-) -> Result<()> {
+) -> Result<crate::JobFinish> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(pair) = input(&tx, lease, now)? {
         for draft in drafts {
@@ -339,11 +339,15 @@ pub(super) fn finish(
             super::proposals::insert_in_transaction(&tx, draft)?;
         }
     }
-    tx.execute(
+    let completed = tx.execute(
         "UPDATE jobs SET state='completed', leased_until=NULL, error_class=NULL, enrichment_error_class=NULL
          WHERE id=?1 AND attempts=?2 AND state='leased' AND leased_until>?3 AND kind=?4",
         params![lease.id,lease.attempt,now,AMEM_HYGIENE],
-    )?;
+    )? == 1;
     tx.commit()?;
-    Ok(())
+    Ok(if completed {
+        crate::JobFinish::Completed
+    } else {
+        crate::JobFinish::LeaseLost
+    })
 }
