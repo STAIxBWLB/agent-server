@@ -460,12 +460,15 @@ async fn work_loop(
         };
         if let Some(slow) = slow.filter(|slow| *slow > JOB_LEASE) {
             let (held, lease) = (Arc::clone(&storage), job.clone());
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(now) = crate::unix_seconds() {
-                    let _ = held.extend_job_lease(&lease, now, slow);
-                }
+            // A job whose longer lease was not granted is left to expire and retry, not run on 30s.
+            let extended = tokio::task::spawn_blocking(move || {
+                let now = crate::unix_seconds().ok()?;
+                held.extend_job_lease(&lease, now, slow).ok()
             })
             .await;
+            if !matches!(extended, Ok(Some(true))) {
+                continue;
+            }
         }
         let _dispatch_guard = policy.read().await;
         let error = if job.kind == EMBED_BATCH {
