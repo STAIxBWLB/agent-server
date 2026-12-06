@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "asrv-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "asrv-index",
  "asrv-server",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "asrv-index"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hex",
  "icu_normalizer",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "asrv-providers"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "asrv-index",
  "asrv-storage",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "asrv-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "asrv-index",
  "asrv-providers",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "asrv-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "asrv-index",
  "native-tls",
