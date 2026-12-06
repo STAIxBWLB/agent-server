@@ -12,6 +12,7 @@ use r2d2_postgres::PostgresConnectionManager;
 
 use crate::*;
 
+mod cjk;
 mod embedding;
 mod enrichment;
 pub(crate) mod import;
@@ -29,6 +30,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("postgres/advanced.sql"),
     include_str!("postgres/vault.sql"),
     include_str!("postgres/nullable_deltas.sql"),
+    include_str!("postgres/cjk.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -159,6 +161,9 @@ fn initialize_schema(client: &mut Client, schema: &str) -> Result<()> {
     tx.batch_execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")?;
     for (index, migration) in MIGRATIONS.iter().enumerate().skip(version as usize) {
         tx.batch_execute(migration)?;
+        if index == 4 {
+            cjk::backfill(&mut tx)?;
+        }
         tx.execute(&format!("DELETE FROM \"{schema}\".schema_version"), &[])?;
         tx.execute(
             &format!("INSERT INTO \"{schema}\".schema_version VALUES ($1)"),
@@ -719,5 +724,52 @@ mod tests {
         ));
         assert!(err.to_string().contains("Upgrade asrv"));
         assert_eq!(db.ping().unwrap(), 999);
+    }
+    #[test]
+    fn cjk_migration_backfills_existing_rows_from_the_lexical_prefix() {
+        let Ok(url) = std::env::var("ASRV_TEST_PG_URL") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(dir.path().as_os_str().as_encoded_bytes())
+        );
+        let schema = format!("asrv_test_{}", &hash[..24]);
+        let storage = PostgresStorageBackend::connect(&url, &schema).unwrap();
+        let key = ItemKey {
+            scope: ItemScope::Vmem,
+            scope_id: "vault".into(),
+            item_id: "prior".into(),
+        };
+        storage
+            .upsert_items(&[IndexItem {
+                key: &key,
+                machine_id: "fixture",
+                session_id: None,
+                content_sha256: &"a".repeat(64),
+                body: &format!("사업단은 {} 가가나", "x".repeat(64 * 1024)),
+                privacy_tier: PrivacyTier::Standard,
+            }])
+            .unwrap();
+        storage.client().unwrap().batch_execute(
+            "ALTER TABLE items DROP COLUMN cjk_document, DROP COLUMN cjk_text, DROP COLUMN cjk_exact;
+             UPDATE schema_version SET version=4",
+        ).unwrap();
+        drop(storage);
+        let migrated = PostgresStorageBackend::connect(&url, &schema).unwrap();
+        let hits = migrated
+            .lexical_search("사업단", SearchFilter::default(), 10)
+            .unwrap();
+        assert_eq!(
+            hits.into_iter().map(|hit| hit.key).collect::<Vec<_>>(),
+            [key]
+        );
+        assert!(
+            migrated
+                .lexical_search("가가나", SearchFilter::default(), 10)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

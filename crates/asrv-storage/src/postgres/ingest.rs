@@ -87,14 +87,16 @@ pub(crate) fn lexical_document(body: &str) -> String {
 fn save(tx: &mut Transaction<'_>, item: &IndexItem<'_>, at: Option<&str>) -> Result<i64> {
     let key = item.key;
     let document = lexical_document(item.body);
+    let cjk = cjk::document(&document);
     Ok(tx.query_one(
-        "INSERT INTO items(kind,scope_id,item_id,machine_id,session_id,authored_at,content_sha256,privacy_tier,body,document)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_tsvector('simple',$10))
+        "INSERT INTO items(kind,scope_id,item_id,machine_id,session_id,authored_at,content_sha256,privacy_tier,body,document,cjk_document,cjk_text,cjk_exact)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_tsvector('simple',$10),strip(to_tsvector('simple',$11)),$12,$13)
          ON CONFLICT(kind,scope_id,item_id) DO UPDATE SET
            machine_id=excluded.machine_id,content_sha256=excluded.content_sha256,privacy_tier=excluded.privacy_tier,
-           body=excluded.body,document=excluded.document RETURNING id",
+           body=excluded.body,document=excluded.document,cjk_document=excluded.cjk_document,
+           cjk_text=excluded.cjk_text,cjk_exact=excluded.cjk_exact RETURNING id",
         &[&kind(key.scope),&key.scope_id,&key.item_id,&item.machine_id,&item.session_id,&at,
-          &item.content_sha256,&tier(item.privacy_tier),&item.body.as_bytes(),&document],
+          &item.content_sha256,&tier(item.privacy_tier),&item.body.as_bytes(),&document,&cjk.grams,&cjk.text,&cjk.exact],
     )?.get(0))
 }
 

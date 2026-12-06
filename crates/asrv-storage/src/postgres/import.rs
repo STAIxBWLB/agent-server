@@ -53,8 +53,16 @@ impl Import<'_, '_> {
             args[4].push_str("::real[]::vector");
         }
         if name == "items" {
-            cols.push_str(",document");
-            args.push("to_tsvector('simple',$12)".into());
+            cols.push_str(",document,cjk_document,cjk_text,cjk_exact");
+            args.extend(
+                [
+                    "to_tsvector('simple',$12)",
+                    "strip(to_tsvector('simple',$13))",
+                    "$14",
+                    "$15",
+                ]
+                .map(str::to_owned),
+            );
         }
         let clause = if table.identity {
             " OVERRIDING SYSTEM VALUE"
@@ -81,7 +89,9 @@ impl Import<'_, '_> {
                 return Err(MigrationError::Copy(name));
             };
             let text = std::str::from_utf8(body).map_err(|_| MigrationError::Copy(name))?;
-            values.push(Cell::Text(lexical_document(text)));
+            let prefix = lexical_document(text);
+            let cjk = super::cjk::document(&prefix);
+            values.extend([prefix, cjk.grams, cjk.text, cjk.exact].map(Cell::Text));
         }
         let args = values
             .into_iter()

@@ -92,6 +92,12 @@ pub(super) fn lexical(
     filter: SearchFilter<'_>,
     limit: usize,
 ) -> Result<Vec<SearchHit>> {
+    if !query.is_ascii() && limit != 0 {
+        let terms = asrv_index::cjk::split_terms(query);
+        if !terms.runs.is_empty() {
+            return lexical_cjk(db, &terms, filter, limit);
+        }
+    }
     let words: Vec<_> = query.split_whitespace().collect();
     if words.is_empty() || limit == 0 {
         return Ok(Vec::new());
@@ -110,6 +116,41 @@ pub(super) fn lexical(
                 (i.kind='amem' AND i.scope_id=$3) OR (i.kind='vmem' AND i.scope_id=$4))
          ORDER BY score DESC,i.kind COLLATE \"C\",i.scope_id COLLATE \"C\",i.item_id COLLATE \"C\" LIMIT $5",
         &[&words,&filter.scope.map(kind),&filter.project_id,&filter.vault_id,&i64::try_from(limit).unwrap_or(i64::MAX)],
+    )?)
+}
+
+fn lexical_cjk(
+    db: &mut Client,
+    terms: &asrv_index::cjk::SearchTerms,
+    filter: SearchFilter<'_>,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
+    let grams = cjk::distinct_grams(terms.runs.iter().map(String::as_str)).join(" & ");
+    hits(db.query(
+        "WITH latin_terms AS (
+            SELECT phraseto_tsquery('simple',word) AS q FROM unnest($1::text[]) AS word
+         ), query AS (
+            SELECT string_agg('(' || q::text || ')', ' & ')::tsquery AS latin,
+                   to_tsquery('simple',$6) AS grams
+            FROM latin_terms WHERE numnode(q)>0
+         )
+         SELECT i.kind,i.scope_id,i.item_id,i.content_sha256,
+                ts_rank(i.cjk_document,q.grams)::float8 AS score
+         FROM items i CROSS JOIN query q
+         WHERE i.cjk_document @@ q.grams
+           AND (q.latin IS NULL OR i.document @@ q.latin)
+           AND NOT EXISTS (
+               SELECT FROM unnest($7::text[]) AS run WHERE strpos(i.cjk_text COLLATE \"C\",run)=0
+           )
+           AND ($2::text IS NULL OR i.kind=$2)
+           AND (($3::text IS NULL AND $4::text IS NULL) OR
+                (i.kind='amem' AND i.scope_id=$3) OR (i.kind='vmem' AND i.scope_id=$4))
+         ORDER BY NOT EXISTS (
+             SELECT FROM unnest($7::text[]) AS run
+             WHERE strpos(i.cjk_exact COLLATE \"C\",' ' || run || ' ')=0
+         ) DESC,score DESC,i.kind COLLATE \"C\",i.scope_id COLLATE \"C\",i.item_id COLLATE \"C\" LIMIT $5",
+        &[&terms.tokens,&filter.scope.map(kind),&filter.project_id,&filter.vault_id,
+          &i64::try_from(limit).unwrap_or(i64::MAX),&grams,&terms.runs],
     )?)
 }
 

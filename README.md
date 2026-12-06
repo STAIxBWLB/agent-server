@@ -25,7 +25,7 @@ Configure named OpenAI-compatible embedding providers in the data directory's `c
 
 With the server worker running, use `asrv index rebuild --provider NAME` to queue a staging rebuild for a namespace other than the active one. Run `asrv index switch --namespace ID --confirm` once the worker has processed all current revisions and stored at least one current vector. Rebuild and switch reports include written, failed and skipped counts and the observed upstream model. Individual inputs the provider rejects are recorded as failed and omitted from vector coverage. Queue another rebuild after correcting a provider issue to retry those failed inputs. The worker records off-prem skips for private and PII content without reading credentials for those items.
 
-The PostgreSQL storage core indexes a UTF-8 prefix of up to 64 KiB per item for lexical search. It retains the full body for embedding and rescreening.
+PostgreSQL indexes the first 64 KiB of each item at a UTF-8 character boundary for both Latin and CJK lexical search. SQLite searches the full body, so a match occurring only beyond that prefix can appear on SQLite alone. PostgreSQL retains the full body for embedding and rescreening.
 
 ## Vault ingest and search
 

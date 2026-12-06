@@ -60,7 +60,7 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
                 revision: 1,
                 fingerprint: [7; 32],
                 items: &[
-                    item(&note, "사업단 archive"),
+                    item(&note, "사업단은 archive"),
                     item(&forgotten, "old evidence"),
                 ],
                 manifest: None,
@@ -251,7 +251,7 @@ fn copies_canonical_rows_and_matches_read_apis() {
         sqlite.vmem_hashes("vault").unwrap(),
         postgres.vmem_hashes("vault").unwrap()
     );
-    for phrase in ["archive", "사업단"] {
+    for phrase in ["archive", "사업단", "사업단 archive"] {
         let keys = |db: &dyn StorageBackend| {
             db.lexical_search(phrase, SearchFilter::default(), 10)
                 .unwrap()
