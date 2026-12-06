@@ -83,6 +83,13 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         tokio::task::spawn_blocking(move || crate::storage_config::open(&data_dir))
             .await
             .map_err(|_| ServerError::Storage)??;
+    let normalized = Arc::clone(&storage);
+    let normalized =
+        tokio::task::spawn_blocking(move || normalized.normalize_retry_budgets()).await;
+    if !matches!(normalized, Ok(Ok(_))) {
+        let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
+        return Err(ServerError::Storage);
+    }
     let tcp = match TcpListener::bind(config.address).await {
         Ok(tcp) => tcp,
         Err(_) => {
@@ -433,20 +440,13 @@ async fn work_loop(
             Err(_) => (None, HygieneStatus::ScanFailed),
         };
         hygiene_status.write().await.update(status);
-        let lease = [
-            enricher.as_ref().map(|worker| worker.job_lease()),
-            hygiene.as_ref().map(|worker| worker.job_lease()),
-        ]
-        .into_iter()
-        .flatten()
-        .fold(JOB_LEASE, Duration::max);
         let allow_hygiene = hygiene.is_some();
         let allow_vmem = enricher.is_some();
         let Ok(Some(job)) = tokio::task::spawn_blocking(move || {
             read_storage
                 .lease_configured_job(
                     crate::unix_seconds().ok()?,
-                    lease,
+                    JOB_LEASE,
                     allow_vmem,
                     allow_hygiene,
                 )
@@ -457,6 +457,26 @@ async fn work_loop(
         else {
             continue;
         };
+        // Only LLM-backed jobs wait on a slow provider, so only they get its longer lease.
+        let slow = if job.kind == asrv_storage::VMEM_ENRICH {
+            enricher.as_ref().map(|worker| worker.job_lease())
+        } else if job.kind == asrv_storage::AMEM_HYGIENE {
+            hygiene.as_ref().map(|worker| worker.job_lease())
+        } else {
+            None
+        };
+        if let Some(slow) = slow.filter(|slow| *slow > JOB_LEASE) {
+            let (held, lease) = (Arc::clone(&storage), job.clone());
+            // A job whose longer lease was not granted is left to expire and retry, not run on 30s.
+            let extended = tokio::task::spawn_blocking(move || {
+                let now = crate::unix_seconds().ok()?;
+                held.extend_job_lease(&lease, now, slow).ok()
+            })
+            .await;
+            if !matches!(extended, Ok(Some(true))) {
+                continue;
+            }
+        }
         let _dispatch_guard = policy.read().await;
         let error = if job.kind == EMBED_BATCH {
             match crate::embed_worker::run_embed_batch(

@@ -603,6 +603,37 @@ impl StorageBackend for SqliteStorageBackend {
         Ok(lease)
     }
 
+    fn normalize_retry_budgets(&self) -> Result<u64> {
+        // Rows from older versions may exceed the enrichment ceiling or lack an error class.
+        let changed = self.lock()?.execute(
+            "UPDATE jobs SET max_attempts = max(attempts, min(max_attempts, ?1)),
+                error_class = CASE WHEN state <> 'leased' AND error_class IS NULL
+                        AND enrichment_error_class IS NULL AND (state = 'dead_letter' OR attempts >= ?1)
+                    THEN 'transient' ELSE error_class END,
+                state = CASE WHEN state IN ('queued', 'failed') AND attempts >= ?1
+                    THEN 'dead_letter' ELSE state END
+             WHERE kind IN (?2, ?3) AND ((max_attempts > ?1 AND attempts < ?1)
+                OR (max_attempts > attempts AND attempts >= ?1)
+                OR (state IN ('queued', 'failed') AND attempts >= ?1)
+                OR (state = 'dead_letter' AND error_class IS NULL AND enrichment_error_class IS NULL))",
+            params![
+                crate::MAX_TOTAL_ATTEMPTS,
+                crate::VMEM_ENRICH,
+                crate::AMEM_HYGIENE
+            ],
+        )?;
+        Ok(changed as u64)
+    }
+
+    fn extend_job_lease(&self, lease: &JobLease, now: i64, lease_for: Duration) -> Result<bool> {
+        let until = now.saturating_add(i64::try_from(lease_for.as_secs())?);
+        Ok(self.lock()?.execute(
+            "UPDATE jobs SET leased_until = max(leased_until, ?4)
+             WHERE id = ?1 AND attempts = ?2 AND state = 'leased' AND leased_until > ?3",
+            params![lease.id, lease.attempt, now, until],
+        )? == 1)
+    }
+
     fn complete_job(&self, lease: &JobLease, now: i64) -> Result<bool> {
         Ok(self.lock()?.execute(
             "UPDATE jobs SET state = 'completed', leased_until = NULL, error_class = NULL

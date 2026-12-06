@@ -259,6 +259,11 @@ pub trait StorageBackend: Send + Sync {
         allow_vmem: bool,
         allow_hygiene: bool,
     ) -> Result<Option<JobLease>>;
+    /// Clamp enrichment and hygiene retry budgets persisted by older versions to the total
+    /// attempt ceiling. Run once at server start; returns the number of rows changed.
+    fn normalize_retry_budgets(&self) -> Result<u64>;
+    /// Lengthen a held lease, never shorten it. Return false if it has expired or been superseded.
+    fn extend_job_lease(&self, lease: &JobLease, now: i64, lease_for: Duration) -> Result<bool>;
     /// Return false if this lease has expired or been superseded.
     fn complete_job(&self, lease: &JobLease, now: i64) -> Result<bool>;
     /// Return false if this lease has expired or been superseded.

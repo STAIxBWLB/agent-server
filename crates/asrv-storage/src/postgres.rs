@@ -627,6 +627,14 @@ impl StorageBackend for PostgresStorageBackend {
         )
     }
 
+    fn normalize_retry_budgets(&self) -> Result<u64> {
+        jobs::normalize(&mut *self.client()?)
+    }
+
+    fn extend_job_lease(&self, lease: &JobLease, now: i64, lease_for: Duration) -> Result<bool> {
+        jobs::extend(&mut *self.client()?, lease, now, lease_for)
+    }
+
     fn complete_job(&self, lease: &JobLease, now: i64) -> Result<bool> {
         jobs::complete(&mut *self.client()?, lease, now)
     }
