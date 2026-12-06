@@ -22,6 +22,7 @@ pub(super) fn lease(
     duration: Duration,
     allow_vmem: bool,
     allow_hygiene: bool,
+    allow_distill: bool,
 ) -> Result<Option<JobLease>> {
     let seconds = i64::try_from(duration.as_secs())?;
     if seconds == 0 || duration.subsec_nanos() != 0 {
@@ -44,14 +45,14 @@ pub(super) fn lease(
     let row = tx.query_opt(
         "WITH next AS (
             SELECT id FROM jobs WHERE state IN ('queued','failed') AND available_at<=$1
-            AND ($3 OR kind<>'vmem_enrich') AND ($4 OR kind<>'amem_hygiene')
+            AND ($3 OR kind<>'vmem_enrich') AND ($4 OR kind<>'amem_hygiene') AND ($5 OR kind<>'distill_session')
             ORDER BY CASE WHEN kind='embed_batch' THEN 0
                           WHEN kind='vmem_enrich' AND attempts>0 THEN 2 ELSE 1 END,available_at,id
             LIMIT 1 FOR UPDATE SKIP LOCKED
          )
          UPDATE jobs j SET state='leased',attempts=attempts+1,leased_until=$2
          FROM next WHERE j.id=next.id RETURNING j.id,j.kind,j.attempts",
-        &[&now, &expires, &allow_vmem, &allow_hygiene],
+        &[&now, &expires, &allow_vmem, &allow_hygiene, &allow_distill],
     )?;
     tx.commit()?;
     row.map(|r| {
@@ -79,7 +80,7 @@ pub(super) fn normalize(client: &mut Client) -> Result<u64> {
     tx.query_one("SELECT singleton FROM index_writer FOR UPDATE", &[])?;
     let changed = tx.execute(
         "WITH stale AS (
-            SELECT id FROM jobs WHERE kind IN ('vmem_enrich','amem_hygiene')
+            SELECT id FROM jobs WHERE kind IN ('vmem_enrich','amem_hygiene','distill_session')
               AND ((max_attempts>$1 AND attempts<$1)
                 OR (max_attempts>attempts AND attempts>=$1)
                 OR (state IN ('queued','failed') AND attempts>=$1)
@@ -156,11 +157,11 @@ pub(super) fn retry(client: &mut Client, id: i64, now: i64) -> Result<crate::Job
     let ceiling = i64::from(crate::MAX_TOTAL_ATTEMPTS);
     let changed = client.execute(
         "UPDATE jobs SET state='queued', available_at=$2,
-            max_attempts=CASE WHEN kind IN ('vmem_enrich','amem_hygiene')
+            max_attempts=CASE WHEN kind IN ('vmem_enrich','amem_hygiene','distill_session')
                 THEN LEAST(attempts+$3,$4) ELSE attempts+$3 END,
             error_class=NULL
          WHERE id=$1 AND state='dead_letter'
-           AND (kind NOT IN ('vmem_enrich','amem_hygiene') OR attempts<$4)",
+           AND (kind NOT IN ('vmem_enrich','amem_hygiene','distill_session') OR attempts<$4)",
         &[&id, &now, &i64::from(crate::RETRY_ATTEMPTS), &ceiling],
     )?;
     if changed == 1 {

@@ -1,3 +1,6 @@
+#[path = "push/capture.rs"]
+mod capture;
+
 #[path = "push/amem.rs"]
 pub(super) mod amem;
 
@@ -39,6 +42,9 @@ pub struct PushCommand {
     amem_home: Option<std::path::PathBuf>,
     #[arg(long, value_name = "KEY", requires = "amem_home")]
     amem_project: Option<String>,
+    /// Push only one opted-in finished session from the current amem project.
+    #[arg(long, value_name = "HASH", requires_all = ["amem_home", "amem_project"], conflicts_with_all = ["amem_reconcile", "vmem_vault"])]
+    capture_session: Option<String>,
     /// Withdraw entries absent from this machine's complete amem project export.
     #[arg(long, requires_all = ["amem_home", "amem_project", "machine_id"])]
     amem_reconcile: bool,
@@ -151,6 +157,53 @@ fn snapshot(
     Ok(items)
 }
 
+async fn push_capture(
+    cli: &Cli,
+    cmd: &PushCommand,
+    session: &str,
+    policy: &ScreenPolicy,
+    client: Option<&ApiClient>,
+) -> Result<(), Failure> {
+    let (export, withheld) = capture::snapshot(
+        cmd.amem_home.as_deref().expect("clap requires --amem-home"),
+        cmd.amem_project
+            .as_deref()
+            .expect("clap requires --amem-project"),
+        session,
+        cmd.machine_id.as_deref(),
+        policy,
+    )?;
+    let candidates = export.as_ref().map_or(0, |export| export.rows.len());
+    let mut receipt = serde_json::json!({"uploaded": 0, "deduped": 0, "withheld": 0});
+    let mut deferred = false;
+    if let (Some(export), Some(client)) = (export, client) {
+        let bytes = serde_json::to_vec(&export).map_err(|_| failed("invalid capture bundle"))?;
+        if bytes.len() > asrv_storage::MAX_CAPTURE_BYTES + 1024 {
+            return Err(failed("capture bundle exceeds the upload bound"));
+        }
+        let url = client.url("/v1/ingest/amem/capture")?;
+        match client.post(url, bytes).await {
+            Ok(result) => receipt = result,
+            Err(ApiError::Unreachable) if cmd.fail_open => deferred = true,
+            Err(error) => return Err(push_failure(error)),
+        }
+    }
+    receipt["withheldCapture"] = serde_json::json!(withheld);
+    receipt["candidates"] = serde_json::json!(candidates);
+    receipt["dryRun"] = serde_json::json!(cmd.dry_run);
+    receipt["deferred"] = serde_json::json!(deferred);
+    output(
+        cli,
+        "Finished-session capture",
+        &receipt,
+        &[
+            ("Candidates", candidates.to_string()),
+            ("Uploaded", receipt["uploaded"].to_string()),
+            ("Withheld locally", withheld.to_string()),
+        ],
+    )
+}
+
 pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
     if cmd.machine_id.as_deref().is_some_and(|id| !valid_id(id)) {
         return Err(failed("machine ID is invalid"));
@@ -168,6 +221,10 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
     } else {
         Some(ApiClient::new(&cmd.connection)?)
     };
+
+    if let Some(session) = &cmd.capture_session {
+        return push_capture(cli, cmd, session, &policy, client.as_ref()).await;
+    }
     let mut counts = IngestCounts::default();
     let mut deferred = false;
     let mut candidates = 0;

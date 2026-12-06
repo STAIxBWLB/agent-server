@@ -1,0 +1,67 @@
+use super::*;
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn capture_ingest_authenticates_and_queues_exactly_once() {
+    let fixture =
+        include_bytes!("../../../asrv-cli/tests/fixtures/agent-mem-v0.52.0-capture.jsonl");
+    let (bundle, withheld) =
+        crate::ingest::capture::parse_export(fixture, "example.test/team/repo", "1234567890abcdef")
+            .unwrap();
+    let bundle = bundle.unwrap();
+    assert_eq!(withheld, 0);
+    let dir = tempfile::tempdir().unwrap();
+    let owner = crate::create_token(dir.path(), None)
+        .unwrap()
+        .token
+        .unwrap();
+    let other = crate::rotate_token(dir.path(), "other", Some("other"), None)
+        .unwrap()
+        .token
+        .unwrap();
+    let storage: Arc<dyn StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    let app = router(AppState {
+        data_dir: dir.path().to_owned(),
+        load_embedding_config: asrv_providers::EmbeddingConfig::load,
+        screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
+        storage: Arc::clone(&storage),
+        access: None,
+        started: Instant::now(),
+        hygiene_status: Default::default(),
+        storage_driver: Default::default(),
+    });
+    let send = |token: String, body: serde_json::Value| {
+        app.clone().oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/ingest/amem/capture")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let payload = serde_json::to_value(&bundle).unwrap();
+    assert_eq!(
+        send(other, payload.clone()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut invalid = payload.clone();
+    invalid["rows"][0]["excerpt"] = "invalid digest".into();
+    assert_eq!(
+        send(owner.clone(), invalid).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(storage.stats().unwrap().jobs.queued, 0);
+    for expected in [2, 0] {
+        let response = send(owner.clone(), payload.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(receipt["uploaded"], expected);
+    }
+    assert_eq!(storage.stats().unwrap().jobs.queued, 1);
+}

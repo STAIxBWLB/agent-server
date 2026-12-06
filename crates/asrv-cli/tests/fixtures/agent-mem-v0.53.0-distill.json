@@ -1,0 +1,46 @@
+{
+  "tag": "v0.53.0",
+  "project": "example.test/team/repo",
+  "wire": {
+    "proposalId": "fixture-distill",
+    "kind": "note",
+    "origin": "model-derived",
+    "privacyTier": "private",
+    "text": "Contract\n\nKeep fixture state local.",
+    "producer": {
+      "provider": "fixture",
+      "model": "fixture-model",
+      "version": "1",
+      "promptSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "createdAt": "2026-01-03T00:00:00.000Z"
+    },
+    "sourceRefs": [
+      {
+        "kind": "capture",
+        "id": "a9fe1d85f03fa3a28a165b75d3ec9458d816aef41534f5239a99e736543f0d62",
+        "sha256": "8df031738b41a504e65ce5cf31199296b3905b1f39197f3d140a00927b6503e8"
+      },
+      {
+        "kind": "capture",
+        "id": "7d5bf62a2715f251c611b026c030e92c95698fdaf3cec1fe05f861d8afe4fbfb",
+        "sha256": "ebbd3e78c014201fb637581cba88ab29ee00d1697d795f4ef82428f059a269a5"
+      }
+    ],
+    "targets": []
+  },
+  "receipt": {
+    "imported": 1,
+    "duplicate": 0,
+    "withheld": 0,
+    "refused": {
+      "invalid": 0,
+      "target-unavailable": 0,
+      "target-stale": 0,
+      "private-replacement-target": 0,
+      "shared-replacement-target": 0,
+      "pii-tier": 0,
+      "unknown-tier": 0,
+      "queue-full": 0
+    }
+  }
+}
