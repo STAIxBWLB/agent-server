@@ -121,6 +121,7 @@ async fn deleted_notes_leave_search_vectors_proposals_and_provider_work() {
     );
     let proposal_id = storage
         .insert_proposal(&NewProposal {
+            privacy_tier: None,
             target: ProposalTarget::Vmem,
             scope: "vault".into(),
             kind: ProposalKind::Summary,

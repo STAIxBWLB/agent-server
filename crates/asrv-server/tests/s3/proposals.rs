@@ -33,6 +33,7 @@ async fn call(
 
 fn vmem_proposal(hash: &str) -> NewProposal {
     NewProposal {
+        privacy_tier: None,
         target: ProposalTarget::Vmem,
         scope: "vault".into(),
         kind: ProposalKind::Summary,

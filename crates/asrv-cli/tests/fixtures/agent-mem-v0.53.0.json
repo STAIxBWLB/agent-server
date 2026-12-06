@@ -1,0 +1,218 @@
+{
+  "tag": "v0.53.0",
+  "commit": "b093d08afdf657eb8d50e957176052734aeb416b",
+  "scope": "fixture",
+  "entries": [
+    {
+      "authored": {
+        "schema": "agent-hub.memory/v1",
+        "op": "note",
+        "at": "2026-01-01T00:00:00.000Z",
+        "machine": "fixture",
+        "session": "fixture",
+        "project": "fixture",
+        "scope": "project",
+        "tier": "short",
+        "kind": "decision",
+        "peer": "fixture",
+        "text": "Evidence 1",
+        "about": [],
+        "source": "hub",
+        "id": "5231a2e2b1a1487c4608f156a3225843",
+        "entryId": "5231a2e2b1a1487c4608f156a3225843",
+        "machineId": "fixture",
+        "contentHash": "f747e308807386b03d58a35efc5c4fafb00bfe4872e3c6a635c7d17c96d654bc"
+      },
+      "show": {
+        "id": "5231a2e2b1a1487c4608f156a3225843",
+        "found": true,
+        "revision": "ad04280d7f73fc4c735f79ef45514df509eff9ea5d11ca60c02f2bf199708ba9",
+        "view": {
+          "id": "5231a2e2b1a1487c4608f156a3225843",
+          "at": "2026-01-01T00:00:00.000Z",
+          "machine": "fixture",
+          "project": "fixture",
+          "scope": "project",
+          "tier": "short",
+          "kind": "decision",
+          "peer": "fixture",
+          "text": "Evidence 1",
+          "about": [],
+          "source": "hub",
+          "title": null,
+          "task": null,
+          "supersededBy": null,
+          "supersedes": [],
+          "promotedFrom": null,
+          "expiresAt": null,
+          "local": true
+        }
+      },
+      "ref": {
+        "kind": "amem",
+        "id": "5231a2e2b1a1487c4608f156a3225843",
+        "sha256": "5231a2e2b1a1487c4608f156a322584391da3ce1303e0cc895af8a3f806d82f2"
+      },
+      "at": "2026-01-01T00:00:00.000Z"
+    },
+    {
+      "authored": {
+        "schema": "agent-hub.memory/v1",
+        "op": "note",
+        "at": "2026-01-02T00:00:00.000Z",
+        "machine": "fixture",
+        "session": "fixture",
+        "project": "fixture",
+        "scope": "project",
+        "tier": "short",
+        "kind": "decision",
+        "peer": "fixture",
+        "text": "Evidence 2",
+        "about": [],
+        "source": "hub",
+        "id": "055e3fbb10f78642f0c6f39d3562b9f1",
+        "entryId": "055e3fbb10f78642f0c6f39d3562b9f1",
+        "machineId": "fixture",
+        "contentHash": "8e6438c9cd166c6660eef9de4ffec44eb6ef2b338003362ca44f4748a17562f9"
+      },
+      "show": {
+        "id": "055e3fbb10f78642f0c6f39d3562b9f1",
+        "found": true,
+        "revision": "b1f1f020c313c17f7e70610c66ee40586c3bf96213d10df951cf13c8c3f545e0",
+        "view": {
+          "id": "055e3fbb10f78642f0c6f39d3562b9f1",
+          "at": "2026-01-02T00:00:00.000Z",
+          "machine": "fixture",
+          "project": "fixture",
+          "scope": "project",
+          "tier": "short",
+          "kind": "decision",
+          "peer": "fixture",
+          "text": "Evidence 2",
+          "about": [],
+          "source": "hub",
+          "title": null,
+          "task": null,
+          "supersededBy": null,
+          "supersedes": [],
+          "promotedFrom": null,
+          "expiresAt": null,
+          "local": true
+        }
+      },
+      "ref": {
+        "kind": "amem",
+        "id": "055e3fbb10f78642f0c6f39d3562b9f1",
+        "sha256": "055e3fbb10f78642f0c6f39d3562b9f1283c35cdc4bf5d63ba728c4f762331e4"
+      },
+      "at": "2026-01-02T00:00:00.000Z"
+    }
+  ],
+  "evidence": "The two entries disagree.",
+  "publicRow": {
+    "proposalId": "fixture-public",
+    "kind": "contradicts",
+    "origin": "model-derived",
+    "producer": {
+      "provider": "fixture",
+      "model": "fixture",
+      "version": "1",
+      "promptSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "createdAt": "2026-01-03T00:00:00.000Z"
+    },
+    "sourceRefs": [
+      {
+        "kind": "amem",
+        "id": "5231a2e2b1a1487c4608f156a3225843",
+        "sha256": "5231a2e2b1a1487c4608f156a322584391da3ce1303e0cc895af8a3f806d82f2"
+      },
+      {
+        "kind": "amem",
+        "id": "055e3fbb10f78642f0c6f39d3562b9f1",
+        "sha256": "055e3fbb10f78642f0c6f39d3562b9f1283c35cdc4bf5d63ba728c4f762331e4"
+      }
+    ],
+    "targets": [
+      {
+        "id": "5231a2e2b1a1487c4608f156a3225843",
+        "revision": "ad04280d7f73fc4c735f79ef45514df509eff9ea5d11ca60c02f2bf199708ba9"
+      },
+      {
+        "id": "055e3fbb10f78642f0c6f39d3562b9f1",
+        "revision": "b1f1f020c313c17f7e70610c66ee40586c3bf96213d10df951cf13c8c3f545e0"
+      }
+    ],
+    "privacyTier": "public",
+    "text": "The two entries disagree.\n5231a2e2b1a1487c4608f156a3225843 (2026-01-01T00:00:00.000Z)\n055e3fbb10f78642f0c6f39d3562b9f1 (2026-01-02T00:00:00.000Z)"
+  },
+  "privateRow": {
+    "proposalId": "fixture-private",
+    "kind": "consolidate",
+    "origin": "model-derived",
+    "producer": {
+      "provider": "fixture",
+      "model": "fixture",
+      "version": "1",
+      "promptSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "createdAt": "2026-01-03T00:00:00.000Z"
+    },
+    "sourceRefs": [
+      {
+        "kind": "amem",
+        "id": "5231a2e2b1a1487c4608f156a3225843",
+        "sha256": "5231a2e2b1a1487c4608f156a322584391da3ce1303e0cc895af8a3f806d82f2"
+      },
+      {
+        "kind": "amem",
+        "id": "055e3fbb10f78642f0c6f39d3562b9f1",
+        "sha256": "055e3fbb10f78642f0c6f39d3562b9f1283c35cdc4bf5d63ba728c4f762331e4"
+      }
+    ],
+    "targets": [
+      {
+        "id": "5231a2e2b1a1487c4608f156a3225843",
+        "revision": "ad04280d7f73fc4c735f79ef45514df509eff9ea5d11ca60c02f2bf199708ba9"
+      },
+      {
+        "id": "055e3fbb10f78642f0c6f39d3562b9f1",
+        "revision": "b1f1f020c313c17f7e70610c66ee40586c3bf96213d10df951cf13c8c3f545e0"
+      }
+    ],
+    "privacyTier": "private",
+    "text": "Merged evidence."
+  },
+  "local": {
+    "imported": 2,
+    "duplicate": 0,
+    "withheld": 0,
+    "refused": {
+      "invalid": 0,
+      "target-unavailable": 0,
+      "target-stale": 0,
+      "private-replacement-target": 0,
+      "shared-replacement-target": 0,
+      "pii-tier": 0,
+      "unknown-tier": 0,
+      "queue-full": 0
+    }
+  },
+  "synced": {
+    "imported": 1,
+    "duplicate": 0,
+    "withheld": 0,
+    "refused": {
+      "invalid": 0,
+      "target-unavailable": 0,
+      "target-stale": 0,
+      "private-replacement-target": 1,
+      "shared-replacement-target": 0,
+      "pii-tier": 0,
+      "unknown-tier": 0,
+      "queue-full": 0
+    }
+  },
+  "exportRefusals": {
+    "pii-tier": 1,
+    "unknown-tier": 1
+  }
+}

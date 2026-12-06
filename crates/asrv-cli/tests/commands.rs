@@ -1793,7 +1793,7 @@ async fn split_worker_processes_each_job_once_and_drains_on_sigterm() {
 fn jobs_api_reply(
     expected_request: &'static str,
     status: &'static str,
-    body: &'static str,
+    body: &str,
 ) -> (String, std::thread::JoinHandle<()>) {
     use std::{
         io::{BufRead, BufReader, Read, Write},
@@ -1803,6 +1803,7 @@ fn jobs_api_reply(
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let body = body.to_owned();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -1868,4 +1869,111 @@ fn jobs_retry_at_the_ceiling_names_a_specific_next_step() {
     assert!(stderr.contains("30-attempt ceiling"), "{stderr}");
     assert!(stderr.contains("new note revision"), "{stderr}");
     assert!(!stderr.contains("authentication"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn amem_proposal_export_uses_read_only_lookup_and_reports_withholding() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/agent-mem-v0.53.0.json")).unwrap();
+    let rows = fixture["entries"].as_array().unwrap();
+    let expected = &fixture["publicRow"];
+    let entries: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "entryId": row["ref"]["id"], "at": row["at"],
+            })
+        })
+        .collect();
+    let public = serde_json::json!({
+        "id": 1, "target": "amem", "scope": "fixture", "status": "pending",
+        "origin": "model-derived", "kind": "contradicts", "privacyTier": "public",
+        "producer": expected["producer"], "sourceRefs": expected["sourceRefs"],
+        "entryId": entries[0]["entryId"],
+        "payload": {"entries": entries, "text": fixture["evidence"]},
+    });
+    let mut pii = public.clone();
+    pii["id"] = 2.into();
+    pii["privacyTier"] = "pii".into();
+    pii["payload"]["text"] = "Sensitive fixture marker.".into();
+    let mut legacy = pii.clone();
+    legacy["id"] = 3.into();
+    legacy.as_object_mut().unwrap().remove("privacyTier");
+    let page = serde_json::json!({"items": [public, pii, legacy]}).to_string();
+    let (endpoint, server) = jobs_api_reply(
+        "GET /v1/proposals?target=amem&scope=fixture&status=pending&limit=50&afterId=0 HTTP/1.1",
+        "200 OK",
+        &page,
+    );
+    let data = tempdir().unwrap();
+    let memory = tempdir().unwrap();
+    let bin = tempdir().unwrap();
+    let amem = bin.path().join("amem");
+    let show = rows.iter().map(|row| &row["show"]).collect::<Vec<_>>();
+    let mut authored = rows
+        .iter()
+        .map(|row| row["authored"].to_string())
+        .collect::<Vec<_>>();
+    authored.push(
+        serde_json::json!({
+            "schema": "agent-mem.project-read-only-export/v1", "type": "trailer",
+            "incomplete": false, "exported": 2, "withheld": 0,
+        })
+        .to_string(),
+    );
+    fs::write(memory.path().join("authored"), authored.join("\n")).unwrap();
+    fs::write(
+        memory.path().join("show"),
+        serde_json::to_vec(&show).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &amem,
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+    --version) /bin/echo 'amem 0.53.0' ;;
+    'project export fixture --format jsonl --read-only') /bin/cat "$AMEM_HOME/authored" ;;
+    'show {} {} --json --read-only') /bin/cat "$AMEM_HOME/show" ;;
+    *) exit 9 ;;
+esac
+"#,
+            entries[0]["entryId"].as_str().unwrap(),
+            entries[1]["entryId"].as_str().unwrap()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(amem, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_asrv"))
+        .env_clear()
+        .env("ASRV_HOME", data.path())
+        .env("PATH", bin.path())
+        .args([
+            "proposals",
+            "export",
+            "--target",
+            "amem",
+            "--scope",
+            "fixture",
+            "--amem-home",
+        ])
+        .arg(memory.path())
+        .args(["--endpoint", &endpoint, "--out", "-"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut emitted: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    emitted["proposalId"] = expected["proposalId"].clone();
+    assert_eq!(&emitted, expected);
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(receipt["exported"], 1);
+    assert_eq!(receipt["refused"], fixture["exportRefusals"]);
 }

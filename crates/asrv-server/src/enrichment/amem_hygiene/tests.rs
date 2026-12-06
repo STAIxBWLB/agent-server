@@ -160,7 +160,7 @@ async fn contradicts_preserves_both_entries_hashes_and_authored_times() {
     fixture.config(true, "fixture-model");
     let worker = AmemHygiene::load(fixture.dir.path()).unwrap().unwrap();
     fixture.seed("fixture", FIRST, None, PrivacyTier::Standard);
-    fixture.seed("fixture", SECOND, Some(SECOND_TIME), PrivacyTier::Standard);
+    fixture.seed("fixture", SECOND, Some(SECOND_TIME), PrivacyTier::Private);
     fixture.seed(
         "other-project",
         "cccccccccccccccccccccccccccccccc",
@@ -216,6 +216,10 @@ async fn contradicts_preserves_both_entries_hashes_and_authored_times() {
         panic!("expected one contradiction");
     };
     assert_eq!(proposal.draft.kind, ProposalKind::Contradicts);
+    assert_eq!(
+        proposal.draft.privacy_tier,
+        Some(asrv_storage::ProposalPrivacyTier::Private)
+    );
     assert_eq!(proposal.draft.producer.model, "fixture-served");
     assert_eq!(
         proposal.draft.payload["entries"],

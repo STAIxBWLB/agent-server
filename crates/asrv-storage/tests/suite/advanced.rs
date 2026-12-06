@@ -252,6 +252,7 @@ fn summary_draft(sha: &str) -> asrv_storage::NewProposal {
     };
     use serde_json::json;
     NewProposal {
+        privacy_tier: None,
         target: ProposalTarget::Vmem,
         scope: "vault".into(),
         kind: ProposalKind::Summary,
@@ -331,6 +332,36 @@ pub fn inserts_proposal_with_binding_and_scope(factory: Factory) {
             .unwrap()
             .items
             .is_empty()
+    );
+
+    let entry = "a".repeat(32);
+    ingest(storage.as_ref(), "project", &entry, "local");
+    let mut amem = summary_draft(&sha);
+    amem.target = ProposalTarget::Amem;
+    amem.scope = "project".into();
+    amem.kind = asrv_storage::ProposalKind::Contradicts;
+    amem.expected_sha = None;
+    amem.entry_id = Some(entry.clone());
+    amem.source_refs[0].id = entry;
+    amem.source_refs[0].kind = ProposalTarget::Amem;
+    let legacy = storage.insert_proposal(&amem).unwrap();
+    amem.privacy_tier = Some(asrv_storage::ProposalPrivacyTier::Private);
+    let current = storage.insert_proposal(&amem).unwrap();
+    let page = storage
+        .list_proposals(&asrv_storage::ProposalQuery {
+            target: ProposalTarget::Amem,
+            scope: amem.scope.clone(),
+            status: asrv_storage::ProposalStatus::Pending,
+            after_id: 0,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|proposal| (proposal.id, proposal.draft.privacy_tier))
+            .collect::<Vec<_>>(),
+        [(legacy, None), (current, amem.privacy_tier)]
     );
 }
 

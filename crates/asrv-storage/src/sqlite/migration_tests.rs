@@ -94,6 +94,7 @@ fn each_historical_schema_upgrades_with_its_seeded_rows() {
                 proposals::insert(
                     &mut db,
                     &NewProposal {
+                        privacy_tier: None,
                         target: ProposalTarget::Vmem,
                         scope: "vault".into(),
                         kind: ProposalKind::Summary,

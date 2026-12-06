@@ -209,9 +209,29 @@ fn valid_assertion_date(value: &str) -> bool {
             .is_some_and(|day| time::Date::from_calendar_date(year, month, day).is_ok())
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProposalPrivacyTier {
+    Public,
+    Private,
+    Pii,
+}
+
+impl From<asrv_index::PrivacyTier> for ProposalPrivacyTier {
+    fn from(tier: asrv_index::PrivacyTier) -> Self {
+        match tier {
+            asrv_index::PrivacyTier::Standard => Self::Public,
+            asrv_index::PrivacyTier::Private => Self::Private,
+            asrv_index::PrivacyTier::Pii => Self::Pii,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NewProposal {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privacy_tier: Option<ProposalPrivacyTier>,
     pub target: ProposalTarget,
     pub scope: String,
     pub kind: ProposalKind,
@@ -271,6 +291,7 @@ impl NewProposal {
         let producer = &self.producer;
         if !self.target.valid_scope(&self.scope)
             || self.kind.target() != self.target
+            || (self.target != ProposalTarget::Amem && self.privacy_tier.is_some())
             || !pinned(&producer.provider, 128)
             || !pinned(&producer.model, 512)
             || !pinned(&producer.version, 128)
