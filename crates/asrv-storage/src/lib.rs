@@ -52,7 +52,7 @@ pub struct LeaseDurationError;
 
 impl std::fmt::Display for LeaseDurationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("invalid lease duration: use a whole, nonzero number of seconds")
+        f.write_str("invalid lease duration: use a whole, nonzero number of seconds whose deadline fits a signed 64-bit Unix timestamp")
     }
 }
 

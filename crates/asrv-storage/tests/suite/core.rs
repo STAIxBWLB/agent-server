@@ -869,3 +869,74 @@ pub fn extend_job_lease_rejects_invalid_durations(factory: Factory) {
     assert!(storage.lease_next_job(109, LEASE).unwrap().is_none());
     assert!(storage.lease_next_job(110, LEASE).unwrap().is_some());
 }
+
+/// Rows only older versions could write, seeded through each backend's raw driver.
+pub fn normalizes_seeded_legacy_rows_identically(factory: Factory, raw: crate::RawJobs) {
+    let data = tempdir().unwrap();
+    let storage = factory(&data);
+    let ceiling = i64::from(asrv_storage::MAX_TOTAL_ATTEMPTS);
+    let (vmem, hygiene) = (asrv_storage::VMEM_ENRICH, asrv_storage::AMEM_HYGIENE);
+    (raw.seed)(
+        &data,
+        &[
+            crate::LegacyRow {
+                key: "queued-above",
+                kind: vmem,
+                state: "queued",
+                attempts: ceiling + 1,
+                max_attempts: 90,
+                leased_until: None,
+            },
+            crate::LegacyRow {
+                key: "dead-unclassified",
+                kind: vmem,
+                state: "dead_letter",
+                attempts: 3,
+                max_attempts: 3,
+                leased_until: None,
+            },
+            crate::LegacyRow {
+                key: "failed-at",
+                kind: hygiene,
+                state: "failed",
+                attempts: ceiling,
+                max_attempts: ceiling,
+                leased_until: None,
+            },
+            crate::LegacyRow {
+                key: "held",
+                kind: vmem,
+                state: "leased",
+                attempts: ceiling,
+                max_attempts: 90,
+                leased_until: Some(500),
+            },
+            crate::LegacyRow {
+                key: "embed",
+                kind: "embed_batch",
+                state: "queued",
+                attempts: ceiling + 10,
+                max_attempts: 90,
+                leased_until: None,
+            },
+        ],
+    );
+    assert_eq!(storage.normalize_retry_budgets().unwrap(), 4);
+    assert_eq!(storage.normalize_retry_budgets().unwrap(), 0);
+    let row = |key| (raw.read)(&data, key);
+    let transient = Some("transient".to_owned());
+    let dead = |attempts| {
+        (
+            "dead_letter".to_owned(),
+            attempts,
+            attempts,
+            transient.clone(),
+        )
+    };
+    assert_eq!(row("queued-above"), dead(ceiling + 1));
+    assert_eq!(row("dead-unclassified"), dead(3));
+    assert_eq!(row("failed-at"), dead(ceiling));
+    // A held lease keeps its state and class; only its budget is clamped.
+    assert_eq!(row("held"), ("leased".to_owned(), ceiling, ceiling, None));
+    assert_eq!(row("embed"), ("queued".to_owned(), ceiling + 10, 90, None));
+}

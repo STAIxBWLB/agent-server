@@ -462,35 +462,32 @@ async fn work_loop(
             enricher.as_ref().map(|worker| worker.job_lease()),
             hygiene.as_ref().map(|worker| worker.job_lease()),
         );
-        if !hold_slow_lease(&storage, &job, slow).await {
+        let outcome = dispatch_leased(&storage, &job, slow, || async {
+            let _dispatch_guard = policy.read().await;
+            if job.kind == EMBED_BATCH {
+                crate::embed_worker::run_embed_batch(
+                    Arc::clone(&storage),
+                    data_dir.clone(),
+                    job.clone(),
+                )
+                .await
+                .err()
+                .map(|error| crate::embed_worker::failure_class(&error))
+            } else if job.kind == asrv_storage::VMEM_ENRICH {
+                let worker = enricher.expect("enrichment leases require a loaded enricher");
+                let result = worker.run(&storage, job.clone()).await;
+                result.err().map(|error| error.job_class())
+            } else if job.kind == asrv_storage::AMEM_HYGIENE {
+                let worker = hygiene.expect("hygiene leases require a loaded provider");
+                let result = worker.run(&storage, job.clone()).await;
+                result.err().map(|error| error.job_class())
+            } else {
+                Some(JobErrorClass::UnsupportedKind)
+            }
+        })
+        .await;
+        let Some(Some(error)) = outcome else {
             continue;
-        }
-        let _dispatch_guard = policy.read().await;
-        let error = if job.kind == EMBED_BATCH {
-            match crate::embed_worker::run_embed_batch(
-                Arc::clone(&storage),
-                data_dir.clone(),
-                job.clone(),
-            )
-            .await
-            {
-                Ok(()) => continue,
-                Err(error) => crate::embed_worker::failure_class(&error),
-            }
-        } else if job.kind == asrv_storage::VMEM_ENRICH {
-            let worker = enricher.expect("enrichment leases require a loaded enricher");
-            match worker.run(&storage, job.clone()).await {
-                Ok(()) => continue,
-                Err(error) => error.job_class(),
-            }
-        } else if job.kind == asrv_storage::AMEM_HYGIENE {
-            let worker = hygiene.expect("hygiene leases require a loaded provider");
-            match worker.run(&storage, job.clone()).await {
-                Ok(()) => continue,
-                Err(error) => error.job_class(),
-            }
-        } else {
-            JobErrorClass::UnsupportedKind
         };
         let storage = Arc::clone(&storage);
         let _ = tokio::task::spawn_blocking(move || {
@@ -531,6 +528,23 @@ async fn hold_slow_lease(
     })
     .await;
     matches!(extended, Ok(Some(true)))
+}
+
+/// Runs `handler` only once any longer lease the job needs has been granted.
+async fn dispatch_leased<F, Fut>(
+    storage: &Arc<dyn StorageBackend>,
+    job: &asrv_storage::JobLease,
+    slow: Option<Duration>,
+    handler: F,
+) -> Option<Fut::Output>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future,
+{
+    if !hold_slow_lease(storage, job, slow).await {
+        return None;
+    }
+    Some(handler().await)
 }
 
 struct BoundedListener {
@@ -671,10 +685,23 @@ mod tests {
         assert!(!hold_slow_lease(&storage, &expired, slow).await);
         let live = storage.lease_next_job(now, JOB_LEASE).unwrap().unwrap();
         assert_eq!(live.id, expired.id);
-        assert!(hold_slow_lease(&storage, &live, None).await);
-        assert!(hold_slow_lease(&storage, &live, slow).await);
-        // The stale attempt stays fenced after the live one is extended.
-        assert!(!hold_slow_lease(&storage, &expired, slow).await);
+        assert_eq!(
+            dispatch_leased(&storage, &live, None, || async { 1 }).await,
+            Some(1)
+        );
+        assert_eq!(
+            dispatch_leased(&storage, &live, slow, || async { 2 }).await,
+            Some(2)
+        );
+        // The stale attempt stays fenced after the live one is extended, and its
+        // handler never runs.
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let refused = dispatch_leased(&storage, &expired, slow, || async {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+        .await;
+        assert!(refused.is_none());
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
         // The granted extension outlasts the default lease.
         let after_default = now + JOB_LEASE.as_secs() as i64 + 1;
         assert!(
