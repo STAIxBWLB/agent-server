@@ -658,36 +658,3 @@ pub fn cjk_search_preserves_runs_and_latin_ranking(factory: Factory) {
     );
     assert!(ids("사업단").is_empty());
 }
-
-pub fn clamps_enrichment_budgets_granted_above_the_ceiling(factory: Factory) {
-    let data = tempdir().unwrap();
-    let storage = factory(&data);
-    let ceiling = asrv_storage::MAX_TOTAL_ATTEMPTS;
-    storage
-        .enqueue_job(
-            NewJob {
-                dedupe_key: "legacy-enrichment",
-                kind: asrv_storage::VMEM_ENRICH,
-                max_attempts: ceiling + 3,
-            },
-            100,
-        )
-        .unwrap();
-    let mut now = 100;
-    let mut attempts = 0;
-    while let Some(lease) = storage
-        .lease_configured_job(now, LEASE, true, true)
-        .unwrap()
-    {
-        attempts += 1;
-        assert!(
-            storage
-                .fail_job(&lease, now, JobErrorClass::Transient)
-                .unwrap()
-        );
-        now += 1_000;
-    }
-    assert_eq!(attempts, ceiling);
-    let stats = storage.stats().unwrap().jobs;
-    assert_eq!((stats.dead_letter, stats.retry_exhausted), (1, 1));
-}

@@ -569,19 +569,6 @@ impl StorageBackend for SqliteStorageBackend {
              WHERE state = 'leased' AND leased_until <= ?1",
             [now],
         )?;
-        // Budgets granted under an older policy never exceed the enrichment ceiling.
-        transaction.execute(
-            "UPDATE jobs SET max_attempts = max(attempts, min(max_attempts, ?1)),
-                state = CASE WHEN state IN ('queued', 'failed') AND attempts >= ?1
-                    THEN 'dead_letter' ELSE state END
-             WHERE kind IN (?2, ?3) AND (max_attempts > ?1 OR attempts >= ?1)
-               AND state IN ('queued', 'failed', 'leased')",
-            params![
-                crate::MAX_TOTAL_ATTEMPTS,
-                crate::VMEM_ENRICH,
-                crate::AMEM_HYGIENE
-            ],
-        )?;
         let lease = transaction
             .query_row(
                 "UPDATE jobs SET state = 'leased', attempts = attempts + 1, leased_until = ?2
