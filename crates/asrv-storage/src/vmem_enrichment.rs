@@ -1,6 +1,8 @@
 use crate::PrivacyTier;
 
 pub const VMEM_ENRICH: &str = "vmem_enrich";
+/// Total attempts per revision and recipe before a retryable dead letter stays terminal.
+pub const MAX_TOTAL_ATTEMPTS: u32 = 30;
 
 pub struct VmemEnrichmentRecipe<'a> {
     pub fingerprint: &'a str,

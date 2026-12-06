@@ -147,9 +147,10 @@ impl StorageBackend for SqliteStorageBackend {
                     COUNT(*) FILTER (WHERE state = 'queued'),
                     COUNT(*) FILTER (WHERE state = 'leased'),
                     COUNT(*) FILTER (WHERE state = 'failed'),
-                    COUNT(*) FILTER (WHERE state = 'dead_letter')
+                    COUNT(*) FILTER (WHERE state = 'dead_letter'),
+                    COUNT(*) FILTER (WHERE state = 'dead_letter' AND kind IN (?1, ?2) AND attempts >= ?3)
              FROM jobs",
-            [],
+            params![crate::VMEM_ENRICH, crate::AMEM_HYGIENE, crate::MAX_TOTAL_ATTEMPTS],
             |row| {
                 // SQLite COUNT returns a nonnegative signed integer.
                 Ok(Stats {
@@ -161,6 +162,7 @@ impl StorageBackend for SqliteStorageBackend {
                         leased: row.get::<_, i64>(3)? as u64,
                         failed: row.get::<_, i64>(4)? as u64,
                         dead_letter: row.get::<_, i64>(5)? as u64,
+                        retry_exhausted: row.get::<_, i64>(6)? as u64,
                     },
                 })
             },
@@ -608,6 +610,37 @@ impl StorageBackend for SqliteStorageBackend {
             .optional()?;
         transaction.commit()?;
         Ok(lease)
+    }
+
+    fn normalize_retry_budgets(&self) -> Result<u64> {
+        // Rows from older versions may exceed the enrichment ceiling or lack an error class.
+        let changed = self.lock()?.execute(
+            "UPDATE jobs SET max_attempts = max(attempts, min(max_attempts, ?1)),
+                error_class = CASE WHEN state <> 'leased' AND error_class IS NULL
+                        AND enrichment_error_class IS NULL AND (state = 'dead_letter' OR attempts >= ?1)
+                    THEN 'transient' ELSE error_class END,
+                state = CASE WHEN state IN ('queued', 'failed') AND attempts >= ?1
+                    THEN 'dead_letter' ELSE state END
+             WHERE kind IN (?2, ?3) AND ((max_attempts > ?1 AND attempts < ?1)
+                OR (max_attempts > attempts AND attempts >= ?1)
+                OR (state IN ('queued', 'failed') AND attempts >= ?1)
+                OR (state = 'dead_letter' AND error_class IS NULL AND enrichment_error_class IS NULL))",
+            params![
+                crate::MAX_TOTAL_ATTEMPTS,
+                crate::VMEM_ENRICH,
+                crate::AMEM_HYGIENE
+            ],
+        )?;
+        Ok(changed as u64)
+    }
+
+    fn extend_job_lease(&self, lease: &JobLease, now: i64, lease_for: Duration) -> Result<bool> {
+        let until = now.saturating_add(i64::try_from(lease_for.as_secs())?);
+        Ok(self.lock()?.execute(
+            "UPDATE jobs SET leased_until = max(leased_until, ?4)
+             WHERE id = ?1 AND attempts = ?2 AND state = 'leased' AND leased_until > ?3",
+            params![lease.id, lease.attempt, now, until],
+        )? == 1)
     }
 
     fn complete_job(&self, lease: &JobLease, now: i64) -> Result<bool> {

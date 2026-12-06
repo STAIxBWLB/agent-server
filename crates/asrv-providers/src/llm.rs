@@ -118,10 +118,25 @@ pub struct LlmProviderConfig {
     pub allow_gateway_fallback: Option<bool>,
     pub accepted_response_models: Vec<String>,
     pub monthly_token_cap: Option<u64>,
+    /// HTTP timeout in seconds (default 30, 1..=600).
+    pub timeout_seconds: Option<u64>,
+    /// Completion token limit (default 2048, 1..=32768).
+    pub max_tokens: Option<u32>,
 }
 
 impl LlmProviderConfig {
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_seconds.unwrap_or(30))
+    }
+
     fn validate(&self, name: &str) -> Result<Url, ProviderError> {
+        if !(1..=600).contains(&self.timeout_seconds.unwrap_or(30))
+            || !(1..=32768).contains(&self.max_tokens.unwrap_or(2048))
+        {
+            return Err(ProviderError::Config(
+                "timeoutSeconds must be 1..=600 and maxTokens 1..=32768",
+            ));
+        }
         if !pinned(name) {
             return Err(ProviderError::Config("invalid LLM provider identifier"));
         }
@@ -352,6 +367,16 @@ pub struct LlmProviderPair {
 }
 
 impl LlmProviderPair {
+    /// Worst case of one job: both attempts time out, plus a margin to record the result.
+    pub fn job_lease(&self) -> Duration {
+        self.primary.config.timeout()
+            + self
+                .batch
+                .as_ref()
+                .map_or(Duration::ZERO, |b| b.config.timeout())
+            + Duration::from_secs(15)
+    }
+
     pub fn recipe_identity(&self) -> impl Serialize + '_ {
         #[derive(Serialize)]
         #[serde(untagged)]
@@ -444,11 +469,12 @@ pub struct LlmProvider {
 impl LlmProvider {
     pub fn new(name: &str, config: LlmProviderConfig) -> Result<Self, ProviderError> {
         let endpoint = config.validate(name)?;
+        let client = http_client(config.timeout())?;
         Ok(Self {
             config,
             name: name.into(),
             endpoint,
-            client: http_client(Duration::from_secs(30))?,
+            client,
         })
     }
 
@@ -462,14 +488,26 @@ impl LlmProvider {
 
     /// Settings that affect eligibility or response identity for a durable job.
     pub fn recipe_identity(&self) -> impl Serialize + '_ {
-        (
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Identity<A, B> {
+            Default(A),
+            // A raised token limit must give truncated revisions a fresh job.
+            WithTokens(A, B),
+        }
+        let base = (
             &self.name,
             &self.config.model,
             &self.config.version,
             self.config.on_prem,
             &self.config.endpoint,
             &self.config.accepted_response_models,
-        )
+        );
+        // The documented default keeps the legacy identity, spelled out or not.
+        match self.config.max_tokens.filter(|tokens| *tokens != 2048) {
+            Some(tokens) => Identity::WithTokens(base, tokens),
+            None => Identity::Default(base),
+        }
     }
 
     pub fn version(&self) -> &str {
@@ -585,7 +623,7 @@ impl LlmProvider {
                 &ChatRequest {
                     model: &self.config.model,
                     messages: messages(&system, &frame),
-                    max_tokens: 2048,
+                    max_tokens: self.config.max_tokens.unwrap_or(2048) as usize,
                     response_format: serde_json::json!({"type":"json_object"}),
                 },
                 usage,

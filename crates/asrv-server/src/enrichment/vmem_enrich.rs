@@ -63,6 +63,10 @@ pub(crate) fn configuration_status(data_dir: &Path) -> Value {
 }
 
 impl VmemEnricher {
+    pub(crate) fn job_lease(&self) -> std::time::Duration {
+        self.provider.job_lease()
+    }
+
     pub(crate) fn load(data_dir: &Path) -> Result<Option<Self>, ProviderError> {
         let Some(provider) = LlmConfig::load(data_dir)?.vmem_enrichment()? else {
             return Ok(None);

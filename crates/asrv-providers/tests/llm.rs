@@ -90,6 +90,8 @@ fn config(endpoint: &str, on_prem: bool) -> LlmProviderConfig {
         allow_gateway_fallback: on_prem.then_some(false),
         accepted_response_models: vec![SERVED_MODEL.into()],
         monthly_token_cap: None,
+        timeout_seconds: None,
+        max_tokens: None,
     }
 }
 
@@ -360,4 +362,68 @@ async fn adec_logits_margin_and_model_are_checked() {
     let requests = spy.requests.lock().unwrap();
     assert_eq!(requests[0].0["max_tokens"], 1);
     assert_eq!(requests[0].0["logprobs"], true);
+}
+
+fn load_with(dir: &Path, endpoint: &str, extra: Value) -> Result<LlmProvider, ProviderError> {
+    let mut provider = json!({
+        "endpoint":endpoint, "model":MODEL, "version":"1", "onPrem":true,
+        "allowGatewayFallback":false, "acceptedResponseModels":[SERVED_MODEL],
+    });
+    provider
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    fs::write(
+        dir.join("config.json"),
+        json!({"llmProviders":{"fixture":provider}}).to_string(),
+    )
+    .unwrap();
+    LlmConfig::load(dir).and_then(|config| config.provider("fixture"))
+}
+
+#[tokio::test]
+async fn token_limit_and_timeout_settings_reach_the_request() {
+    let valid = json!([{"artifact":{"kind":"finding","text": COMPLETION},"sourceRefs":["note-1"]}]);
+    let spy = Spy::new(completion(SERVED_MODEL, valid)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, job_id) = job(dir.path());
+    let input = [LlmInput {
+        id: "note-1",
+        text: NOTE,
+        privacy_tier: PrivacyTier::Standard,
+    }];
+    let provider = load_with(dir.path(), &spy.url, json!({"maxTokens":4096})).unwrap();
+    provider
+        .generate_structured(&storage, job_id, LlmTaskClass::DistillSession, &input)
+        .await
+        .unwrap();
+    assert_eq!(spy.requests.lock().unwrap()[0].0["max_tokens"], 4096);
+
+    for bad in [
+        json!({"maxTokens":0}),
+        json!({"maxTokens":32769}),
+        json!({"timeoutSeconds":0}),
+        json!({"timeoutSeconds":601}),
+    ] {
+        assert!(load_with(dir.path(), &spy.url, bad).is_err());
+    }
+
+    // A server that accepts and never answers must fail at the configured timeout.
+    let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", stalled.local_addr().unwrap());
+    let hold = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok(socket) = stalled.accept().await {
+            open.push(socket);
+        }
+    });
+    let provider = load_with(dir.path(), &url, json!({"timeoutSeconds":1})).unwrap();
+    let started = std::time::Instant::now();
+    let error = provider
+        .generate_structured(&storage, job_id, LlmTaskClass::DistillSession, &input)
+        .await
+        .unwrap_err();
+    hold.abort();
+    assert!(matches!(error, ProviderError::Request), "{error:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }

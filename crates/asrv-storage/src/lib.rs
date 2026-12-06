@@ -38,7 +38,9 @@ pub use postgres::{PostgresStorageBackend, StorageError};
 pub use proposals::*;
 pub use sqlite::SqliteStorageBackend;
 pub use vault::{VaultOwnershipError, VaultTakeover};
-pub use vmem_enrichment::{VMEM_ENRICH, VmemEnrichmentInput, VmemEnrichmentRecipe};
+pub use vmem_enrichment::{
+    MAX_TOTAL_ATTEMPTS, VMEM_ENRICH, VmemEnrichmentInput, VmemEnrichmentRecipe,
+};
 
 use std::{error::Error, path::Path, time::Duration};
 
@@ -58,6 +60,8 @@ pub struct JobCounts {
     pub leased: u64,
     pub failed: u64,
     pub dead_letter: u64,
+    /// Enrichment and hygiene jobs that spent the whole retry budget (a terminal failure).
+    pub retry_exhausted: u64,
 }
 
 pub struct MachineMeta<'a> {
@@ -256,6 +260,11 @@ pub trait StorageBackend: Send + Sync {
         allow_vmem: bool,
         allow_hygiene: bool,
     ) -> Result<Option<JobLease>>;
+    /// Clamp enrichment and hygiene retry budgets persisted by older versions to the total
+    /// attempt ceiling. Run once at server start; returns the number of rows changed.
+    fn normalize_retry_budgets(&self) -> Result<u64>;
+    /// Lengthen a held lease, never shorten it. Return false if it has expired or been superseded.
+    fn extend_job_lease(&self, lease: &JobLease, now: i64, lease_for: Duration) -> Result<bool>;
     /// Return false if this lease has expired or been superseded.
     fn complete_job(&self, lease: &JobLease, now: i64) -> Result<bool>;
     /// Return false if this lease has expired or been superseded.
