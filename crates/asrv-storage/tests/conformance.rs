@@ -29,7 +29,7 @@ macro_rules! core_cases {
             deduplicates_jobs_and_fences_expired_leases_across_reopen,
             retries_failed_jobs_and_dead_letters_exhausted_crash_leases,
             clamps_enrichment_budgets_persisted_by_older_versions,
-            dead_letters_an_expired_legacy_lease_at_the_ceiling,
+            terminalizes_legacy_rows_at_the_ceiling_including_held_leases,
             extending_a_lease_never_shortens_it,
             advances_scoped_cursors_monotonically,
             ingests_vmem_with_replay_and_revision_fences,

@@ -41,39 +41,17 @@ pub(super) fn lease(
            available_at=leased_until,leased_until=NULL,error_class='lease_expired'
          FROM expired e WHERE j.id=e.id", &[&now],
     )?;
-    // Budgets granted under an older policy never exceed the enrichment ceiling. Rows another
-    // transaction holds are skipped, in id order, so concurrent workers cannot deadlock.
-    let ceiling = i64::from(crate::MAX_TOTAL_ATTEMPTS);
-    tx.execute(
-        "WITH stale AS (
-            SELECT id FROM jobs WHERE kind IN ('vmem_enrich','amem_hygiene') AND ((max_attempts>$1 AND attempts<$1)
-              OR (state IN ('queued','failed') AND attempts>=$1)
-              OR (state='dead_letter' AND error_class IS NULL))
-            ORDER BY id FOR UPDATE SKIP LOCKED
-         )
-         UPDATE jobs j SET max_attempts=GREATEST(j.attempts,LEAST(j.max_attempts,$1)),
-           error_class=CASE WHEN j.state<>'leased' AND j.error_class IS NULL
-                AND (j.state='dead_letter' OR j.attempts>=$1)
-              THEN 'transient' ELSE j.error_class END,
-           state=CASE WHEN j.state IN ('queued','failed') AND j.attempts>=$1
-              THEN 'dead_letter' ELSE j.state END
-         FROM stale s WHERE j.id=s.id",
-        &[&ceiling],
-    )?;
     let row = tx.query_opt(
         "WITH next AS (
             SELECT id FROM jobs WHERE state IN ('queued','failed') AND available_at<=$1
             AND ($3 OR kind<>'vmem_enrich') AND ($4 OR kind<>'amem_hygiene')
-            AND NOT (kind IN ('vmem_enrich','amem_hygiene') AND attempts>=$5)
             ORDER BY CASE WHEN kind='embed_batch' THEN 0
                           WHEN kind='vmem_enrich' AND attempts>0 THEN 2 ELSE 1 END,available_at,id
             LIMIT 1 FOR UPDATE SKIP LOCKED
          )
-         UPDATE jobs j SET state='leased',attempts=attempts+1,leased_until=$2,
-           max_attempts=CASE WHEN kind IN ('vmem_enrich','amem_hygiene')
-             THEN GREATEST(attempts+1,LEAST(max_attempts,$5)) ELSE max_attempts END
+         UPDATE jobs j SET state='leased',attempts=attempts+1,leased_until=$2
          FROM next WHERE j.id=next.id RETURNING j.id,j.kind,j.attempts",
-        &[&now, &expires, &allow_vmem, &allow_hygiene, &ceiling],
+        &[&now, &expires, &allow_vmem, &allow_hygiene],
     )?;
     tx.commit()?;
     row.map(|r| {
@@ -92,6 +70,30 @@ pub(super) fn complete(client: &mut Client, lease: &JobLease, now: i64) -> Resul
          WHERE id=$1 AND attempts=$2 AND state='leased' AND leased_until>$3",
         &[&lease.id, &i64::from(lease.attempt), &now],
     )? == 1)
+}
+
+pub(super) fn normalize(client: &mut Client) -> Result<u64> {
+    let ceiling = i64::from(crate::MAX_TOTAL_ATTEMPTS);
+    let mut tx = client.transaction()?;
+    let changed = tx.execute(
+        "WITH stale AS (
+            SELECT id FROM jobs WHERE kind IN ('vmem_enrich','amem_hygiene')
+              AND ((max_attempts>$1 AND attempts<$1)
+                OR (max_attempts>attempts AND attempts>=$1)
+                OR (state IN ('queued','failed') AND attempts>=$1)
+                OR (state='dead_letter' AND error_class IS NULL))
+            ORDER BY id FOR UPDATE
+         )
+         UPDATE jobs j SET max_attempts=GREATEST(j.attempts,LEAST(j.max_attempts,$1)),
+           error_class=CASE WHEN j.state<>'leased' AND j.error_class IS NULL
+                AND (j.state='dead_letter' OR j.attempts>=$1) THEN 'transient' ELSE j.error_class END,
+           state=CASE WHEN j.state IN ('queued','failed') AND j.attempts>=$1
+              THEN 'dead_letter' ELSE j.state END
+         FROM stale s WHERE j.id=s.id",
+        &[&ceiling],
+    )?;
+    tx.commit()?;
+    Ok(changed)
 }
 
 pub(super) fn extend(

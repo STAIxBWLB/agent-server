@@ -659,57 +659,52 @@ pub fn cjk_search_preserves_runs_and_latin_ranking(factory: Factory) {
     assert!(ids("사업단").is_empty());
 }
 
-pub fn clamps_enrichment_budgets_persisted_by_older_versions(factory: Factory) {
-    let data = tempdir().unwrap();
-    let storage = factory(&data);
+fn legacy(storage: &dyn StorageBackend, key: &str, kind: &str) -> i64 {
     storage
         .enqueue_job(
             NewJob {
-                dedupe_key: "legacy",
-                kind: asrv_storage::VMEM_ENRICH,
+                dedupe_key: key,
+                kind,
                 max_attempts: 90,
             },
             0,
         )
-        .unwrap();
+        .unwrap()
+}
+
+pub fn clamps_enrichment_budgets_persisted_by_older_versions(factory: Factory) {
+    let data = tempdir().unwrap();
+    let storage = factory(&data);
+    legacy(storage.as_ref(), "legacy", asrv_storage::VMEM_ENRICH);
+    legacy(storage.as_ref(), "other", "embed_batch");
+    assert_eq!(storage.normalize_retry_budgets().unwrap(), 1);
+    assert_eq!(storage.normalize_retry_budgets().unwrap(), 0);
     let mut now = 0;
-    for _ in 0..asrv_storage::MAX_TOTAL_ATTEMPTS {
+    // One extra round covers the embedding job that is leased first.
+    for _ in 0..=asrv_storage::MAX_TOTAL_ATTEMPTS {
         now += 1000;
         let lease = storage
             .lease_configured_job(now, LEASE, true, false)
             .unwrap()
             .unwrap();
-        assert!(
-            storage
-                .fail_job(&lease, now, JobErrorClass::Transient)
-                .unwrap()
-        );
-    }
-    now += 1000;
-    assert!(
+        if lease.kind != asrv_storage::VMEM_ENRICH {
+            assert!(storage.complete_job(&lease, now).unwrap());
+            continue;
+        }
         storage
-            .lease_configured_job(now, LEASE, true, false)
-            .unwrap()
-            .is_none()
-    );
+            .fail_job(&lease, now, JobErrorClass::Transient)
+            .unwrap();
+    }
     let dead = storage.list_dead_letter_jobs(5).unwrap();
     assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].kind, asrv_storage::VMEM_ENRICH);
     assert_eq!(dead[0].attempts, asrv_storage::MAX_TOTAL_ATTEMPTS);
 }
 
-pub fn dead_letters_an_expired_legacy_lease_at_the_ceiling(factory: Factory) {
+pub fn terminalizes_legacy_rows_at_the_ceiling_including_held_leases(factory: Factory) {
     let data = tempdir().unwrap();
     let storage = factory(&data);
-    storage
-        .enqueue_job(
-            NewJob {
-                dedupe_key: "legacy-crash",
-                kind: asrv_storage::VMEM_ENRICH,
-                max_attempts: 90,
-            },
-            0,
-        )
-        .unwrap();
+    let id = legacy(storage.as_ref(), "held", asrv_storage::VMEM_ENRICH);
     let mut now = 0;
     for _ in 1..asrv_storage::MAX_TOTAL_ATTEMPTS {
         now += 1000;
@@ -722,11 +717,16 @@ pub fn dead_letters_an_expired_legacy_lease_at_the_ceiling(factory: Factory) {
             .unwrap();
     }
     now += 1000;
-    let last = storage
+    let held = storage
         .lease_configured_job(now, LEASE, true, false)
         .unwrap()
         .unwrap();
-    assert_eq!(last.attempt, asrv_storage::MAX_TOTAL_ATTEMPTS);
+    assert_eq!(
+        (held.id, held.attempt),
+        (id, asrv_storage::MAX_TOTAL_ATTEMPTS)
+    );
+    assert_eq!(storage.normalize_retry_budgets().unwrap(), 1);
+    assert!(storage.list_dead_letter_jobs(5).unwrap().is_empty());
     now += 1000;
     assert!(
         storage
