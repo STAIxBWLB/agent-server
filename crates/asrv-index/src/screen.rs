@@ -175,6 +175,14 @@ pub fn screen_item<'a>(item: ScreenItem<'a>, policy: &ScreenPolicy) -> ScreenOut
     ScreenOutcome::Accepted(item)
 }
 
+/// Detect PII in any field independently of the single screening drop verdict.
+pub fn contains_pii(item: &ScreenItem<'_>, policy: &ScreenPolicy) -> bool {
+    item.text
+        .iter()
+        .chain(item.paths)
+        .any(|field| personal_data(&fold(field), &policy.pii_patterns))
+}
+
 fn looks_secret(text: &str) -> bool {
     SECRETS.is_match(text)
         || (text.contains(['"', '\'']) && SECRETS.is_match(&text.replace(['"', '\''], "")))

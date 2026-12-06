@@ -32,6 +32,22 @@ fn run(root: &Path, endpoint: &str, extra: &[&str]) -> Output {
         .unwrap()
 }
 
+fn rewrite_first_row(export: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+    let mut lines = FIXTURE.lines();
+    let mut row: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    edit(&mut row);
+    let mut authored = row.as_object().unwrap().clone();
+    for key in ["schema", "type", "rowId", "contentHash"] {
+        authored.remove(key);
+    }
+    row["contentHash"] = asrv_server::ingest::amem_hash(&authored, true).into();
+    fs::write(
+        export,
+        format!("{row}\n{}\n", lines.collect::<Vec<_>>().join("\n")),
+    )
+    .unwrap();
+}
+
 #[test]
 fn complete_capture_fixture_passes_and_incomplete_or_opted_out_sends_nothing() {
     let root = tempfile::tempdir().unwrap();
@@ -99,6 +115,23 @@ esac
     assert!(error.contains("session contains PII rows"), "{error}");
     assert_eq!(endpoint.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 
+    for paths in [
+        serde_json::json!([format!("sk-{}", "x".repeat(24))]),
+        serde_json::json!(["denied-path/notes.txt"]),
+    ] {
+        rewrite_first_row(&export, |row| row["paths"] = paths);
+        fs::write(
+            &policy,
+            r#"{"denyPaths":["denied-path"],"piiPatterns":["local fixture contract"]}"#,
+        )
+        .unwrap();
+        let refused = run(root.path(), &url, &["--policy-file", policy_ref]);
+        assert!(!refused.status.success());
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(error.contains("session contains PII rows"), "{error}");
+        assert_eq!(endpoint.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
     let invalid_machine = run(root.path(), &url, &["--machine-id", "../bad"]);
     let missing_policy = run(root.path(), &url, &["--policy-file", "missing.json"]);
     fs::write(&policy, "{").unwrap();
@@ -118,19 +151,7 @@ esac
     }
     assert_eq!(endpoint.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 
-    let mut lines = FIXTURE.lines();
-    let mut row: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-    row["privacyTier"] = serde_json::json!("pii");
-    let mut authored = row.as_object().unwrap().clone();
-    for key in ["schema", "type", "rowId", "contentHash"] {
-        authored.remove(key);
-    }
-    row["contentHash"] = asrv_server::ingest::amem_hash(&authored, true).into();
-    fs::write(
-        &export,
-        format!("{row}\n{}\n", lines.collect::<Vec<_>>().join("\n")),
-    )
-    .unwrap();
+    rewrite_first_row(&export, |row| row["privacyTier"] = serde_json::json!("pii"));
     let refused = run(root.path(), &url, &[]);
     assert!(!refused.status.success());
     let error = String::from_utf8_lossy(&refused.stderr);

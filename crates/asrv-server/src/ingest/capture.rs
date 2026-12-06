@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use asrv_index::{ScreenItem, ScreenOutcome, ScreenPolicy, screen_item};
+use asrv_index::{ScreenItem, ScreenOutcome, ScreenPolicy, contains_pii, screen_item};
 use asrv_storage::{MAX_CAPTURE_BYTES, MAX_CAPTURE_ROWS, ProposalPrivacyTier};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -176,16 +176,14 @@ pub fn prepare(
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
-        if let ScreenOutcome::Dropped(counts) = screen_item(
-            ScreenItem {
-                text: &fields,
-                paths: &row.paths,
-            },
-            policy,
-        ) {
-            if upstream_only && counts.pii > 0 {
-                return Err(CAPTURE_PII_LOCAL_ONLY);
-            }
+        let item = ScreenItem {
+            text: &fields,
+            paths: &row.paths,
+        };
+        if upstream_only && contains_pii(&item, policy) {
+            return Err(CAPTURE_PII_LOCAL_ONLY);
+        }
+        if matches!(screen_item(item, policy), ScreenOutcome::Dropped(_)) {
             withheld += 1;
             continue;
         }
