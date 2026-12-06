@@ -131,7 +131,32 @@ async fn shutdown_signal() {
 
 fn router(state: AppState) -> Router {
     let state = Arc::new(state);
+    let tools_api = Router::new()
+        .route("/v1/proposals", get(crate::proposals_routes::list))
+        .route(
+            "/v1/proposals/{id}/ack",
+            post(crate::proposals_routes::ack).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/v1/lineage", get(crate::lineage::get_lineage))
+        .route(
+            "/v1/search",
+            post(crate::search::search).layer(DefaultBodyLimit::max(8192)),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_auth,
+        ))
+        .route("/v1/status", get(status));
+    let tool_dispatch: Router = tools_api.clone().with_state(Arc::clone(&state));
     let protected = Router::new()
+        .route(
+            "/v1/mcp",
+            post(crate::mcp::http)
+                .layer::<_, std::convert::Infallible>(DefaultBodyLimit::max(
+                    crate::mcp::MAX_MESSAGE,
+                ))
+                .layer(axum::Extension(tool_dispatch)),
+        )
         .route(
             "/v1/ingest/amem",
             post(crate::ingest::ingest_amem)
@@ -160,16 +185,6 @@ fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(crate::ingest::MAX_INGEST_BYTES)),
         )
         .route("/v1/ingest/cursors", get(crate::ingest::cursors))
-        .route("/v1/proposals", get(crate::proposals_routes::list))
-        .route(
-            "/v1/proposals/{id}/ack",
-            post(crate::proposals_routes::ack).layer(DefaultBodyLimit::max(4096)),
-        )
-        .route("/v1/lineage", get(crate::lineage::get_lineage))
-        .route(
-            "/v1/search",
-            post(crate::search::search).layer(DefaultBodyLimit::max(8192)),
-        )
         .route(
             "/v1/vmem/{vault}/enrichment-delta",
             get(crate::search::delta),
@@ -181,7 +196,7 @@ fn router(state: AppState) -> Router {
     Router::new()
         .merge(protected)
         .route("/v1/health", get(health))
-        .route("/v1/status", get(status))
+        .merge(tools_api)
         .layer(middleware::from_fn_with_state(
             Arc::new(Semaphore::new(MAX_REQUESTS)),
             bound_requests,

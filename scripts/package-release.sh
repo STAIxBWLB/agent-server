@@ -23,14 +23,18 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$dist"
 dist="$(cd "$dist" && pwd)"
 stage="$(mktemp -d)"
-trap 'rm -f -- "$stage/asrv" "$stage/LICENSE"; rmdir -- "$stage"' EXIT
+trap 'rm -rf -- "$stage"' EXIT
 install -m 0755 "$binary" "$stage/asrv"
 install -m 0644 "$root/LICENSE" "$stage/LICENSE"
+mkdir -p "$stage/skills/asrv"
+install -m 0644 "$root/skills/asrv/SKILL.md" "$stage/skills/asrv/SKILL.md"
+# Keep the paths reported by the binary in agreement with the shipped layout.
+"$stage/asrv" manifest --json | jq -e '.skills == [{"name":"asrv","path":"skills/asrv"}]' >/dev/null
 "$stage/asrv" --json version | jq -e --arg version "${tag#v}" '.version == $version' >/dev/null
 
 stem="asrv-$tag-$target"
 # Exclude local macOS metadata from installable archives.
-COPYFILE_DISABLE=1 tar -C "$stage" -czf "$dist/$stem.tar.gz" asrv LICENSE
+COPYFILE_DISABLE=1 tar -C "$stage" -czf "$dist/$stem.tar.gz" asrv LICENSE skills/asrv/SKILL.md
 (
   cd "$dist"
   shasum -a 256 "$stem.tar.gz" > "$stem.sha256"

@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Tool manifest fields consumed by agent-suite",
+  "type": "object",
+  "required": ["version"],
+  "properties": {
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)(-[0-9A-Za-z-]+([.][0-9A-Za-z-]+)*)?([+][0-9A-Za-z-]+([.][0-9A-Za-z-]+)*)?$"
+    },
+    "name": { "type": ["string", "null"] },
+    "mcp": {
+      "type": ["object", "null"],
+      "required": ["server"],
+      "properties": {
+        "server": { "type": "string" },
+        "shared": { "type": "boolean", "default": false },
+        "env": { "type": "array", "items": { "type": "string", "minLength": 1, "pattern": "^[^=]+$" } },
+        "tools": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "type": "string" },
+              {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                  "name": { "type": "string" },
+                  "readOnly": { "type": ["boolean", "null"] }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "consolePlugin": { "$ref": "#/$defs/plugin" },
+    "console_plugin": { "$ref": "#/$defs/plugin" },
+    "consoleApi": { "$ref": "#/$defs/api" },
+    "console_api": { "$ref": "#/$defs/api" },
+    "instructionBlock": { "anyOf": [{ "$ref": "#/$defs/path" }, { "type": "null" }] },
+    "instruction_block": { "anyOf": [{ "$ref": "#/$defs/path" }, { "type": "null" }] },
+    "skills": {
+      "type": ["array", "null"],
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/path" },
+          {
+            "type": "object",
+            "required": ["name", "path"],
+            "properties": {
+              "name": { "type": "string" },
+              "path": { "$ref": "#/$defs/path" }
+            }
+          }
+        ]
+      }
+    },
+    "requires": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "required": ["tool", "version"],
+        "properties": {
+          "tool": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$" },
+          "version": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "api": { "type": ["integer", "null"], "minimum": 0, "maximum": 4294967295 },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*(?:^|/)[.]{1,2}(?:/|$))[^/]+(?:/[^/]+)*$"
+    },
+    "plugin": {
+      "type": ["object", "null"],
+      "required": ["path"],
+      "properties": {
+        "path": { "$ref": "#/$defs/path" },
+        "priority": { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 },
+        "tool": { "type": ["string", "null"], "pattern": "^[a-z][a-z0-9-]{1,15}$" },
+        "api": { "$ref": "#/$defs/api" }
+      }
+    }
+  }
+}

@@ -34,6 +34,12 @@ impl Color {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Serve MCP over newline-delimited stdio.
+    Mcp(crate::mcp::McpCommand),
+    /// Print the tool manifest as JSON.
+    Manifest,
+    /// Print MCP setup instructions.
+    Setup,
     /// Start the HTTP server.
     Serve {
         #[arg(long, default_value = "127.0.0.1")]

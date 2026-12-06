@@ -5,6 +5,10 @@ mod cli;
 mod index_admin;
 #[path = "cmd/lineage.rs"]
 mod lineage;
+#[path = "cmd/manifest.rs"]
+mod manifest;
+#[path = "cmd/mcp.rs"]
+mod mcp;
 mod probe;
 #[path = "cmd/proposals.rs"]
 mod proposals;
@@ -12,6 +16,8 @@ mod proposals;
 mod push;
 #[path = "cmd/search.rs"]
 mod search;
+#[path = "cmd/setup.rs"]
+mod setup;
 #[path = "cmd/vmem_sync.rs"]
 mod vmem_sync;
 
@@ -108,6 +114,9 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
                 ],
             )
         }
+        Command::Mcp(command) => mcp::run(command).await,
+        Command::Manifest => manifest::run(),
+        Command::Setup => setup::run(cli),
         Command::Lineage(command) => lineage::run(cli, command).await,
         Command::Search(command) => search::run(cli, command).await,
         Command::VmemSync(command) => vmem_sync::run(command).await,
