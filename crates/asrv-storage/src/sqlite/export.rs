@@ -34,7 +34,7 @@ fn table_exists(source: &Connection, table: &str) -> MigrationResult<bool> {
 
 fn source_preflight(source: &Connection) -> MigrationResult<(u32, SkippedStages, u64)> {
     let schema = asrv_index::schema_version(source).map_err(|_| MigrationError::Source)?;
-    if !matches!(schema, 13 | 14 | SQLITE_SCHEMA) {
+    if !(13..=SQLITE_SCHEMA).contains(&schema) {
         return Err(MigrationError::SourceSchema(schema));
     }
     let oversized: bool = source
@@ -151,6 +151,10 @@ impl Snapshot<'_> {
         PROJECTIONS
             .iter()
             .copied()
+            .filter(|projection| {
+                self.schema >= 17
+                    || !matches!(projection.table.name, "distill_jobs" | "capture_sources")
+            })
             .map(|mut projection| {
                 if self.schema == 13 && projection.table.name == "llm_usage" {
                     projection.query = "SELECT id,job_id,task_class,provider,model,prompt_tokens,

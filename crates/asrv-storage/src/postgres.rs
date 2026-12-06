@@ -814,11 +814,18 @@ mod tests {
                 privacy_tier: PrivacyTier::Standard,
             }])
             .unwrap();
-        storage.client().unwrap().batch_execute(
-            "ALTER TABLE items DROP COLUMN cjk_document, DROP COLUMN cjk_text, DROP COLUMN cjk_exact;
+        let mut client = storage.client().unwrap();
+        client
+            .batch_execute(include_str!("postgres/proposal_lifecycle.sql"))
+            .unwrap();
+        client.batch_execute(
+            "DROP TABLE capture_sources, distill_jobs;
+             ALTER TABLE proposals DROP CONSTRAINT proposals_privacy_tier;
+             ALTER TABLE items DROP COLUMN cjk_document, DROP COLUMN cjk_text, DROP COLUMN cjk_exact;
              ALTER TABLE llm_usage DROP COLUMN recorded_at;
              UPDATE schema_version SET version=4",
         ).unwrap();
+        drop(client);
         drop(storage);
         let migrated = PostgresStorageBackend::connect(&url, &schema).unwrap();
         let hits = migrated

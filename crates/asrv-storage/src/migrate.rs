@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{postgres::import, sqlite::export};
 
-pub(crate) const SQLITE_SCHEMA: u32 = 15;
+pub(crate) const SQLITE_SCHEMA: u32 = 17;
 const TARGET_SCHEMA: &str = "asrv";
 const SECRET_LIMIT: u64 = 4096;
 
@@ -35,7 +35,7 @@ impl fmt::Display for MigrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Source => f.write_str("The SQLite snapshot cannot be read. Check --from and use a consistent asrv database."),
-            Self::SourceSchema(found) => write!(f, "Unsupported SQLite schema {found}. This migration supports schemas 13, 14 and {SQLITE_SCHEMA}; use the matching asrv release to upgrade or migrate the source."),
+            Self::SourceSchema(found) => write!(f, "Unsupported SQLite schema {found}. This migration supports schemas 13 through {SQLITE_SCHEMA}; use the matching asrv release to upgrade or migrate the source."),
             Self::SourceChanged => f.write_str("The SQLite source changed during migration. Stop its writers, drop the target migration schema if it was initialized, and rerun."),
             Self::Target => f.write_str("The PostgreSQL target cannot be opened or committed. Check the endpoint, authentication, TLS and schema permissions before retrying."),
             Self::TargetSchema => f.write_str("The PostgreSQL target schema is incompatible. Use an empty target initialized by this asrv release."),
