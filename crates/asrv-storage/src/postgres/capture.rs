@@ -80,7 +80,7 @@ pub(super) fn finish(
         &[&lease.id],
     )?;
     tx.execute(
-        "UPDATE jobs SET state='completed',leased_until=NULL,error_class=NULL,enrichment_error_class=NULL WHERE id=$1",
+        "UPDATE jobs SET state='completed',leased_until=NULL,error_class=NULL WHERE id=$1",
         &[&lease.id],
     )?;
     tx.commit()?;
