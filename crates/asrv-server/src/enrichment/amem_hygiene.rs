@@ -46,12 +46,16 @@ impl HygieneStatus {
             return;
         }
         if matches!(next, Self::Misconfigured(_) | Self::ScanFailed) {
-            let report = next.report();
-            eprintln!(
-                "amem hygiene {}: {} {}",
-                report["state"].as_str().unwrap_or_default(),
-                report["cause"].as_str().unwrap_or_default(),
-                report["next"].as_str().unwrap_or_default(),
+            // The cause stays in /v1/status; the log names the state only.
+            let state = if matches!(next, Self::ScanFailed) {
+                "scan_failed"
+            } else {
+                "misconfigured"
+            };
+            crate::log::emit(
+                crate::log::Level::Error,
+                "hygiene.status",
+                &[("state", state.into())],
             );
         }
         *self = next;

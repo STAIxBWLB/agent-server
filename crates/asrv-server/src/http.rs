@@ -37,7 +37,7 @@ use crate::{
     access_jwt::AccessVerifier,
     auth::{Authenticated, Principal},
     enrichment::amem_hygiene::HygieneStatus,
-    read_token,
+    log, read_token,
 };
 
 const MAX_CONNECTIONS: usize = 128;
@@ -94,6 +94,15 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         lifetime: CONNECTION_LIFETIME,
     };
     let screen_policy = Arc::new(RwLock::new(screen_policy));
+    log::emit(
+        log::Level::Info,
+        "server.start",
+        &[
+            ("port", config.address.port().into()),
+            ("storage", storage_driver.as_str().into()),
+            ("worker", (!config.no_worker).into()),
+        ],
+    );
     let hygiene_status = Arc::new(RwLock::new(HygieneStatus::Disabled));
     let worker = (!config.no_worker).then(|| {
         tokio::spawn(work_loop(
@@ -126,6 +135,15 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
     }
     // The synchronous PostgreSQL client owns a runtime and closes on a blocking thread.
     let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
+    log::emit(
+        if result.is_ok() {
+            log::Level::Info
+        } else {
+            log::Level::Error
+        },
+        "server.stop",
+        &[("clean", result.is_ok().into())],
+    );
     result
 }
 
@@ -447,6 +465,7 @@ async fn work_loop(
     shutdown: impl Future<Output = ()>,
 ) {
     tokio::pin!(shutdown);
+    log::emit(log::Level::Info, "worker.start", &[]);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_config_error = None;
@@ -481,10 +500,10 @@ async fn work_loop(
             Ok(Err(error)) => {
                 let cause = error.to_string();
                 if last_config_error.as_deref() != Some(cause.as_str()) {
-                    eprintln!(
-                        "vmem enrichment configuration failed: {cause} {}",
-                        crate::enrichment::vmem_enrich::CONFIG_NEXT
-                    );
+                    let mut fields = vec![("worker", log::Value::Str(asrv_storage::VMEM_ENRICH))];
+                    fields.extend(log::provider_fields(&error));
+                    fields.push(("next", crate::enrichment::vmem_enrich::CONFIG_NEXT.into()));
+                    log::emit(log::Level::Error, "provider.config_error", &fields);
                     last_config_error = Some(cause);
                 }
                 None
@@ -514,8 +533,19 @@ async fn work_loop(
                     hygiene_skipped = hygiene_skipped.saturating_add(scan.skipped_missing_time);
                     if previous > 0 && hygiene_after == 0 {
                         if hygiene_skipped != last_hygiene_skipped {
-                            eprintln!(
-                                "amem hygiene skipped {hygiene_skipped} neighbor checks without authored time. Re-push the original entries to restore their authored timestamps."
+                            log::emit(
+                                log::Level::Warn,
+                                "hygiene.skipped_missing_time",
+                                &[
+                                    (
+                                        "count",
+                                        i64::try_from(hygiene_skipped).unwrap_or(i64::MAX).into(),
+                                    ),
+                                    (
+                                        "next",
+                                        "Re-push the original entries to restore their authored timestamps.".into(),
+                                    ),
+                                ],
                             );
                             last_hygiene_skipped = hygiene_skipped;
                         }
@@ -533,8 +563,13 @@ async fn work_loop(
         let _policy_guard = policy.read().await;
         let Ok(_dispatch_guard) = dispatch_lock(data_dir.clone(), true).await else {
             if !dispatch_lock_failed {
-                eprintln!(
-                    "Cannot acquire the worker dispatch lock. Check data directory permissions and available resources. The worker will retry."
+                log::emit(
+                    log::Level::Error,
+                    "worker.dispatch_lock_failed",
+                    &[(
+                        "next",
+                        "Check data directory permissions and available resources. The worker will retry.".into(),
+                    )],
                 );
                 dispatch_lock_failed = true;
             }
@@ -570,31 +605,78 @@ async fn work_loop(
                 )
                 .await
                 .err()
-                .map(|error| crate::embed_worker::failure_class(&error))
+                .map(|error| {
+                    let provider = match &error {
+                        ServerError::EmbeddingProvider(error) => Some(log::provider_fields(error)),
+                        _ => None,
+                    };
+                    (crate::embed_worker::failure_class(&error), provider)
+                })
             } else if job.kind == asrv_storage::VMEM_ENRICH {
                 let worker = enricher.expect("enrichment leases require a loaded enricher");
                 let result = worker.run(&storage, job.clone()).await;
-                result.err().map(|error| error.job_class())
+                result.err().map(enrichment_failure)
             } else if job.kind == asrv_storage::AMEM_HYGIENE {
                 let worker = hygiene.expect("hygiene leases require a loaded provider");
                 let result = worker.run(&storage, job.clone()).await;
-                result.err().map(|error| error.job_class())
+                result.err().map(enrichment_failure)
             } else {
-                Some(JobErrorClass::UnsupportedKind)
+                Some((JobErrorClass::UnsupportedKind, None))
             }
         })
         .await;
-        let Some(Some(error)) = outcome else {
-            continue;
+        let kind = log::job_kind(&job.kind);
+        let job_fields = [
+            ("kind", log::Value::Str(kind)),
+            ("jobId", job.id.into()),
+            ("attempt", job.attempt.into()),
+        ];
+        let (error, provider) = match outcome {
+            None => {
+                log::emit(log::Level::Warn, "job.lease_refused", &job_fields);
+                continue;
+            }
+            Some(None) => {
+                log::emit(log::Level::Info, "job.completed", &job_fields);
+                continue;
+            }
+            Some(Some(failure)) => failure,
         };
+        if let Some(provider) = provider {
+            let mut fields = job_fields.to_vec();
+            fields.extend(provider);
+            log::emit(log::Level::Warn, "provider.error", &fields);
+        }
         let storage = Arc::clone(&storage);
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(now) = crate::unix_seconds() {
-                let _ = storage.fail_job(&job, now, error);
-            }
+        let failed = tokio::task::spawn_blocking(move || {
+            let now = crate::unix_seconds().ok()?;
+            storage.fail_job(&job, now, error).ok()
         })
         .await;
+        let mut fields = job_fields.to_vec();
+        fields.push(("class", error.as_str().into()));
+        fields.push(("terminal", error.is_terminal().into()));
+        fields.push(("recorded", matches!(failed, Ok(Some(true))).into()));
+        let level = if error.is_terminal() {
+            log::Level::Error
+        } else {
+            log::Level::Warn
+        };
+        log::emit(level, "job.failed", &fields);
     }
+    log::emit(log::Level::Info, "worker.stop", &[]);
+}
+
+type JobFailure = (JobErrorClass, Option<Vec<(&'static str, log::Value)>>);
+
+fn enrichment_failure(error: crate::enrichment::vmem_enrich::EnrichmentError) -> JobFailure {
+    let provider = match &error {
+        crate::enrichment::vmem_enrich::EnrichmentError::Provider(error) => {
+            Some(log::provider_fields(error))
+        }
+        _ => None,
+    };
+    (error.job_class(), provider)
 }
 
 /// Only LLM-backed jobs wait on a slow provider, so only they get its longer lease.
@@ -739,6 +821,117 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn worker_logs_are_content_free_json() {
+        const NOTE: &str = "Sentinel note text 7f3c about the quarterly plan.";
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StorageBackend> =
+            Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(String::new()));
+        let received = Arc::clone(&seen);
+        // The fake provider echoes the whole prompt back, so a leak would reach the worker.
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |body: String| {
+                received.lock().unwrap().push_str(&body);
+                async move {
+                    Json(json!({
+                        "model": "served-model",
+                        "usage": {"prompt_tokens": 9, "completion_tokens": 4},
+                        "choices": [{"finish_reason": "stop", "message": {"content": body}}]
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        std::fs::write(
+            dir.path().join("config.json"),
+            json!({
+                "activeVmemEnrichment": "fixture",
+                "llmProviders": {"fixture": {
+                    "endpoint": endpoint, "model": "requested-model", "version": "1",
+                    "onPrem": true, "allowGatewayFallback": false,
+                    "acceptedResponseModels": ["served-model"]
+                }}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let key = asrv_storage::ItemKey {
+            scope: asrv_storage::ItemScope::Vmem,
+            scope_id: "vault".into(),
+            item_id: "note".into(),
+        };
+        let sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(NOTE));
+        storage
+            .upsert_items(&[asrv_storage::IndexItem {
+                key: &key,
+                machine_id: "test",
+                session_id: None,
+                content_sha256: &sha,
+                body: NOTE,
+                privacy_tier: asrv_storage::PrivacyTier::Standard,
+            }])
+            .unwrap();
+
+        let watched = Arc::clone(&storage);
+        let done = async move {
+            while watched.stats().unwrap().jobs.dead_letter == 0 {
+                sleep(Duration::from_millis(25)).await;
+            }
+        };
+        let ((), lines) = tokio::time::timeout(
+            Duration::from_secs(20),
+            log::capture::lines(work_loop(
+                Arc::clone(&storage),
+                dir.path().to_path_buf(),
+                Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
+                Arc::new(RwLock::new(HygieneStatus::Disabled)),
+                done,
+            )),
+        )
+        .await
+        .expect("the enrichment job dead-letters");
+        server.abort();
+
+        assert!(seen.lock().unwrap().contains("Sentinel note text 7f3c"));
+        let events: Vec<serde_json::Value> = lines
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("each log line is one JSON object"))
+            .collect();
+        let names: Vec<&str> = events
+            .iter()
+            .map(|event| event["event"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.first(), Some(&"worker.start"));
+        assert_eq!(names.last(), Some(&"worker.stop"));
+        let provider = events
+            .iter()
+            .find(|event| event["event"] == "provider.error")
+            .expect("provider error logged");
+        assert_eq!(provider["kind"], asrv_storage::VMEM_ENRICH);
+        assert_eq!(provider["providerError"], "response");
+        let failed = events
+            .iter()
+            .find(|event| event["event"] == "job.failed")
+            .expect("job outcome logged");
+        assert_eq!(failed["class"], "enrichment_response");
+        assert_eq!(failed["terminal"], true);
+        assert_eq!(failed["recorded"], true);
+        let all = lines.join("\n");
+        for secret in [
+            "Sentinel",
+            "7f3c",
+            "quarterly",
+            sha.as_str(),
+            "served-model",
+        ] {
+            assert!(!all.contains(secret), "log leaked {secret}: {all}");
+        }
+    }
 
     #[tokio::test]
     async fn work_loop_retries_after_dispatch_lock_failure() {

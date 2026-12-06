@@ -706,7 +706,7 @@ impl StorageBackend for SqliteStorageBackend {
 }
 
 impl JobErrorClass {
-    pub(super) fn is_terminal(self) -> bool {
+    pub fn is_terminal(self) -> bool {
         matches!(
             self,
             Self::EmbeddingConfig
@@ -732,7 +732,7 @@ impl JobErrorClass {
         }
     }
 
-    pub(super) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::UnsupportedKind => "unsupported_kind",
             Self::LeaseExpired => "lease_expired",
