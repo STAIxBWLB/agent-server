@@ -46,6 +46,29 @@ use std::{error::Error, path::Path, time::Duration};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
+/// Rejected `extend_job_lease` duration: zero, fractional seconds, or past `i64` time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseDurationError;
+
+impl std::fmt::Display for LeaseDurationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid lease duration: use a whole, nonzero number of seconds")
+    }
+}
+
+impl Error for LeaseDurationError {}
+
+/// Lease deadline for `extend_job_lease`, never silently truncated or saturated.
+pub(crate) fn lease_deadline(now: i64, lease_for: Duration) -> Result<i64> {
+    if lease_for.is_zero() || lease_for.subsec_nanos() != 0 {
+        return Err(Box::new(LeaseDurationError));
+    }
+    i64::try_from(lease_for.as_secs())
+        .ok()
+        .and_then(|secs| now.checked_add(secs))
+        .ok_or_else(|| Box::new(LeaseDurationError) as _)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stats {
     pub schema_version: u32,

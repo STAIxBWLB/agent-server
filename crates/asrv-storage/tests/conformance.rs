@@ -32,6 +32,8 @@ macro_rules! core_cases {
             terminalizes_legacy_rows_at_the_ceiling_including_held_leases,
             recovers_many_expired_legacy_leases_concurrently,
             extending_a_lease_never_shortens_it,
+            dead_letters_failed_legacy_rows_at_the_ceiling,
+            extend_job_lease_rejects_invalid_durations,
             advances_scoped_cursors_monotonically,
             ingests_vmem_with_replay_and_revision_fences,
             embeds_exact_float32_vectors_with_stable_ties,

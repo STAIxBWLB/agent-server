@@ -104,7 +104,7 @@ pub(super) fn extend(
     now: i64,
     duration: Duration,
 ) -> Result<bool> {
-    let until = now.saturating_add(i64::try_from(duration.as_secs())?);
+    let until = crate::lease_deadline(now, duration)?;
     Ok(client.execute(
         "UPDATE jobs SET leased_until=GREATEST(leased_until,$4)
          WHERE id=$1 AND attempts=$2 AND state='leased' AND leased_until>$3",

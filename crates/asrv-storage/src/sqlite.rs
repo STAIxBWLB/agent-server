@@ -626,7 +626,7 @@ impl StorageBackend for SqliteStorageBackend {
     }
 
     fn extend_job_lease(&self, lease: &JobLease, now: i64, lease_for: Duration) -> Result<bool> {
-        let until = now.saturating_add(i64::try_from(lease_for.as_secs())?);
+        let until = crate::lease_deadline(now, lease_for)?;
         Ok(self.lock()?.execute(
             "UPDATE jobs SET leased_until = max(leased_until, ?4)
              WHERE id = ?1 AND attempts = ?2 AND state = 'leased' AND leased_until > ?3",
@@ -745,6 +745,101 @@ impl JobErrorClass {
 mod tests {
     use super::*;
     use crate::{ItemKey, ItemScope, PrivacyTier};
+
+    #[test]
+    fn normalizes_legacy_rows_without_error_class_or_above_the_ceiling() {
+        let data = tempfile::tempdir().unwrap();
+        let storage = SqliteStorageBackend::open(data.path()).unwrap();
+        let ceiling = i64::from(crate::MAX_TOTAL_ATTEMPTS);
+        type LegacyRow<'a> = (&'a str, &'a str, &'a str, i64, i64, Option<i64>);
+        let rows: [LegacyRow; 5] = [
+            (
+                "queued-above",
+                crate::VMEM_ENRICH,
+                "queued",
+                ceiling + 1,
+                90,
+                None,
+            ),
+            (
+                "dead-unclassified",
+                crate::VMEM_ENRICH,
+                "dead_letter",
+                3,
+                3,
+                None,
+            ),
+            (
+                "failed-at",
+                crate::AMEM_HYGIENE,
+                "failed",
+                ceiling,
+                ceiling,
+                None,
+            ),
+            ("held", crate::VMEM_ENRICH, "leased", ceiling, 90, Some(500)),
+            (
+                "embed",
+                crate::EMBED_BATCH,
+                "queued",
+                ceiling + 10,
+                90,
+                None,
+            ),
+        ];
+        {
+            let connection = storage.lock().unwrap();
+            for (key, kind, state, attempts, max, until) in rows {
+                connection
+                    .execute(
+                        "INSERT INTO jobs(dedupe_key, kind, state, available_at, leased_until, attempts, max_attempts)
+                         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)",
+                        params![key, kind, state, until, attempts, max],
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(storage.normalize_retry_budgets().unwrap(), 4);
+        assert_eq!(storage.normalize_retry_budgets().unwrap(), 0);
+        let connection = storage.lock().unwrap();
+        let row = |key: &str| {
+            connection
+                .query_row(
+                    "SELECT state, attempts, max_attempts, error_class FROM jobs WHERE dedupe_key = ?1",
+                    [key],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    },
+                )
+                .unwrap()
+        };
+        let transient = Some("transient".to_owned());
+        assert_eq!(
+            row("queued-above"),
+            (
+                "dead_letter".into(),
+                ceiling + 1,
+                ceiling + 1,
+                transient.clone()
+            )
+        );
+        assert_eq!(
+            row("dead-unclassified"),
+            ("dead_letter".into(), 3, 3, transient.clone())
+        );
+        assert_eq!(
+            row("failed-at"),
+            ("dead_letter".into(), ceiling, ceiling, transient)
+        );
+        // A held lease keeps its state and class; only its budget is clamped.
+        assert_eq!(row("held"), ("leased".into(), ceiling, ceiling, None));
+        assert_eq!(row("embed"), ("queued".into(), ceiling + 10, 90, None));
+    }
 
     #[test]
     fn version_one_database_upgrades_and_searches_through_storage_contract() {
