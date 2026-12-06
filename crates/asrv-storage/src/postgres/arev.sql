@@ -1,4 +1,4 @@
-CREATE TABLE arev_reviews (
+CREATE TABLE IF NOT EXISTS arev_reviews (
     project_id TEXT NOT NULL,
     packet_id TEXT NOT NULL,
     head_sha TEXT NOT NULL,
@@ -12,7 +12,7 @@ CREATE TABLE arev_reviews (
     ingested_at BIGINT NOT NULL,
     PRIMARY KEY (project_id, packet_id, head_sha, record_id)
 );
-CREATE TABLE arev_resolutions (
+CREATE TABLE IF NOT EXISTS arev_resolutions (
     project_id TEXT NOT NULL,
     finding_id TEXT NOT NULL,
     head_sha TEXT NOT NULL,
@@ -25,7 +25,7 @@ CREATE TABLE arev_resolutions (
     ingested_at BIGINT NOT NULL,
     PRIMARY KEY (project_id, finding_id, head_sha, at)
 );
-CREATE TABLE arev_cursors (
+CREATE TABLE IF NOT EXISTS arev_cursors (
     machine_id TEXT NOT NULL,
     source TEXT NOT NULL,
     cursor TEXT NOT NULL,
