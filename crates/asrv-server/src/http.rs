@@ -184,7 +184,10 @@ impl EmbeddedWorker {
         let mut handle = self.handle;
         if tokio::time::timeout(grace, &mut handle).await.is_err() {
             handle.abort();
-            let _ = handle.await;
+            // The worker may have completed normally just as the timeout fired.
+            if handle.await.is_err_and(|error| error.is_cancelled()) {
+                log::emit(log::Level::Warn, "worker.stop", &[("forced", true.into())]);
+            }
         }
     }
 }
@@ -921,6 +924,30 @@ mod tests {
             })
             .collect();
         assert_eq!(events, ["worker.start", "worker.stop"]);
+    }
+
+    #[tokio::test]
+    async fn embedded_worker_logs_forced_stop_after_grace() {
+        let ((), lines) = log::capture::lines(async {
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let (started, running) = tokio::sync::oneshot::channel();
+            let handle = tokio::spawn(async move {
+                let _ = started.send(());
+                let _ = stopped.await;
+                std::future::pending::<()>().await;
+            });
+            running.await.unwrap();
+            EmbeddedWorker { stop, handle }
+                .stop(Duration::from_millis(10))
+                .await;
+        })
+        .await;
+
+        assert_eq!(lines.len(), 1);
+        let event: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(event["event"], "worker.stop");
+        assert_eq!(event["level"], "warn");
+        assert_eq!(event["forced"], true);
     }
 
     #[tokio::test]
