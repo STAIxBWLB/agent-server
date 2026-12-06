@@ -569,6 +569,24 @@ impl StorageBackend for SqliteStorageBackend {
              WHERE state = 'leased' AND leased_until <= ?1",
             [now],
         )?;
+        // Budgets granted under an older policy never exceed the enrichment ceiling, and
+        // terminalized rows always carry an error class so dead letters stay listable.
+        transaction.execute(
+            "UPDATE jobs SET max_attempts = max(attempts, min(max_attempts, ?1)),
+                error_class = CASE WHEN state <> 'leased' AND error_class IS NULL
+                        AND enrichment_error_class IS NULL AND (state = 'dead_letter' OR attempts >= ?1)
+                    THEN 'transient' ELSE error_class END,
+                state = CASE WHEN state IN ('queued', 'failed') AND attempts >= ?1
+                    THEN 'dead_letter' ELSE state END
+             WHERE kind IN (?2, ?3) AND (max_attempts > ?1
+                OR (state IN ('queued', 'failed') AND attempts >= ?1)
+                OR (state = 'dead_letter' AND error_class IS NULL AND enrichment_error_class IS NULL))",
+            params![
+                crate::MAX_TOTAL_ATTEMPTS,
+                crate::VMEM_ENRICH,
+                crate::AMEM_HYGIENE
+            ],
+        )?;
         let lease = transaction
             .query_row(
                 "UPDATE jobs SET state = 'leased', attempts = attempts + 1, leased_until = ?2
@@ -601,6 +619,15 @@ impl StorageBackend for SqliteStorageBackend {
             .optional()?;
         transaction.commit()?;
         Ok(lease)
+    }
+
+    fn extend_job_lease(&self, lease: &JobLease, now: i64, lease_for: Duration) -> Result<bool> {
+        let until = now.saturating_add(i64::try_from(lease_for.as_secs())?);
+        Ok(self.lock()?.execute(
+            "UPDATE jobs SET leased_until = max(leased_until, ?4)
+             WHERE id = ?1 AND attempts = ?2 AND state = 'leased' AND leased_until > ?3",
+            params![lease.id, lease.attempt, now, until],
+        )? == 1)
     }
 
     fn complete_job(&self, lease: &JobLease, now: i64) -> Result<bool> {

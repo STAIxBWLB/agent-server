@@ -259,6 +259,8 @@ pub trait StorageBackend: Send + Sync {
         allow_vmem: bool,
         allow_hygiene: bool,
     ) -> Result<Option<JobLease>>;
+    /// Lengthen a held lease, never shorten it. Return false if it has expired or been superseded.
+    fn extend_job_lease(&self, lease: &JobLease, now: i64, lease_for: Duration) -> Result<bool>;
     /// Return false if this lease has expired or been superseded.
     fn complete_job(&self, lease: &JobLease, now: i64) -> Result<bool>;
     /// Return false if this lease has expired or been superseded.

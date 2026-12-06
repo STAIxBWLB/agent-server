@@ -41,6 +41,25 @@ pub(super) fn lease(
            available_at=leased_until,leased_until=NULL,error_class='lease_expired'
          FROM expired e WHERE j.id=e.id", &[&now],
     )?;
+    // Budgets granted under an older policy never exceed the enrichment ceiling. Rows another
+    // transaction holds are skipped, in id order, so concurrent workers cannot deadlock.
+    let ceiling = i64::from(crate::MAX_TOTAL_ATTEMPTS);
+    tx.execute(
+        "WITH stale AS (
+            SELECT id FROM jobs WHERE kind IN ('vmem_enrich','amem_hygiene') AND (max_attempts>$1
+              OR (state IN ('queued','failed') AND attempts>=$1)
+              OR (state='dead_letter' AND error_class IS NULL AND enrichment_error_class IS NULL))
+            ORDER BY id FOR UPDATE SKIP LOCKED
+         )
+         UPDATE jobs j SET max_attempts=GREATEST(j.attempts,LEAST(j.max_attempts,$1)),
+           error_class=CASE WHEN j.state<>'leased' AND j.error_class IS NULL
+                AND j.enrichment_error_class IS NULL AND (j.state='dead_letter' OR j.attempts>=$1)
+              THEN 'transient' ELSE j.error_class END,
+           state=CASE WHEN j.state IN ('queued','failed') AND j.attempts>=$1
+              THEN 'dead_letter' ELSE j.state END
+         FROM stale s WHERE j.id=s.id",
+        &[&ceiling],
+    )?;
     let row = tx.query_opt(
         "WITH next AS (
             SELECT id FROM jobs WHERE state IN ('queued','failed') AND available_at<=$1
@@ -69,6 +88,20 @@ pub(super) fn complete(client: &mut Client, lease: &JobLease, now: i64) -> Resul
         "UPDATE jobs SET state='completed',leased_until=NULL,error_class=NULL
          WHERE id=$1 AND attempts=$2 AND state='leased' AND leased_until>$3",
         &[&lease.id, &i64::from(lease.attempt), &now],
+    )? == 1)
+}
+
+pub(super) fn extend(
+    client: &mut Client,
+    lease: &JobLease,
+    now: i64,
+    duration: Duration,
+) -> Result<bool> {
+    let until = now.saturating_add(i64::try_from(duration.as_secs())?);
+    Ok(client.execute(
+        "UPDATE jobs SET leased_until=GREATEST(leased_until,$4)
+         WHERE id=$1 AND attempts=$2 AND state='leased' AND leased_until>$3",
+        &[&lease.id, &i64::from(lease.attempt), &now, &until],
     )? == 1)
 }
 

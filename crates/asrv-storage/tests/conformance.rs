@@ -28,6 +28,8 @@ macro_rules! core_cases {
         core_cases!(@run $factory, $enabled,
             deduplicates_jobs_and_fences_expired_leases_across_reopen,
             retries_failed_jobs_and_dead_letters_exhausted_crash_leases,
+            clamps_enrichment_budgets_persisted_by_older_versions,
+            extending_a_lease_never_shortens_it,
             advances_scoped_cursors_monotonically,
             ingests_vmem_with_replay_and_revision_fences,
             embeds_exact_float32_vectors_with_stable_ties,

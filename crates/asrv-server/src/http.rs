@@ -433,20 +433,13 @@ async fn work_loop(
             Err(_) => (None, HygieneStatus::ScanFailed),
         };
         hygiene_status.write().await.update(status);
-        let lease = [
-            enricher.as_ref().map(|worker| worker.job_lease()),
-            hygiene.as_ref().map(|worker| worker.job_lease()),
-        ]
-        .into_iter()
-        .flatten()
-        .fold(JOB_LEASE, Duration::max);
         let allow_hygiene = hygiene.is_some();
         let allow_vmem = enricher.is_some();
         let Ok(Some(job)) = tokio::task::spawn_blocking(move || {
             read_storage
                 .lease_configured_job(
                     crate::unix_seconds().ok()?,
-                    lease,
+                    JOB_LEASE,
                     allow_vmem,
                     allow_hygiene,
                 )
@@ -457,6 +450,23 @@ async fn work_loop(
         else {
             continue;
         };
+        // Only LLM-backed jobs wait on a slow provider, so only they get its longer lease.
+        let slow = if job.kind == asrv_storage::VMEM_ENRICH {
+            enricher.as_ref().map(|worker| worker.job_lease())
+        } else if job.kind == asrv_storage::AMEM_HYGIENE {
+            hygiene.as_ref().map(|worker| worker.job_lease())
+        } else {
+            None
+        };
+        if let Some(slow) = slow.filter(|slow| *slow > JOB_LEASE) {
+            let (held, lease) = (Arc::clone(&storage), job.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(now) = crate::unix_seconds() {
+                    let _ = held.extend_job_lease(&lease, now, slow);
+                }
+            })
+            .await;
+        }
         let _dispatch_guard = policy.read().await;
         let error = if job.kind == EMBED_BATCH {
             match crate::embed_worker::run_embed_batch(

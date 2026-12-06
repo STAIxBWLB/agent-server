@@ -658,3 +658,60 @@ pub fn cjk_search_preserves_runs_and_latin_ranking(factory: Factory) {
     );
     assert!(ids("사업단").is_empty());
 }
+
+pub fn clamps_enrichment_budgets_persisted_by_older_versions(factory: Factory) {
+    let data = tempdir().unwrap();
+    let storage = factory(&data);
+    storage
+        .enqueue_job(
+            NewJob {
+                dedupe_key: "legacy",
+                kind: asrv_storage::VMEM_ENRICH,
+                max_attempts: 90,
+            },
+            0,
+        )
+        .unwrap();
+    let mut now = 0;
+    for _ in 0..asrv_storage::MAX_TOTAL_ATTEMPTS {
+        now += 1000;
+        let lease = storage
+            .lease_configured_job(now, LEASE, true, false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            storage
+                .fail_job(&lease, now, JobErrorClass::Transient)
+                .unwrap()
+        );
+    }
+    now += 1000;
+    assert!(
+        storage
+            .lease_configured_job(now, LEASE, true, false)
+            .unwrap()
+            .is_none()
+    );
+    let dead = storage.list_dead_letter_jobs(5).unwrap();
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].attempts, asrv_storage::MAX_TOTAL_ATTEMPTS);
+}
+
+pub fn extending_a_lease_never_shortens_it(factory: Factory) {
+    let data = tempdir().unwrap();
+    let storage = factory(&data);
+    enqueue(storage.as_ref(), 3);
+    let lease = storage.lease_next_job(100, LEASE).unwrap().unwrap();
+    assert!(
+        storage
+            .extend_job_lease(&lease, 101, Duration::from_secs(60))
+            .unwrap()
+    );
+    assert!(
+        storage
+            .extend_job_lease(&lease, 102, Duration::from_secs(1))
+            .unwrap()
+    );
+    assert!(storage.lease_next_job(150, LEASE).unwrap().is_none());
+    assert!(storage.complete_job(&lease, 150).unwrap());
+}
