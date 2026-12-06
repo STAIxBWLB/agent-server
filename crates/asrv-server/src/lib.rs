@@ -20,7 +20,7 @@ use std::{
 
 pub use auth::{CreatedToken, create_token, read_token, revoke_token, rotate_token};
 pub use embed_worker::{stage_embedding, switch_embedding};
-pub use http::serve;
+pub use http::{serve, worker};
 pub use search::{DeltaResponse, SearchMode, SearchRequest, SearchScope};
 pub use storage_config::require_sqlite_storage;
 pub use vault::VaultTakeoverRequest;

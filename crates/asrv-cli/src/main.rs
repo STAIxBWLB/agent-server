@@ -151,6 +151,19 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
                     .unwrap_or("Check `asrv serve --help` for configuration."),
             )
         }),
+        Command::Worker { data_dir } => {
+            asrv_server::worker(data_dir.clone())
+                .await
+                .map_err(|error| {
+                    Failure::new(
+                        "could not start or run the worker",
+                        error.to_string(),
+                        error
+                            .schema_upgrade_hint()
+                            .unwrap_or("Check the data directory and `asrv worker --help`."),
+                    )
+                })
+        }
         Command::Token { command } => match command {
             TokenCommand::Create { out, data_dir } => {
                 token_destination(out.as_deref())?;

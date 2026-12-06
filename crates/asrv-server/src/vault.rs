@@ -55,7 +55,14 @@ pub(crate) async fn takeover(
     if !valid_id(&request.vault_id) || !valid_id(&request.machine_id) {
         return invalid_request();
     }
-    let guard = Arc::clone(&state.screen_policy).write_owned().await;
+    let Ok(guard) = state.write_screen_policy().await else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "Vault ownership could not be changed.",
+            "Check server storage health and retry the takeover.",
+        );
+    };
     let result = tokio::task::spawn_blocking(move || {
         let _guard = guard;
         state.storage.take_over_vault(
