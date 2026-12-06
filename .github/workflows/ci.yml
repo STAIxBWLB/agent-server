@@ -68,6 +68,18 @@ jobs:
         os: ${{ fromJSON(github.event.pull_request.draft == true && github.event.action != 'ready_for_review' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    services:
+      pgvector:
+        image: ${{ matrix.os == 'ubuntu-latest' && 'pgvector/pgvector:pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd' || '' }}
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -77,6 +89,11 @@ jobs:
       - run: rustup toolchain install 1.93.0 --profile minimal --component clippy --component rustfmt
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - run: scripts/check.sh
+      - if: matrix.os == 'ubuntu-latest'
+        env:
+          ASRV_TEST_PG_URL: postgres://postgres@localhost:${{ job.services.pgvector.ports[5432] }}/postgres
+          CARGO_BUILD_JOBS: 2
+        run: cargo test --locked -p asrv-storage --features postgres -- --test-threads=2
       - if: matrix.os == 'ubuntu-latest'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:

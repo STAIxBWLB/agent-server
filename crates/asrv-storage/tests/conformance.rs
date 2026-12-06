@@ -23,21 +23,36 @@ macro_rules! backend_tests {
     };
 }
 
-mod sqlite_backend {
-    use super::*;
-
-    mod core {
-        use super::{super::core, sqlite};
-        backend_tests!(
-            core,
-            sqlite,
+macro_rules! core_cases {
+    ($factory:path, $enabled:expr) => {
+        core_cases!(@run $factory, $enabled,
             deduplicates_jobs_and_fences_expired_leases_across_reopen,
             retries_failed_jobs_and_dead_letters_exhausted_crash_leases,
             advances_scoped_cursors_monotonically,
             ingests_vmem_with_replay_and_revision_fences,
             embeds_exact_float32_vectors_with_stable_ties,
             put_vectors_keeps_namespaces_separate,
+            amem_dedupe_preserves_attribution_and_fences_tier_changes,
         );
+    };
+    (@run $factory:path, $enabled:expr, $($case:ident),+ $(,)?) => {
+        $(
+            #[test]
+            fn $case() {
+                if $enabled {
+                    crate::core::$case($factory);
+                }
+            }
+        )+
+    };
+}
+
+mod sqlite_backend {
+    use super::*;
+
+    mod core {
+        use super::sqlite;
+        core_cases!(sqlite, true);
     }
 
     mod advanced {
@@ -56,5 +71,103 @@ mod sqlite_backend {
             lineage_filters_scopes_and_deletes_edges,
             lineage_bounds_depth_and_node_count_including_cycles,
         );
+    }
+}
+
+#[cfg(feature = "postgres")]
+mod postgres_backend {
+    use super::*;
+    use asrv_storage::{EmbeddingNamespace, PostgresStorageBackend, SearchFilter, StorageError};
+    use sha2::{Digest, Sha256};
+
+    fn enabled() -> bool {
+        std::env::var_os("ASRV_TEST_PG_URL").is_some()
+    }
+
+    fn postgres(data: &TempDir) -> Box<dyn StorageBackend> {
+        let url =
+            std::env::var("ASRV_TEST_PG_URL").expect("postgres tests require ASRV_TEST_PG_URL");
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(data.path().as_os_str().as_encoded_bytes())
+        );
+        let schema = format!("asrv_test_{}", &hash[..24]);
+        Box::new(
+            PostgresStorageBackend::connect(&url, &schema)
+                .unwrap_or_else(|error| panic!("open PostgreSQL fixture: {error}")),
+        )
+    }
+
+    mod core {
+        use super::{enabled, postgres};
+        core_cases!(postgres, enabled());
+    }
+
+    #[test]
+    fn postgres_concurrent_workers_lease_distinct_jobs() {
+        if !enabled() {
+            return;
+        }
+        use asrv_storage::NewJob;
+        use std::{sync::Barrier, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = postgres(&dir);
+        let second = postgres(&dir);
+        for dedupe_key in ["fixture-a", "fixture-b"] {
+            first
+                .enqueue_job(
+                    NewJob {
+                        dedupe_key,
+                        kind: "fixture",
+                        max_attempts: 3,
+                    },
+                    100,
+                )
+                .unwrap();
+        }
+        let both_ready = Barrier::new(2);
+        let ids = std::thread::scope(|threads| {
+            let lease = |storage: &dyn StorageBackend| {
+                both_ready.wait();
+                storage
+                    .lease_next_job(100, Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap()
+                    .id
+            };
+            let left = threads.spawn(move || lease(first.as_ref()));
+            let right = threads.spawn(move || lease(second.as_ref()));
+            [left.join().unwrap(), right.join().unwrap()]
+        });
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn postgres_refuses_oversize_vectors_and_unimplemented_operations() {
+        if !enabled() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let backend = postgres(&dir);
+        let ns = EmbeddingNamespace {
+            model: "fixture",
+            version: "1",
+            dimensions: 16001,
+        };
+        let limit = backend
+            .vector_search(&ns, &[], SearchFilter::default(), 1)
+            .unwrap_err();
+        assert!(matches!(
+            limit.downcast_ref::<StorageError>(),
+            Some(StorageError::PostgresDimensions)
+        ));
+        let unsupported = backend
+            .backup(dir.path().join("backup").as_path())
+            .unwrap_err();
+        assert!(matches!(
+            unsupported.downcast_ref::<StorageError>(),
+            Some(StorageError::PostgresUnsupported("backup"))
+        ));
     }
 }

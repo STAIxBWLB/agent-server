@@ -15,3 +15,18 @@ time = { version = "0.3", features = ["parsing"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[features]
+postgres = ["dep:postgres", "dep:r2d2", "dep:r2d2_postgres"]
+
+[dependencies.postgres]
+version = "=0.19.12"
+optional = true
+
+[dependencies.r2d2]
+version = "=0.8.10"
+optional = true
+
+[dependencies.r2d2_postgres]
+version = "=0.18.2"
+optional = true

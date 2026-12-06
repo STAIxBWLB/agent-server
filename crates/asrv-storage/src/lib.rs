@@ -5,6 +5,8 @@ mod hygiene;
 mod index_maintenance;
 mod ingest;
 mod llm;
+#[cfg(feature = "postgres")]
+mod postgres;
 mod proposals;
 mod sqlite;
 mod vmem_enrichment;
@@ -28,6 +30,8 @@ pub use ingest::{
     valid_vmem_stem,
 };
 pub use llm::{LlmTaskClass, LlmUsage, LlmUsageStatus};
+#[cfg(feature = "postgres")]
+pub use postgres::{PostgresStorageBackend, StorageError};
 pub use proposals::*;
 pub use sqlite::SqliteStorageBackend;
 pub use vmem_enrichment::{VMEM_ENRICH, VmemEnrichmentInput, VmemEnrichmentRecipe};
