@@ -64,6 +64,7 @@ macro_rules! advanced_cases {
             worker_skips_enrichment_without_a_provider_and_prefers_later_embedding_jobs,
             amem_reconciliation_fences_stale_manifests_and_only_withdraws_the_selected_slice,
             proposals_commit_only_for_current_sources,
+            proposal_lifecycle_preserves_rejection_and_link_binding,
             rescreen_and_delete_remove_current_rows,
             hygiene_requires_times_and_preserves_pair_provenance,
             usage_round_trips_operational_metadata,
