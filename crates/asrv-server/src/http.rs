@@ -84,10 +84,12 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
             .await
             .map_err(|_| ServerError::Storage)??;
     let normalized = Arc::clone(&storage);
-    tokio::task::spawn_blocking(move || normalized.normalize_retry_budgets())
-        .await
-        .map_err(|_| ServerError::Storage)?
-        .map_err(|_| ServerError::Storage)?;
+    let normalized =
+        tokio::task::spawn_blocking(move || normalized.normalize_retry_budgets()).await;
+    if !matches!(normalized, Ok(Ok(_))) {
+        let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
+        return Err(ServerError::Storage);
+    }
     let tcp = match TcpListener::bind(config.address).await {
         Ok(tcp) => tcp,
         Err(_) => {
