@@ -1108,7 +1108,7 @@ fi
 }
 
 #[test]
-fn sqlite_file_commands_refuse_postgres_before_opening_files() {
+fn sqlite_backup_refuses_postgres_before_opening_files() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("config.json"),
@@ -1116,18 +1116,37 @@ fn sqlite_file_commands_refuse_postgres_before_opening_files() {
     )
     .unwrap();
     let dest = dir.path().join("backup.db");
-    for args in [
-        vec!["backup", "--out", dest.to_str().unwrap()],
-        vec!["index", "rebuild", "--provider", "fixture"],
-        vec!["index", "switch", "--namespace", "fixture", "--confirm"],
-    ] {
-        let output = run(dir.path(), &args);
-        assert!(!output.status.success());
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains("storage.driver is postgres"), "{error}");
-        assert!(!error.contains("never-print-this"));
-    }
+    let output = run(dir.path(), &["backup", "--out", dest.to_str().unwrap()]);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("storage.driver is postgres"), "{error}");
+    assert!(error.contains("pg_dump"), "{error}");
+    assert!(!error.contains("never-print-this"));
     assert!(!dest.exists());
+    assert!(!dir.path().join("server.db").exists());
+}
+
+#[cfg(not(feature = "postgres"))]
+#[test]
+fn index_admin_requires_postgres_feature_for_postgres_storage() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"storage":{"driver":"postgres"},"embeddingProviders":{"local":{"endpoint":"http://127.0.0.1:1/v1","model":"fixture-embed","version":"1","dimensions":2,"onPrem":true}}}"#,
+    ).unwrap();
+    for args in [
+        &["index", "rebuild", "--provider", "local"][..],
+        &["index", "switch", "--namespace", "fixture", "--confirm"],
+    ] {
+        let result = run(dir.path(), args);
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("no PostgreSQL backend"), "{error}");
+        assert!(
+            error.contains("rebuild asrv with --features postgres"),
+            "{error}"
+        );
+    }
     assert!(!dir.path().join("server.db").exists());
 }
 
@@ -1138,16 +1157,143 @@ async fn serve_selects_postgres_and_routes_ingest_search_and_status() {
 
     use serde_json::json;
     use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let Ok(url) = std::env::var("ASRV_TEST_PG_URL") else {
         return;
     };
     let dir = tempdir().unwrap();
+    let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider_address = provider.local_addr().unwrap();
+    let fake = tokio::spawn(async move {
+        let (mut request, _) = provider.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            assert!(head.len() < 4096);
+            head.push(request.read_u8().await.unwrap());
+        }
+        assert!(head.starts_with(b"POST /v1/embeddings HTTP/1.1\r\n"));
+        let length = std::str::from_utf8(&head)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+            .unwrap();
+        let mut input = vec![0; length];
+        request.read_exact(&mut input).await.unwrap();
+        let input: Value = serde_json::from_slice(&input).unwrap();
+        assert_eq!(input["input"], json!(["fixture evidence"]));
+        let body = r#"{"model":"fixture-embed","data":[{"index":0,"embedding":[1.0,0.0]}]}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        request.write_all(reply.as_bytes()).await.unwrap();
+    });
     fs::write(
         dir.path().join("config.json"),
-        r#"{"storage":{"driver":"sqlite","url":"invalid-fixture-url"}}"#,
+        json!({
+            "storage": {"driver":"sqlite","url":"invalid-fixture-url"},
+            "embeddingProviders": {"local": {
+                "endpoint": format!("http://{provider_address}/v1"),
+                "model": "fixture-embed",
+                "version": "1",
+                "dimensions": 2,
+                "onPrem": true
+            }, "oversized": {
+                "endpoint": format!("http://{provider_address}/v1"),
+                "model": "fixture-oversized",
+                "version": "1",
+                "dimensions": 16001,
+                "onPrem": true
+            }}
+        })
+        .to_string(),
     )
     .unwrap();
+    let postgres_command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_asrv"));
+        command
+            .env_clear()
+            .env("ASRV_HOME", dir.path())
+            .env("ASRV_STORAGE_DRIVER", "postgres")
+            .env("ASRV_STORAGE_URL", &url);
+        command
+    };
+    let refuse_uninitialized = || {
+        for args in [
+            &["index", "rebuild", "--provider", "local"][..],
+            &["index", "switch", "--namespace", "fixture", "--confirm"],
+        ] {
+            let output = postgres_command().args(args).output().unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            assert!(error.contains("no recorded asrv migrations"), "{error}");
+            assert!(
+                error.contains("Start asrv serve once or check the storage URL"),
+                "{error}"
+            );
+        }
+    };
+    refuse_uninitialized();
+
+    let source = tempdir().unwrap();
+    SqliteStorageBackend::open(source.path())
+        .unwrap()
+        .upsert_machine(MachineMeta {
+            machine_id: "migrated-machine",
+            last_seen_at: 1,
+        })
+        .unwrap();
+    let source_url = format!("sqlite://{}", source.path().join("server.db").display());
+    let migrate = |mode: &str| -> Value {
+        let output = run(
+            source.path(),
+            &[
+                "storage",
+                "migrate",
+                "--from",
+                &source_url,
+                "--to",
+                &url,
+                mode,
+                "--json",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let preview = migrate("--dry-run");
+    assert_eq!(preview["cutoverReady"], false);
+    refuse_uninitialized();
+    let migrated = migrate("--confirm");
+    assert_eq!(migrated["cutoverReady"], true);
+    assert_eq!(preview["tables"], migrated["tables"]);
+    assert!(
+        migrated["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|table| { table["table"] == "machines" && table["rows"] == 1 })
+    );
+
+    let oversized = postgres_command()
+        .args(["index", "rebuild", "--provider", "oversized"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&oversized.stderr);
+    assert!(!oversized.status.success());
+    assert!(error.contains("16000 embedding dimensions"), "{error}");
+    assert!(
+        error.contains("Choose a smaller embedding model or use the sqlite driver"),
+        "{error}"
+    );
+
     let token_path = dir.path().join("token");
     assert!(
         run(
@@ -1188,11 +1334,7 @@ async fn serve_selects_postgres_and_routes_ingest_search_and_status() {
         }
     }
     let _server = Server(
-        Command::new(env!("CARGO_BIN_EXE_asrv"))
-            .env_clear()
-            .env("ASRV_HOME", dir.path())
-            .env("ASRV_STORAGE_DRIVER", "postgres")
-            .env("ASRV_STORAGE_URL", url)
+        postgres_command()
             .args(["serve", "--port", &address.port().to_string()])
             .stderr(Stdio::inherit())
             .spawn()
@@ -1299,6 +1441,61 @@ async fn serve_selects_postgres_and_routes_ingest_search_and_status() {
     let audit: Value = serde_json::from_slice(&takeover.stdout).unwrap();
     assert_eq!(audit["previousMachineId"], "fixture");
     assert_eq!(audit["machineId"], "other");
+    let staged = postgres_command()
+        .args(["index", "rebuild", "--provider", "local", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        staged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&staged.stderr)
+    );
+    let staged: Value = serde_json::from_slice(&staged.stdout).unwrap();
+    let namespace = staged["namespaceId"].as_str().unwrap().to_owned();
+    assert!(staged["jobId"].is_i64());
+    tokio::time::timeout(Duration::from_secs(10), fake)
+        .await
+        .expect("worker reached the loopback embedding provider")
+        .unwrap();
+
+    let switched = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let output = postgres_command()
+                .args([
+                    "index",
+                    "switch",
+                    "--namespace",
+                    &namespace,
+                    "--confirm",
+                    "--json",
+                ])
+                .output()
+                .unwrap();
+            if output.status.success() {
+                break serde_json::from_slice::<Value>(&output.stdout).unwrap();
+            }
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("no completed rebuild"), "{error}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("embedding worker completed the rebuild");
+    assert_eq!(switched["namespaceId"], namespace);
+    assert_eq!(switched["written"], 1);
+    assert_eq!(switched["failed"], 0);
+    assert_eq!(switched["skipped"], 0);
+    assert_eq!(switched["upstreamModel"], "fixture-embed");
+
+    let active = tokio::task::spawn_blocking(move || {
+        asrv_storage::PostgresStorageBackend::connect(&url, "asrv")
+            .unwrap()
+            .active_embedding_namespace()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(active.as_deref(), Some(namespace.as_str()));
     assert!(!dir.path().join("server.db").exists());
 }
 

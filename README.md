@@ -126,7 +126,7 @@ docker compose --env-file .env.example --profile pg up -d --build asrv-pg
 
 The profile sets `ASRV_STORAGE_DRIVER=postgres`, supplies the connection URL and mounts the password as a Compose secret. PostgreSQL listens on the internal Compose network with a dedicated volume and no published port. The internal `asrv-postgres` service uses the mounted secret over that isolated network with TLS disabled. To combine with a tunnel, use `--profile pg --profile tunnel up -d --build asrv-pg` and point the tunnel at `asrv-pg:8790` from the Compose network. Configure Access if needed. The asrv port is published on loopback by default. Target `asrv-pg` explicitly so the default asrv service does not compete for the same port and data directory.
 
-Use `pg_dump` and the PostgreSQL restore tooling for database backups. `asrv backup` and the SQLite index administration commands require the SQLite driver. Keep the data directory's auth registry and configuration in the deployment backup as well.
+Use `pg_dump` and the PostgreSQL restore tooling for database backups. `asrv backup` requires SQLite. Index rebuild and switch use the same storage driver and connection settings as `asrv serve`. Start `asrv serve` once to initialize or upgrade the database before administering its index. Keep the data directory's auth registry and configuration in the deployment backup as well.
 
 
 ### Cut over from SQLite to PostgreSQL
@@ -141,7 +141,7 @@ docker compose --env-file .env.example --profile pg run --rm asrv-pg \
   --to 'postgres://asrv@asrv-postgres/asrv?sslmode=disable' --dry-run --json
 ```
 
-Review the schema, table counts and skipped stages. Repeat with `--confirm` in place of `--dry-run`, and verify `cutoverReady: true` after row counts and SHA-256 manifests match. Legacy deltas retain absent provenance and the target rebuilds lexical indexes. Pre-vector rebuild stages are reported by namespace ID. The report lists the rebuild command, `asrv index rebuild --provider NAME`, for each skipped stage. While that command requires SQLite, complete any rebuilds you need on the source before cutover.
+Review the schema, table counts and skipped stages. Repeat with `--confirm` in place of `--dry-run`, and verify `cutoverReady: true` after row counts and SHA-256 manifests match. Legacy deltas retain absent provenance and the target rebuilds lexical indexes. Pre-vector rebuild stages are reported by namespace ID. After cutover, rerun each skipped stage with `asrv index rebuild --provider NAME` against the PostgreSQL service.
 
 Start only `asrv-pg` and check health, status and representative queries. Preserve the SQLite snapshot until cutover is verified. If verification fails, keep the source unchanged, discard the failed target schema, and rerun with source writers stopped.
 

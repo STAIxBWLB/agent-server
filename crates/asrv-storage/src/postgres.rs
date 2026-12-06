@@ -40,6 +40,8 @@ pub enum StorageError {
     PostgresTlsSetup,
     PostgresUrlInvalid,
     PostgresDimensions,
+    PostgresSchemaMissing,
+    PostgresSchemaNeedsMigration { found: i32, supported: i32 },
     PostgresSchemaTooNew { found: i32, supported: i32 },
 }
 
@@ -52,6 +54,12 @@ impl std::fmt::Display for StorageError {
             Self::PostgresTlsSetup => f.write_str("Cannot initialize PostgreSQL TLS. Check the system certificate store."),
             Self::PostgresUrlInvalid => f.write_str("Invalid PostgreSQL connection settings. Check storage.url or ASRV_STORAGE_URL."),
             Self::PostgresDimensions => f.write_str("PostgreSQL supports at most 16000 embedding dimensions. Choose a smaller embedding model or use the sqlite driver."),
+            Self::PostgresSchemaMissing => f.write_str(
+                "The PostgreSQL target has no recorded asrv migrations. Start asrv serve once or check the storage URL.",
+            ),
+            Self::PostgresSchemaNeedsMigration { found, supported } => write!(f,
+                "PostgreSQL schema {found} requires migration to schema {supported}. Start asrv serve with the current binary to migrate it.",
+            ),
             Self::PostgresSchemaTooNew { found, supported } => write!(f,
                 "PostgreSQL schema {found} is newer than supported schema {supported}. Upgrade asrv before opening this schema."),
         }
@@ -70,6 +78,20 @@ impl PostgresStorageBackend {
     }
 
     pub fn connect_with_password(url: &str, schema: &str, password: Option<&str>) -> Result<Self> {
+        Self::connect_impl(url, schema, password, true)
+    }
+
+    /// Open a current asrv schema without creating it or running migrations.
+    pub fn connect_existing(url: &str, schema: &str, password: Option<&str>) -> Result<Self> {
+        Self::connect_impl(url, schema, password, false)
+    }
+
+    fn connect_impl(
+        url: &str,
+        schema: &str,
+        password: Option<&str>,
+        initialize: bool,
+    ) -> Result<Self> {
         if schema.is_empty()
             || schema.len() > 63
             || !schema.as_bytes()[0].is_ascii_lowercase()
@@ -89,39 +111,11 @@ impl PostgresStorageBackend {
             native_tls::TlsConnector::new().map_err(|_| StorageError::PostgresTlsSetup)?,
         );
         let mut client = config.connect(tls.clone())?;
-        let mut tx = client.transaction()?;
-        // Extension installation and version inspection must be serialized across initializers.
-        tx.query_one("SELECT pg_advisory_xact_lock(137817231)", &[])?;
-        tx.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\""))?;
-        tx.batch_execute(&format!(
-            "CREATE TABLE IF NOT EXISTS \"{schema}\".schema_version (version integer NOT NULL)"
-        ))?;
-        let version_sql = format!("SELECT version FROM \"{schema}\".schema_version");
-        let version: i32 = tx.query_opt(&version_sql, &[])?.map_or(0, |row| row.get(0));
-        let supported = MIGRATIONS.len() as i32;
-        if version > supported {
-            return Err(StorageError::PostgresSchemaTooNew {
-                found: version,
-                supported,
-            }
-            .into());
+        if initialize {
+            initialize_schema(&mut client, schema)?;
+        } else {
+            inspect_existing_schema(&mut client, schema)?;
         }
-        if version < 0 {
-            return Err(io::Error::other(
-                "Invalid PostgreSQL schema version. Restore a verified database backup.",
-            )
-            .into());
-        }
-        tx.batch_execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")?;
-        for (index, migration) in MIGRATIONS.iter().enumerate().skip(version as usize) {
-            tx.batch_execute(migration)?;
-            tx.execute(&format!("DELETE FROM \"{schema}\".schema_version"), &[])?;
-            tx.execute(
-                &format!("INSERT INTO \"{schema}\".schema_version VALUES ($1)"),
-                &[&((index + 1) as i32)],
-            )?;
-        }
-        tx.commit()?;
         drop(client);
         let pool = Pool::builder()
             .max_size(8)
@@ -149,6 +143,76 @@ impl PostgresStorageBackend {
         tx.commit()?;
         Ok(value)
     }
+}
+
+fn initialize_schema(client: &mut Client, schema: &str) -> Result<()> {
+    let mut tx = client.transaction()?;
+    // Extension installation and version inspection must be serialized across initializers.
+    tx.query_one("SELECT pg_advisory_xact_lock(137817231)", &[])?;
+    tx.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\""))?;
+    tx.batch_execute(&format!(
+        "CREATE TABLE IF NOT EXISTS \"{schema}\".schema_version (version integer NOT NULL)"
+    ))?;
+    let version_sql = format!("SELECT version FROM \"{schema}\".schema_version");
+    let version: i32 = tx.query_opt(&version_sql, &[])?.map_or(0, |row| row.get(0));
+    validate_schema_version(version)?;
+    tx.batch_execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")?;
+    for (index, migration) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+        tx.batch_execute(migration)?;
+        tx.execute(&format!("DELETE FROM \"{schema}\".schema_version"), &[])?;
+        tx.execute(
+            &format!("INSERT INTO \"{schema}\".schema_version VALUES ($1)"),
+            &[&((index + 1) as i32)],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn inspect_existing_schema(client: &mut Client, schema: &str) -> Result<()> {
+    let mut tx = client.build_transaction().read_only(true).start()?;
+    let version_table = format!("\"{schema}\".schema_version");
+    let exists: bool = tx
+        .query_one("SELECT to_regclass($1) IS NOT NULL", &[&version_table])?
+        .get(0);
+    if !exists {
+        return Err(StorageError::PostgresSchemaMissing.into());
+    }
+    let version: i32 = tx
+        .query_opt(&format!("SELECT version FROM {version_table}"), &[])?
+        .map_or(0, |row| row.get(0));
+    if version == 0 {
+        return Err(StorageError::PostgresSchemaMissing.into());
+    }
+    validate_schema_version(version)?;
+    let supported = MIGRATIONS.len() as i32;
+    if version < supported {
+        return Err(StorageError::PostgresSchemaNeedsMigration {
+            found: version,
+            supported,
+        }
+        .into());
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn validate_schema_version(version: i32) -> Result<()> {
+    let supported = MIGRATIONS.len() as i32;
+    if version > supported {
+        return Err(StorageError::PostgresSchemaTooNew {
+            found: version,
+            supported,
+        }
+        .into());
+    }
+    if version < 0 {
+        return Err(io::Error::other(
+            "Invalid PostgreSQL schema version. Restore a verified database backup.",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 pub(crate) fn inspect_target(url: &str, schema: &str, password: Option<&str>) -> Result<Client> {
@@ -628,6 +692,19 @@ mod tests {
             Sha256::digest(dir.path().as_os_str().as_encoded_bytes())
         );
         let schema = format!("asrv_test_{}", &hash[..24]);
+        let missing = PostgresStorageBackend::connect_existing(&url, &schema, None)
+            .err()
+            .expect("missing schema");
+        assert!(matches!(
+            missing.downcast_ref::<StorageError>(),
+            Some(StorageError::PostgresSchemaMissing)
+        ));
+        let exists: bool = inspect_target(&url, &schema, None)
+            .unwrap()
+            .query_one("SELECT to_regnamespace($1) IS NOT NULL", &[&schema])
+            .unwrap()
+            .get(0);
+        assert!(!exists);
         let db = PostgresStorageBackend::connect(&url, &schema).unwrap();
         db.client()
             .unwrap()

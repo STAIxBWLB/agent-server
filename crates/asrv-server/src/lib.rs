@@ -19,7 +19,7 @@ use std::{
 };
 
 pub use auth::{CreatedToken, create_token, read_token, revoke_token, rotate_token};
-pub use embed_worker::stage_embedding;
+pub use embed_worker::{stage_embedding, switch_embedding};
 pub use http::serve;
 pub use search::{DeltaResponse, SearchMode, SearchRequest, SearchScope};
 pub use storage_config::require_sqlite_storage;
@@ -134,6 +134,8 @@ pub enum ServerError {
     EmbeddingStage,
     #[error(transparent)]
     EmbeddingStageCause(#[from] asrv_storage::EmbeddingStageError),
+    #[error(transparent)]
+    EmbeddingSwitchCause(#[from] asrv_storage::EmbeddingSwitchError),
     #[error(
         "Embedding provider configuration changed after the rebuild was queued. Restore it or choose a new namespace and rebuild."
     )]

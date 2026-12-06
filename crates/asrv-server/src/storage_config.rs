@@ -84,22 +84,39 @@ pub(crate) fn open(
 ) -> Result<(Arc<dyn StorageBackend>, StorageDriver), ServerError> {
     let config = selection(data_dir)?;
     let driver = config.driver;
-    let backend: Arc<dyn StorageBackend> = match driver {
+    Ok((open_selected(data_dir, config, true)?, driver))
+}
+
+pub(crate) fn open_existing(data_dir: &Path) -> Result<Arc<dyn StorageBackend>, ServerError> {
+    let config = selection(data_dir)?;
+    if matches!(config.driver, StorageDriver::Sqlite) && !data_dir.join("server.db").is_file() {
+        return Err(ServerError::StorageMissing);
+    }
+    open_selected(data_dir, config, false)
+}
+
+fn open_selected(
+    data_dir: &Path,
+    config: Selection,
+    initialize_postgres: bool,
+) -> Result<Arc<dyn StorageBackend>, ServerError> {
+    match config.driver {
         StorageDriver::Sqlite => {
-            Arc::new(SqliteStorageBackend::open(data_dir).map_err(ServerError::storage_open)?)
+            let storage =
+                SqliteStorageBackend::open(data_dir).map_err(ServerError::storage_open)?;
+            Ok(Arc::new(storage))
         }
-        StorageDriver::Postgres => postgres(config)?,
-    };
-    Ok((backend, driver))
+        StorageDriver::Postgres => postgres(config, initialize_postgres),
+    }
 }
 
 #[cfg(not(feature = "postgres"))]
-fn postgres(_: Selection) -> Result<Arc<dyn StorageBackend>, ServerError> {
+fn postgres(_: Selection, _: bool) -> Result<Arc<dyn StorageBackend>, ServerError> {
     Err(ServerError::PostgresFeatureRequired)
 }
 
 #[cfg(feature = "postgres")]
-fn postgres(config: Selection) -> Result<Arc<dyn StorageBackend>, ServerError> {
+fn postgres(config: Selection, initialize: bool) -> Result<Arc<dyn StorageBackend>, ServerError> {
     let url = match std::env::var("ASRV_STORAGE_URL") {
         Ok(value) => Some(value),
         Err(std::env::VarError::NotPresent) => config.url,
@@ -129,11 +146,12 @@ fn postgres(config: Selection) -> Result<Arc<dyn StorageBackend>, ServerError> {
         }
         None => None,
     };
-    let backend = asrv_storage::PostgresStorageBackend::connect_with_password(
-        &url,
-        "asrv",
-        password.as_deref(),
-    )
+    use asrv_storage::PostgresStorageBackend;
+    let backend = if initialize {
+        PostgresStorageBackend::connect_with_password(&url, "asrv", password.as_deref())
+    } else {
+        PostgresStorageBackend::connect_existing(&url, "asrv", password.as_deref())
+    }
     .map_err(
         |error| match error.downcast::<asrv_storage::StorageError>() {
             Ok(error) => ServerError::PostgresStorage(*error),

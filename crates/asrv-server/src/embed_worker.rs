@@ -7,7 +7,7 @@ use std::{
 use asrv_providers::{EmbedItem, EmbeddingConfig, EmbeddingInput, ItemFailure, ProviderError};
 use asrv_storage::{
     EmbeddingItemFailure, EmbeddingOutcome, EmbeddingProgress, EmbeddingResult, EmbeddingStage,
-    EmbeddingStageError, JobErrorClass, JobLease, SqliteStorageBackend, StorageBackend,
+    EmbeddingStageError, EmbeddingSwitchError, JobErrorClass, JobLease, StorageBackend,
 };
 
 use crate::{ServerError, unix_seconds};
@@ -29,17 +29,13 @@ fn stage_with_config(
     provider_name: &str,
     config: EmbeddingConfig,
 ) -> Result<(String, i64, EmbeddingProgress), ServerError> {
-    crate::require_sqlite_storage(data_dir)?;
-    if !data_dir.join("server.db").is_file() {
-        return Err(ServerError::StorageMissing);
-    }
     let provider = config.provider(provider_name)?;
     let stage = EmbeddingStage::new(
         provider_name.to_owned(),
         &provider.namespace(),
         provider.on_prem(),
     );
-    let storage = SqliteStorageBackend::open(data_dir).map_err(ServerError::storage_open)?;
+    let storage = crate::storage_config::open_existing(data_dir)?;
     let job_id = storage
         .stage_embedding(&stage, unix_seconds()?)
         .map_err(stage_error)?;
@@ -47,6 +43,18 @@ fn stage_with_config(
         .embedding_progress(&stage.namespace_id)
         .map_err(|_| ServerError::Storage)?;
     Ok((stage.namespace_id, job_id, progress))
+}
+
+pub fn switch_embedding(
+    data_dir: &Path,
+    namespace: &str,
+) -> Result<EmbeddingProgress, ServerError> {
+    crate::storage_config::open_existing(data_dir)?
+        .switch_embedding(namespace)
+        .map_err(|error| match error.downcast::<EmbeddingSwitchError>() {
+            Ok(refusal) => ServerError::EmbeddingSwitchCause(*refusal),
+            Err(_) => ServerError::Storage,
+        })
 }
 
 pub async fn run_embed_batch(
@@ -131,6 +139,12 @@ async fn run_with_config_loader(
 fn stage_error(error: Box<dyn std::error::Error + Send + Sync>) -> ServerError {
     match error.downcast::<EmbeddingStageError>() {
         Ok(cause) => (*cause).into(),
+        #[cfg(feature = "postgres")]
+        Err(error) => match error.downcast::<asrv_storage::StorageError>() {
+            Ok(cause) => ServerError::PostgresStorage(*cause),
+            Err(_) => ServerError::Storage,
+        },
+        #[cfg(not(feature = "postgres"))]
         Err(_) => ServerError::Storage,
     }
 }
@@ -154,6 +168,7 @@ pub fn failure_class(error: &ServerError) -> JobErrorClass {
 
 #[cfg(test)]
 mod tests {
+    use asrv_storage::SqliteStorageBackend;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use asrv_storage::{IndexItem, ItemKey, ItemScope, PrivacyTier, SearchFilter};
