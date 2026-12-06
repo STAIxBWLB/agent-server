@@ -15,6 +15,7 @@ pub fn run() -> Result<(), Failure> {
         "version":VERSION,
         "supported":true,
         "mcp":{"server":"asrv","env":MCP_ENV,"tools":asrv_server::mcp::manifest_tools()},
+        "consolePlugin":{"path":"console/plugin.ts","api":1},
         "skills":[{"name":"asrv","path":"skills/asrv"}]
     });
     output_json(&manifest)
