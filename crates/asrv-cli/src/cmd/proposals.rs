@@ -42,33 +42,58 @@ pub struct ListCommand {
 pub struct AckCommand {
     #[command(flatten)]
     connection: ConnectionArgs,
-    #[arg(value_parser = clap::value_parser!(i64).range(1..))]
-    id: i64,
-    #[arg(long, value_parser = ["applied", "rejected", "pulled", "stale"])]
-    status: String,
+    #[arg(required_unless_present = "stale_all", value_parser = clap::value_parser!(i64).range(1..))]
+    id: Option<i64>,
+    #[arg(long, conflicts_with_all = ["id", "status", "receipt"], requires_all = ["target", "scope"])]
+    stale_all: bool,
+    #[arg(long, requires = "stale_all", value_parser = ["amem", "vmem"])]
+    target: Option<String>,
+    #[arg(long, requires = "stale_all")]
+    scope: Option<String>,
+    #[arg(long, required_unless_present = "stale_all", value_parser = ["applied", "rejected", "pulled", "stale"])]
+    status: Option<String>,
     #[arg(long)]
     receipt: Option<String>,
 }
 
 async fn ack(cli: &Cli, command: &AckCommand) -> Result<(), Failure> {
     let client = ApiClient::new(&command.connection)?;
-    let url = client.url(&format!("/v1/proposals/{}/ack", command.id))?;
-    let body = serde_json::json!({"status":command.status,"localReceiptId":command.receipt});
+    if command.stale_all {
+        let url = client.url("/v1/proposals/stale-all/ack")?;
+        let body = serde_json::json!({"target": command.target, "scope": command.scope});
+        let result: Value = client
+            .post(url, body.to_string().into_bytes())
+            .await
+            .map_err(|error| error.failure())?;
+        let count = result["acknowledged"]
+            .as_u64()
+            .ok_or_else(|| crate::api_client::ApiError::InvalidBody.failure())?;
+        return output(
+            cli,
+            "Stale proposals acknowledged",
+            &result,
+            &[("Count", count.to_string())],
+        );
+    }
+    let id = command.id.expect("clap requires the proposal ID");
+    let status = command
+        .status
+        .as_deref()
+        .expect("clap requires the proposal status");
+    let url = client.url(&format!("/v1/proposals/{id}/ack"))?;
+    let body = serde_json::json!({"status":status,"localReceiptId":command.receipt});
     let proposal: Value = client
         .post(url, body.to_string().into_bytes())
         .await
         .map_err(|error| error.failure())?;
-    if proposal["id"] != command.id || proposal["status"] != command.status {
+    if proposal["id"] != id || proposal["status"] != status {
         return Err(crate::api_client::ApiError::InvalidBody.failure());
     }
     output(
         cli,
         "Proposal acknowledged",
         &proposal,
-        &[
-            ("Proposal", command.id.to_string()),
-            ("Status", command.status.clone()),
-        ],
+        &[("Proposal", id.to_string()), ("Status", status.to_owned())],
     )
 }
 

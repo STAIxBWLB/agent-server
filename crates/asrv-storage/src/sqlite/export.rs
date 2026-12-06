@@ -34,7 +34,7 @@ fn table_exists(source: &Connection, table: &str) -> MigrationResult<bool> {
 
 fn source_preflight(source: &Connection) -> MigrationResult<(u32, SkippedStages, u64)> {
     let schema = asrv_index::schema_version(source).map_err(|_| MigrationError::Source)?;
-    if !matches!(schema, 13 | SQLITE_SCHEMA) {
+    if !matches!(schema, 13 | 14 | SQLITE_SCHEMA) {
         return Err(MigrationError::SourceSchema(schema));
     }
     let oversized: bool = source

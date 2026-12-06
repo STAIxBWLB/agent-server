@@ -59,7 +59,7 @@ Set the optional top-level `batchProvider` to a named provider with `onPrem: fal
 
 Use `asrv proposals list --target vmem --scope VAULT --token-file FILE` to list pending proposals. For amem, set `--target amem` and pass the project ID as `--scope`. Add `--json` for the complete proposal records. Each page defaults to 20 items and can contain up to 50. Pass the returned `nextAfterId` as `--after-id` for the next page.
 
-Authenticated clients can list proposals at `GET /v1/proposals` using `target`, `scope`, and optional `status`, `limit`, and `afterId`. The pending page labels entries whose source changed or disappeared as `stale`. Acknowledge a proposal at `POST /v1/proposals/{id}/ack` with `status` set to `pulled`, `applied`, `rejected`, or `stale` and an optional `localReceiptId`. Acknowledgement updates the proposal record only. For a proposal with stale sources, the server accepts only a stale acknowledgement. Terminal acknowledgements are preserved.
+Authenticated clients can list proposals at `GET /v1/proposals` using `target`, `scope`, and optional `status`, `limit`, and `afterId`. The pending page excludes stale proposals. Query `status=stale` to inspect drafts whose source binding failed or whose 30-day review window expired. Acknowledge a proposal at `POST /v1/proposals/{id}/ack` with `status` set to `pulled`, `applied`, `rejected`, or `stale` and an optional `localReceiptId`. Acknowledgement updates the proposal record only. For a stale proposal, the server accepts only a stale acknowledgement. To acknowledge all stale drafts in a scope, post `target` and `scope` to `/v1/proposals/stale-all/ack`. Terminal acknowledgements are preserved.
 
 Set `activeVmemEnrichment` in `config.json` to a named LLM provider to enable vmem enrichment. The worker queues current note revisions for that prompt and model configuration. It produces bounded summaries, inferred links to existing notes in the same vault, and assertion candidates with a literal source quote. A restricted note routed to an off-premises provider produces a usage-ledger abstention. `asrv status` reports invalid enrichment configuration and how to correct it. Deterministic input, output, and model failures remain in the dead-letter queue for that revision and recipe. Transient and credential failures can retry after a five-minute cooldown using the existing job record. New note revisions take precedence over retried ones.
 
@@ -133,7 +133,7 @@ Use `pg_dump` and the PostgreSQL restore tooling for database backups. `asrv bac
 
 ### Cut over from SQLite to PostgreSQL
 
-The source must be at SQLite schema 13 or 14. Upgrade a 0.2.0 archive first: stop the 0.2.0 instance, back the archive up, then start 0.3.0 `asrv serve` once on the SQLite driver against the existing data directory (its `--data-dir`, `ASRV_HOME` or Compose volume mount), not the default `./data`. The commands below mount `ASRV_DATA_DIR` at `/data` and target the bundled `asrv-postgres` service: export `ASRV_DATA_DIR` to the upgraded directory and leave `ASRV_STORAGE_URL` unset for every command, including the PostgreSQL-backed startup. Stop asrv and any other writers to the SQLite database. Preserve a backup of the database, auth registry and config. Start only the target PostgreSQL service. Use a fresh database with an empty asrv schema, and keep PostgreSQL credentials in the Compose secret.
+The source must be at SQLite schema 13, 14 or 15. Upgrade a 0.2.0 archive first: stop the 0.2.0 instance, back the archive up, then start 0.3.0 `asrv serve` once on the SQLite driver against the existing data directory (its `--data-dir`, `ASRV_HOME` or Compose volume mount), not the default `./data`. The commands below mount `ASRV_DATA_DIR` at `/data` and target the bundled `asrv-postgres` service: export `ASRV_DATA_DIR` to the upgraded directory and leave `ASRV_STORAGE_URL` unset for every command, including the PostgreSQL-backed startup. Stop asrv and any other writers to the SQLite database. Preserve a backup of the database, auth registry and config. Start only the target PostgreSQL service. Use a fresh database with an empty asrv schema, and keep PostgreSQL credentials in the Compose secret.
 
 ```sh
 docker compose --env-file .env.example stop asrv asrv-tunnel asrv-pg
@@ -154,13 +154,13 @@ Start only `asrv-pg` and check health, status and representative queries. Preser
 - `asrv token create` initializes the owner principal. Use `--out FILE` to write the raw token to a new file with mode `0600`.
 - `asrv token rotate` adds a successor bearer key.
 - `asrv token revoke` revokes one bearer key by ID.
-- `asrv storage migrate` copies a SQLite schema 13 or 14 snapshot to PostgreSQL and verifies the manifest. Available in the PostgreSQL-enabled image.
+- `asrv storage migrate` copies a SQLite schema 13, 14 or 15 snapshot to PostgreSQL and verifies the manifest. Available in the PostgreSQL-enabled image.
 - `asrv backup` writes an online SQLite snapshot to a new path given by `--out FILE`.
 - `asrv health` probes the public health endpoint.
 - `asrv status` reports storage and queue counts using an owner token supplied by `--token-file FILE`.
 - `asrv index rebuild` queues a background embedding rebuild.
 - `asrv index switch` activates a fully covered namespace.
-- `asrv proposals ack` records the result of reviewing or applying a proposal.
+- `asrv proposals ack` records the result of reviewing or applying a proposal. `asrv proposals ack --stale-all --target vmem --scope VAULT` acknowledges stale proposals in one vault. Use `--target amem --scope PROJECT` for a project. Pending proposals exclude stale or 30-day-old drafts. A link target edit preserves the proposal while the source revision and target existence still match. Applied and rejected proposals suppress the same kind and payload in their scope across source revisions.
 - `asrv proposals export` exports pending vmem proposals.
 - `asrv proposals list` lists a page of model-derived proposals.
 - `asrv push` screens and uploads curated amem entries and changed vmem notes.

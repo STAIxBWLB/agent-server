@@ -260,7 +260,9 @@ fn summary_draft(sha: &str) -> asrv_storage::NewProposal {
             model: "model-1".into(),
             version: "1".into(),
             prompt_sha256: "e".repeat(64),
-            created_at: "2026-12-06T00:00:00Z".into(),
+            created_at: time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
         },
         source_refs: vec![ProposalSourceRef {
             kind: ProposalTarget::Vmem,
@@ -823,5 +825,98 @@ pub fn vmem_ownership_fences_regression_and_propagates_takeover_manifest(factory
     assert_eq!(
         storage.delete_vault_as_machine(&request, "other").unwrap(),
         1
+    );
+}
+
+pub fn proposal_lifecycle_preserves_rejection_and_link_binding(factory: Factory) {
+    use asrv_storage::{
+        ProposalAck, ProposalKind, ProposalSourceRef, ProposalStatus, ProposalTarget,
+    };
+    use serde_json::json;
+
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let source = ItemKey {
+        scope: ItemScope::Vmem,
+        scope_id: "vault".into(),
+        item_id: "source".into(),
+    };
+    let target = ItemKey {
+        item_id: "target".into(),
+        ..source.clone()
+    };
+    let old = "a".repeat(64);
+    let next = "b".repeat(64);
+    let target_sha = "c".repeat(64);
+    super::core::seed_vmem(storage.as_ref(), &source, &old, "source");
+    super::core::seed_vmem(storage.as_ref(), &target, &target_sha, "target");
+
+    let mut summary = summary_draft(&old);
+    summary.payload = json!({"text":"summary","expectedSha":old});
+    let id = storage.insert_proposal(&summary).unwrap();
+    storage
+        .ack_proposal(
+            id,
+            &ProposalAck {
+                status: ProposalStatus::Rejected,
+                local_receipt_id: None,
+            },
+        )
+        .unwrap();
+
+    let mut link = summary_draft(&old);
+    link.kind = ProposalKind::InferLink;
+    link.payload = json!({"path":"notes/source.md","target":"target","expectedSha":old});
+    link.source_refs.push(ProposalSourceRef {
+        kind: ProposalTarget::Vmem,
+        id: target.item_id.clone(),
+        sha256: target_sha,
+    });
+    let link_id = storage.insert_proposal(&link).unwrap();
+    super::core::seed_vmem(storage.as_ref(), &target, &next, "edited target");
+    let page = storage.list_proposals(&pending_vmem("vault")).unwrap();
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|proposal| proposal.id)
+            .collect::<Vec<_>>(),
+        [link_id]
+    );
+
+    super::core::seed_vmem(storage.as_ref(), &source, &next, "edited source");
+    summary.expected_sha = Some(next.clone());
+    summary.source_refs[0].sha256 = next.clone();
+    summary.payload["expectedSha"] = json!(next);
+    assert_eq!(storage.insert_proposal(&summary).unwrap(), id);
+
+    let mut expired = summary_draft(&next);
+    expired.producer.created_at = "2000-01-01T00:00:00Z".into();
+    expired.payload = json!({"text":"older proposal"});
+    storage.insert_proposal(&expired).unwrap();
+
+    assert!(
+        storage
+            .list_proposals(&pending_vmem("vault"))
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert_eq!(
+        storage
+            .ack_stale_proposals(ProposalTarget::Vmem, "other")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        storage
+            .ack_stale_proposals(ProposalTarget::Vmem, "vault")
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        storage
+            .ack_stale_proposals(ProposalTarget::Vmem, "vault")
+            .unwrap(),
+        0
     );
 }

@@ -21,8 +21,8 @@ use std::{
 };
 
 use crate::{
-    IngestCursor, IngestReport, ItemKey, NewProposal, Proposal, ProposalAck, ProposalPage,
-    ProposalQuery, SearchDetails, VectorDelta, VmemIngest,
+    IngestCursor, IngestReport, ItemKey, NewProposal, Proposal, ProposalAck, ProposalError,
+    ProposalPage, ProposalQuery, ProposalTarget, SearchDetails, VectorDelta, VmemIngest,
 };
 
 use asrv_index::{CJK_LEXICAL_SCHEMA, HYBRID_SCHEMA, HybridIndex};
@@ -75,6 +75,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     CJK_LEXICAL_SCHEMA,
     vault::SCHEMA,
     llm::ATTEMPT_TIMES,
+    proposals::LIFECYCLE_SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -210,6 +211,14 @@ impl StorageBackend for SqliteStorageBackend {
     fn list_proposals(&self, query: &ProposalQuery) -> Result<ProposalPage> {
         let db = self.lock()?;
         proposals::list(&db, query)
+    }
+
+    fn ack_stale_proposals(&self, target: ProposalTarget, scope: &str) -> Result<u64> {
+        if !target.valid_scope(scope) {
+            return Err(ProposalError::Invalid.into());
+        }
+        let mut db = self.lock()?;
+        proposals::ack_stale(&mut db, target, scope)
     }
 
     fn ack_proposal(&self, id: i64, ack: &ProposalAck) -> Result<Proposal> {

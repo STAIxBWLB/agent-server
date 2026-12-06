@@ -186,7 +186,7 @@ fn each_historical_schema_upgrades_with_its_seeded_rows() {
                 .list_proposals(&ProposalQuery {
                     target: ProposalTarget::Vmem,
                     scope: "vault".into(),
-                    status: ProposalStatus::Pending,
+                    status: ProposalStatus::Stale,
                     after_id: 0,
                     limit: 1,
                 })

@@ -229,6 +229,35 @@ pub struct NewProposal {
 }
 
 impl NewProposal {
+    pub(crate) fn fingerprint(&self) -> crate::Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
+        fn remove_bindings(value: &mut Value) {
+            match value {
+                Value::Object(fields) => {
+                    fields.retain(|key, _| {
+                        !matches!(key.as_str(), "expectedSha" | "sha256" | "contentSha256")
+                    });
+                    fields.values_mut().for_each(remove_bindings);
+                }
+                Value::Array(items) => items.iter_mut().for_each(remove_bindings),
+                _ => {}
+            }
+        }
+
+        let mut payload = self.payload.clone();
+        remove_bindings(&mut payload);
+        payload.sort_all_objects();
+        Ok(Sha256::digest(serde_json::to_vec(&(self.kind, payload))?).into())
+    }
+
+    pub(crate) fn source_is_existence_only(&self, source: &ProposalSourceRef) -> bool {
+        self.kind == ProposalKind::InferLink
+            && self.payload.get("target").and_then(Value::as_str) == Some(source.id.as_str())
+            && self.payload.get("path").and_then(Value::as_str)
+                != Some(format!("notes/{}.md", source.id).as_str())
+    }
+
     pub(crate) fn validate(&self) -> Result<(), ProposalError> {
         let producer = &self.producer;
         if !self.target.valid_scope(&self.scope)
@@ -272,9 +301,10 @@ impl NewProposal {
             return Err(ProposalError::Invalid);
         }
         let bound = match (self.target, &self.expected_sha, &self.entry_id) {
-            (ProposalTarget::Vmem, Some(sha), None) => {
-                self.source_refs.iter().any(|source| &source.sha256 == sha)
-            }
+            (ProposalTarget::Vmem, Some(sha), None) => self
+                .source_refs
+                .iter()
+                .any(|source| &source.sha256 == sha && !self.source_is_existence_only(source)),
             (ProposalTarget::Amem, None, Some(id)) => {
                 self.source_refs.iter().any(|source| &source.id == id)
             }

@@ -32,6 +32,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("postgres/nullable_deltas.sql"),
     include_str!("postgres/cjk.sql"),
     include_str!("postgres/llm_attempt_times.sql"),
+    include_str!("postgres/proposal_lifecycle.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -386,6 +387,13 @@ impl StorageBackend for PostgresStorageBackend {
 
     fn list_proposals(&self, query: &ProposalQuery) -> Result<ProposalPage> {
         proposals::list(&mut *self.client()?, query)
+    }
+
+    fn ack_stale_proposals(&self, target: ProposalTarget, scope: &str) -> Result<u64> {
+        if !target.valid_scope(scope) {
+            return Err(ProposalError::Invalid.into());
+        }
+        self.write(|tx| proposals::ack_stale(tx, target, scope))
     }
 
     fn ack_proposal(&self, id: i64, ack: &ProposalAck) -> Result<Proposal> {
