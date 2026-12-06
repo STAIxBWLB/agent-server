@@ -55,7 +55,8 @@ CREATE TABLE vectors (
 CREATE INDEX vectors_item ON vectors(item_id);
 CREATE TABLE stages (
     namespace_id text PRIMARY KEY, provider text NOT NULL, on_prem boolean NOT NULL,
-    job_id bigint UNIQUE NOT NULL REFERENCES jobs, upstream_model text
+    job_id bigint UNIQUE NOT NULL REFERENCES jobs, upstream_model text,
+    dimensions integer NOT NULL CHECK(dimensions BETWEEN 1 AND 16000)
 );
 CREATE TABLE active_namespace (
     singleton boolean PRIMARY KEY CHECK(singleton),

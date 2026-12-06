@@ -33,6 +33,7 @@ macro_rules! core_cases {
             embeds_exact_float32_vectors_with_stable_ties,
             put_vectors_keeps_namespaces_separate,
             amem_dedupe_preserves_attribution_and_fences_tier_changes,
+            ingests_large_bodies_and_preserves_embedding_input,
         );
     };
     (@run $factory:path, $enabled:expr, $($case:ident),+ $(,)?) => {
@@ -155,6 +156,13 @@ mod postgres_backend {
             version: "1",
             dimensions: 16001,
         };
+        let stage = asrv_storage::EmbeddingStage::new("fixture".into(), &ns, true);
+        let rejected = backend.stage_embedding(&stage, 100).unwrap_err();
+        assert!(matches!(
+            rejected.downcast_ref::<StorageError>(),
+            Some(StorageError::PostgresDimensions)
+        ));
+        assert_eq!(backend.stats().unwrap().jobs.queued, 0);
         let limit = backend
             .vector_search(&ns, &[], SearchFilter::default(), 1)
             .unwrap_err();

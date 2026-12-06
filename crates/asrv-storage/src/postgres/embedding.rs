@@ -11,6 +11,16 @@ const UNCOVERED: &str =
      END";
 
 pub(super) fn stage(tx: &mut Transaction<'_>, stage: &EmbeddingStage, now: i64) -> Result<i64> {
+    let dimensions = stage.dimensions.ok_or_else(|| invalid(
+        "PostgreSQL requires dimensions when staging a namespace. Rebuild with a configured embedding provider."
+    ))?;
+    if dimensions == 0 {
+        return Err(invalid("embedding dimensions must be positive"));
+    }
+    if dimensions > 16000 {
+        return Err(StorageError::PostgresDimensions.into());
+    }
+    let dimensions = i32::try_from(dimensions)?;
     if tx
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM active_namespace WHERE namespace_id=$1)",
@@ -31,14 +41,16 @@ pub(super) fn stage(tx: &mut Transaction<'_>, stage: &EmbeddingStage, now: i64) 
          RETURNING id",&[&format!("embed_batch:{}",stage.namespace_id),&now],
     )?.get(0);
     if tx.execute(
-        "INSERT INTO stages(namespace_id,provider,on_prem,job_id) VALUES ($1,$2,$3,$4)
+        "INSERT INTO stages(namespace_id,provider,on_prem,job_id,dimensions) VALUES ($1,$2,$3,$4,$5)
          ON CONFLICT(namespace_id) DO UPDATE SET job_id=excluded.job_id
-         WHERE stages.provider=excluded.provider AND stages.on_prem=excluded.on_prem",
+         WHERE stages.provider=excluded.provider AND stages.on_prem=excluded.on_prem
+             AND stages.dimensions=excluded.dimensions",
         &[
             &stage.namespace_id,
             &stage.provider,
             &stage.on_prem,
             &job_id,
+            &dimensions,
         ],
     )? == 0
     {
@@ -61,13 +73,14 @@ fn stage_row(r: ::postgres::Row) -> EmbeddingStage {
         provider: r.get(1),
         on_prem: r.get(2),
         upstream_model: r.get(3),
+        dimensions: Some(r.get::<_, i32>(4) as usize),
     }
 }
 
 pub(super) fn load(db: &mut Client, job_id: i64) -> Result<Option<EmbeddingStage>> {
     Ok(db
         .query_opt(
-            "SELECT namespace_id,provider,on_prem,upstream_model FROM stages WHERE job_id=$1",
+            "SELECT namespace_id,provider,on_prem,upstream_model,dimensions FROM stages WHERE job_id=$1",
             &[&job_id],
         )?
         .map(stage_row))
@@ -76,7 +89,7 @@ pub(super) fn load(db: &mut Client, job_id: i64) -> Result<Option<EmbeddingStage
 pub(super) fn active_stage(db: &mut Client) -> Result<Option<EmbeddingStage>> {
     Ok(db
         .query_opt(
-            "SELECT s.namespace_id,s.provider,s.on_prem,s.upstream_model
+            "SELECT s.namespace_id,s.provider,s.on_prem,s.upstream_model,s.dimensions
          FROM stages s JOIN active_namespace a USING(namespace_id)",
             &[],
         )?
@@ -119,17 +132,16 @@ pub(super) fn finish(
     now: i64,
 ) -> Result<()> {
     let Some(row)=tx.query_opt(
-        "SELECT s.namespace_id,s.on_prem,s.upstream_model FROM stages s JOIN jobs j ON j.id=s.job_id
+        "SELECT s.namespace_id,s.on_prem,s.upstream_model,s.dimensions FROM stages s JOIN jobs j ON j.id=s.job_id
          WHERE j.id=$1 AND j.attempts=$2 AND j.state='leased' AND j.leased_until>$3 FOR UPDATE OF j",
         &[&lease.id,&i64::from(lease.attempt),&now],
     )? else {return Ok(());};
     let id: String = row.get(0);
     let on_prem: bool = row.get(1);
     let mut upstream: Option<String> = row.get(2);
-    if id != ns.id() {
+    if id != ns.id() || row.get::<_, i32>(3) != search::dimensions(ns)? {
         return Err(invalid("embedding provider namespace changed"));
     }
-    search::dimensions(ns)?;
     for result in results {
         let item = result.item;
         let eligible = on_prem || item.privacy_tier == PrivacyTier::Standard;

@@ -5,6 +5,9 @@ pub const EMBED_BATCH: &str = "embed_batch";
 #[derive(Debug)]
 pub struct EmbeddingStage {
     pub namespace_id: String,
+    /// Known at staging time, and unavailable in older SQLite stage records
+    /// until the first vector namespace has been persisted.
+    pub dimensions: Option<usize>,
     pub provider: String,
     pub on_prem: bool,
     pub upstream_model: Option<String>,
@@ -104,6 +107,7 @@ impl EmbeddingStage {
     pub fn new(provider: String, namespace: &EmbeddingNamespace<'_>, on_prem: bool) -> Self {
         Self {
             namespace_id: namespace.id(),
+            dimensions: Some(namespace.dimensions),
             provider,
             on_prem,
             upstream_model: None,

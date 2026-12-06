@@ -470,3 +470,70 @@ pub fn amem_dedupe_preserves_attribution_and_fences_tier_changes(factory: Factor
     assert_eq!(candidate.privacy_tier, PrivacyTier::Private);
     assert!(candidate.body.is_empty());
 }
+
+pub fn ingests_large_bodies_and_preserves_embedding_input(factory: Factory) {
+    use std::fmt::Write;
+
+    use asrv_storage::{
+        EmbeddingNamespace, EmbeddingStage, IndexItem, ItemKey, ItemScope, PrivacyTier,
+        SearchFilter, VmemIngest,
+    };
+
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let key = ItemKey {
+        scope: ItemScope::Vmem,
+        scope_id: "vault".into(),
+        item_id: "large".into(),
+    };
+    let sha = "b".repeat(64);
+    // Distinct lexemes exceed the PostgreSQL tsvector budget without a prefix
+    // bound. Repeating a single token would not exercise that failure.
+    let mut body = "fixturelead ".to_owned();
+    for index in 0..90_000 {
+        write!(body, "uniquelexeme{index:08} ").unwrap();
+    }
+    body.push_str("fixturetail");
+    assert!(body.len() > 1024 * 1024);
+    let items = [IndexItem {
+        key: &key,
+        machine_id: "fixture",
+        session_id: None,
+        content_sha256: &sha,
+        body: &body,
+        privacy_tier: PrivacyTier::Standard,
+    }];
+    let report = storage
+        .ingest_vmem(
+            VmemIngest {
+                machine_id: "fixture",
+                vault_id: "vault",
+                revision: 1,
+                fingerprint: [1; 32],
+                items: &items,
+                manifest: None,
+                remove: &[],
+            },
+            100,
+        )
+        .unwrap();
+    assert_eq!(report.uploaded, 1);
+    let lexical = storage
+        .lexical_search("fixturelead", SearchFilter::default(), 10)
+        .unwrap();
+    assert_eq!(lexical.len(), 1);
+    assert_eq!(lexical[0].key, key);
+    let namespace = EmbeddingNamespace {
+        model: "emb-fixture",
+        version: "1",
+        dimensions: 2,
+    };
+    let stage = EmbeddingStage::new("fixture".into(), &namespace, true);
+    storage.stage_embedding(&stage, 101).unwrap();
+    let candidates = storage.embedding_candidates(&stage, 10).unwrap();
+    let [candidate] = candidates.as_slice() else {
+        panic!("expected large indexed item");
+    };
+    assert_eq!(candidate.body, body);
+    assert_eq!(candidate.content_sha256, sha);
+}
