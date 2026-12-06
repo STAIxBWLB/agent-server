@@ -703,3 +703,87 @@ pub fn lineage_bounds_depth_and_node_count_including_cycles(factory: Factory) {
     assert!(wide.truncated);
     assert!(!wide.boundary);
 }
+
+pub fn vmem_ownership_fences_regression_and_propagates_takeover_manifest(factory: Factory) {
+    use asrv_storage::{IndexDelete, ProposalTarget, VaultOwnershipError, VmemIngest};
+
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let key = |id: &str| ItemKey {
+        scope: ItemScope::Vmem,
+        scope_id: "vault".into(),
+        item_id: id.into(),
+    };
+    let keep = key("keep");
+    let gone = key("gone");
+    let purge = key("purge");
+    let sha = "a".repeat(64);
+    let old_sha = "b".repeat(64);
+    let item = |key, machine_id, hash| IndexItem {
+        key,
+        machine_id,
+        session_id: None,
+        content_sha256: hash,
+        body: "fixture",
+        privacy_tier: PrivacyTier::Standard,
+    };
+    let batch = |machine_id, fingerprint, items, manifest| VmemIngest {
+        machine_id,
+        vault_id: "vault",
+        revision: 1,
+        fingerprint: [fingerprint; 32],
+        items,
+        manifest,
+        remove: &[],
+    };
+    let initial = [
+        item(&keep, "first", &sha),
+        item(&gone, "first", &sha),
+        item(&purge, "first", &sha),
+    ];
+    storage
+        .ingest_vmem(batch("first", 1, &initial, None), 100)
+        .unwrap();
+    let stale = [item(&keep, "other", &old_sha)];
+    let denied = storage
+        .ingest_vmem(batch("other", 2, &stale, Some(&[])), 101)
+        .err()
+        .unwrap();
+    assert!(matches!(
+        denied.downcast_ref::<VaultOwnershipError>(),
+        Some(VaultOwnershipError::WrongMachine)
+    ));
+    assert_eq!(
+        storage.vmem_current_hash("vault", "keep").unwrap(),
+        Some(sha.clone())
+    );
+    assert_eq!(storage.vmem_hashes("vault").unwrap().len(), 3);
+    let audit = storage.take_over_vault("vault", "other", 102).unwrap();
+    assert_eq!(audit.previous_machine_id.as_deref(), Some("first"));
+    assert_eq!(audit.machine_id, "other");
+    assert_eq!(audit.changed_at, 102);
+    let manifest = ["keep".into(), "purge".into()];
+    storage
+        .ingest_vmem(batch("other", 3, &[], Some(&manifest)), 103)
+        .unwrap();
+    assert!(
+        storage
+            .vmem_current_hash("vault", "gone")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        storage.vmem_current_hash("vault", "keep").unwrap(),
+        Some(sha)
+    );
+    let request = IndexDelete {
+        target: ProposalTarget::Vmem,
+        scope: "vault".into(),
+        item_id: Some("purge".into()),
+    };
+    assert!(storage.delete_vault_as_machine(&request, "first").is_err());
+    assert_eq!(
+        storage.delete_vault_as_machine(&request, "other").unwrap(),
+        1
+    );
+}

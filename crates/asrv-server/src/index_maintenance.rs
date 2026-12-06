@@ -54,12 +54,22 @@ pub(crate) async fn delete_indexed(
     Extension(identity): Extension<Authenticated>,
     input: Result<Json<IndexDelete>, JsonRejection>,
 ) -> Response {
-    if identity != Authenticated::Owner {
-        return error(StatusCode::FORBIDDEN, "owner_required");
-    }
     let request = match decode(input) {
         Ok(request) => request,
         Err(error) => return error.into_response(),
+    };
+    let machine = match (&identity, request.target) {
+        (Authenticated::Owner, _) => None,
+        (Authenticated::Machine(machine), ProposalTarget::Vmem) => Some(machine.clone()),
+        (Authenticated::Access, _) => {
+            return crate::vault::json_error(
+                StatusCode::FORBIDDEN,
+                "owner_required",
+                "An Access assertion alone does not authorize index deletion.",
+                "Supply an owner bearer credential, or use the owning machine key for vault deletion.",
+            );
+        }
+        _ => return error(StatusCode::FORBIDDEN, "owner_required"),
     };
     if !request.target.valid_scope(&request.scope)
         || request
@@ -75,11 +85,21 @@ pub(crate) async fn delete_indexed(
     let policy = Arc::clone(&state.screen_policy).write_owned().await;
     match tokio::task::spawn_blocking(move || {
         let _dispatch_guard = policy;
-        state.storage.delete_indexed(&request)
+        match machine {
+            Some(machine) => state.storage.delete_vault_as_machine(&request, &machine),
+            None => state.storage.delete_indexed(&request),
+        }
     })
     .await
     {
         Ok(Ok(removed)) => Json(json!({"removed":removed})).into_response(),
+        Ok(Err(failure)) if failure.is::<asrv_storage::VaultOwnershipError>() => {
+            crate::vault::ownership_error(
+                *failure
+                    .downcast_ref::<asrv_storage::VaultOwnershipError>()
+                    .expect("checked ownership error"),
+            )
+        }
         _ => error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
     }
 }

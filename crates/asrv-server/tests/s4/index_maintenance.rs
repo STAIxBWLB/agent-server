@@ -37,6 +37,13 @@ async fn call(
 }
 
 fn app(dir: &std::path::Path) -> (Router, String, Arc<dyn StorageBackend>) {
+    app_with_access(dir, None)
+}
+
+fn app_with_access(
+    dir: &std::path::Path,
+    access: Option<crate::access_jwt::AccessVerifier>,
+) -> (Router, String, Arc<dyn StorageBackend>) {
     let token = crate::create_token(dir, None).unwrap().token.unwrap();
     let storage: Arc<dyn StorageBackend> = Arc::new(SqliteStorageBackend::open(dir).unwrap());
     let app = router(AppState {
@@ -45,12 +52,19 @@ fn app(dir: &std::path::Path) -> (Router, String, Arc<dyn StorageBackend>) {
         screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
         storage: Arc::clone(&storage),
 
-        access: None,
+        access,
         started: Instant::now(),
         hygiene_status: Default::default(),
         storage_driver: Default::default(),
     });
     (app, token, storage)
+}
+
+fn machine_token(dir: &std::path::Path, machine: &str) -> String {
+    crate::rotate_token(dir, machine, Some(machine), None)
+        .unwrap()
+        .token
+        .unwrap()
 }
 
 fn note(stem: &str, text: &str) -> serde_json::Value {
@@ -66,6 +80,7 @@ fn bundle(revision: u64, items: Vec<serde_json::Value>) -> serde_json::Value {
 async fn deleted_notes_leave_search_vectors_proposals_and_provider_work() {
     let dir = tempfile::tempdir().unwrap();
     let (app, token, storage) = app(dir.path());
+    let writer = machine_token(dir.path(), "fixture");
     let requests = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&requests);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -95,7 +110,7 @@ async fn deleted_notes_leave_search_vectors_proposals_and_provider_work() {
     assert_eq!(
         call(
             &app,
-            &token,
+            &writer,
             "POST",
             "/v1/ingest/vmem",
             upload(1, vec![marked.clone()])
@@ -177,7 +192,7 @@ async fn deleted_notes_leave_search_vectors_proposals_and_provider_work() {
     assert_eq!(
         call(
             &app,
-            &token,
+            &writer,
             "POST",
             "/v1/ingest/vmem",
             upload(2, vec![pending.clone()])
@@ -263,7 +278,7 @@ async fn deleted_notes_leave_search_vectors_proposals_and_provider_work() {
     assert_eq!(
         call(
             &app,
-            &token,
+            &writer,
             "POST",
             "/v1/ingest/vmem",
             upload(3, vec![marked, pending])
@@ -289,10 +304,11 @@ async fn rescreen_reloads_policy_and_removes_disallowed_indexed_notes() {
     let dir = tempfile::tempdir().unwrap();
     let (app, token, _) = app(dir.path());
     let action = "/v1/ingest/vmem";
+    let writer = machine_token(dir.path(), "fixture");
     let blocked = note("blocked", "new-policy-marker");
     let first = bundle(1, vec![blocked.clone(), note("allowed", "ordinary")]);
     assert_eq!(
-        call(&app, &token, "POST", action, first).await.1["uploaded"],
+        call(&app, &writer, "POST", action, first).await.1["uploaded"],
         2
     );
     std::fs::write(
@@ -310,7 +326,7 @@ async fn rescreen_reloads_policy_and_removes_disallowed_indexed_notes() {
     assert_eq!(
         call(
             &app,
-            &token,
+            &writer,
             "POST",
             action,
             bundle(2, vec![blocked.clone()])
@@ -359,7 +375,7 @@ async fn rescreen_reloads_policy_and_removes_disallowed_indexed_notes() {
             .1["removed"],
         0
     );
-    let (_, reply) = call(&app, &token, "POST", action, bundle(3, vec![blocked])).await;
+    let (_, reply) = call(&app, &writer, "POST", action, bundle(3, vec![blocked])).await;
     assert_eq!(reply["uploaded"], 1);
     assert!(reply.get("blockedPurged").is_none());
 }
@@ -371,7 +387,7 @@ async fn machine_keys_have_scoped_reconciliation_and_live_revocation() {
     let key =
         crate::rotate_token(dir.path(), "fixture machine", Some("machine-one"), None).unwrap();
     let machine = key.token.as_deref().unwrap();
-    let delete = json!({"target":"vmem","scope":"vault"});
+    let delete = json!({"target":"amem","scope":"fixture"});
     for (method, route, body) in [
         ("DELETE", "/v1/index/items", delete.clone()),
         ("POST", "/v1/index/rescreen", json!({})),
@@ -477,12 +493,9 @@ async fn machine_keys_cannot_ingest_observations_as_another_machine() {
             .0,
         StatusCode::OK
     );
-    assert_eq!(
-        call(&app, &owner, "POST", vmem_route, vmem(other_id, "other"))
-            .await
-            .0,
-        StatusCode::OK
-    );
+    let admin = call(&app, &owner, "POST", vmem_route, vmem(other_id, "other")).await;
+    assert_eq!(admin.0, StatusCode::FORBIDDEN);
+    assert_eq!(admin.1["error"], "vault_machine_key_required");
 
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../fixtures/amem-v0.49.0.jsonl")).unwrap();
@@ -733,4 +746,113 @@ async fn mcp_http_auth_and_tool_dispatch() {
         ).await;
         assert_eq!(reply["error"]["code"], -32602);
     }
+}
+
+#[tokio::test]
+async fn vault_takeover_requires_admin_and_changes_machine_delete_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, owner, _) = app(dir.path());
+    let first = machine_token(dir.path(), "fixture");
+    let second = machine_token(dir.path(), "other");
+    let write = "/v1/ingest/vmem";
+    let takeover = "/v1/vaults/takeover";
+    let delete = "/v1/index/items";
+    let change = json!({"vaultId":"vault","machineId":"other"});
+    let request = json!({"target":"vmem","scope":"vault","itemId":"note"});
+    let created = call(
+        &app,
+        &first,
+        "POST",
+        write,
+        bundle(1, vec![note("note", "fixture")]),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::OK);
+    assert_eq!(
+        call(&app, &second, "POST", takeover, change.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let denied = call(&app, &second, "DELETE", delete, request.clone()).await;
+    assert_eq!(denied.0, StatusCode::FORBIDDEN);
+    assert_eq!(denied.1["error"], "vault_machine_forbidden");
+    let (status, audit) = call(&app, &owner, "POST", takeover, change).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(audit["previousMachineId"], "fixture");
+    assert_eq!(audit["machineId"], "other");
+    assert!(audit["changedAt"].as_i64().unwrap() > 0);
+    assert_eq!(
+        call(&app, &first, "DELETE", delete, request.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&app, &second, "DELETE", delete, request).await,
+        (StatusCode::OK, json!({"removed":1}))
+    );
+}
+
+#[tokio::test]
+async fn access_service_identity_alone_cannot_administer_vaults() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/access-subjects.json")).unwrap();
+    let (verifier, jwks) = crate::access_jwt::tests::verifier_fixture(&fixture, None).await;
+    let assertion = fixture["tokens"]["other_service"].as_str().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, owner, _) = app_with_access(dir.path(), Some(verifier));
+    let writer = machine_token(dir.path(), "fixture");
+    let created = call(
+        &app,
+        &writer,
+        "POST",
+        "/v1/ingest/vmem",
+        bundle(1, vec![note("note", "fixture")]),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::OK);
+
+    let request = |method, path, body: serde_json::Value, bearer: Option<&str>| {
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("cf-access-jwt-assertion", assertion);
+        if let Some(bearer) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        app.clone()
+            .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+    };
+    let ordinary = request("GET", "/v1/status", json!(null), None)
+        .await
+        .unwrap();
+    assert_eq!(ordinary.status(), StatusCode::OK);
+    for (method, path, body) in [
+        (
+            "POST",
+            "/v1/vaults/takeover",
+            json!({"vaultId":"vault","machineId":"other"}),
+        ),
+        (
+            "DELETE",
+            "/v1/index/items",
+            json!({"target":"vmem","scope":"vault","itemId":"note"}),
+        ),
+    ] {
+        let denied = request(method, path, body.clone(), None).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let response = axum::body::to_bytes(denied.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(error["error"], "owner_required");
+        assert!(error["cause"].is_string());
+        assert!(error["nextStep"].as_str().unwrap().contains("owner bearer"));
+
+        let allowed = request(method, path, body, Some(&owner)).await.unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+    }
+    jwks.abort();
 }

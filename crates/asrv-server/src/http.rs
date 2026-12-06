@@ -177,6 +177,10 @@ fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(crate::ingest::MAX_INGEST_BYTES)),
         )
         .route(
+            "/v1/vaults/takeover",
+            post(crate::vault::takeover).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/v1/ingest/vmem",
             post(crate::ingest::ingest_vmem)
                 .layer(DefaultBodyLimit::max(crate::ingest::MAX_INGEST_BYTES)),

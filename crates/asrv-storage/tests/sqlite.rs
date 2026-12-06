@@ -6,7 +6,7 @@ fn backs_up_live_database_and_refuses_overwrite() {
     let source = tempdir().unwrap();
     let snapshot = tempdir().unwrap();
     let storage = SqliteStorageBackend::open(source.path()).unwrap();
-    assert_eq!(storage.ping().unwrap(), 12);
+    assert_eq!(storage.ping().unwrap(), 13);
     storage
         .upsert_machine(MachineMeta {
             machine_id: "machine",

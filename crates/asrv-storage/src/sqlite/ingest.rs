@@ -180,6 +180,7 @@ pub(super) fn ingest(db: &mut Connection, batch: VmemIngest<'_>, now: i64) -> Re
         .into());
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    super::vault::claim_for_push(&tx, batch.vault_id, batch.machine_id)?;
     let mut report = IngestReport::default();
     let position = batch.revision.to_be_bytes();
     let previous: Option<Vec<u8>> = tx
@@ -261,11 +262,8 @@ pub(super) fn ingest(db: &mut Connection, batch: VmemIngest<'_>, now: i64) -> Re
     let mut remove = batch.remove.to_vec();
     if let Some(manifest) = batch.manifest {
         let present: std::collections::HashSet<_> = manifest.iter().map(String::as_str).collect();
-        let mut candidates =
-            tx.prepare("SELECT stem FROM vmem_notes WHERE vault_id=?1 AND machine_id=?2")?;
-        let stems = candidates.query_map(params![batch.vault_id, batch.machine_id], |row| {
-            row.get::<_, String>(0)
-        })?;
+        let mut candidates = tx.prepare("SELECT stem FROM vmem_notes WHERE vault_id=?1")?;
+        let stems = candidates.query_map([batch.vault_id], |row| row.get::<_, String>(0))?;
         for stem in stems {
             let stem = stem?;
             if !present.contains(stem.as_str()) {
@@ -276,8 +274,8 @@ pub(super) fn ingest(db: &mut Connection, batch: VmemIngest<'_>, now: i64) -> Re
     for stem in remove {
         let id: Option<i64> = tx
             .query_row(
-                "SELECT id FROM vmem_notes WHERE vault_id=?1 AND stem=?2 AND machine_id=?3",
-                params![batch.vault_id, stem, batch.machine_id],
+                "SELECT id FROM vmem_notes WHERE vault_id=?1 AND stem=?2",
+                params![batch.vault_id, stem],
                 |row| row.get(0),
             )
             .optional()?;

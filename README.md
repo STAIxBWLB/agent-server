@@ -69,6 +69,8 @@ Pass each `proposal-ID-fact.json` to `vmem_enrichment_intake` with `kind: fact` 
 
 ### Index removal and reconciliation
 
+Vmem pushes require a machine bearer credential bound to the bundle's machine ID. The first push claims an unowned vault. An administrator can transfer ownership with `asrv vault takeover --vault V --machine NEW`. The server records the previous and new machine IDs and the time. After takeover, the new owner's manifest can remove notes last pushed by the former owner. On upgrade, vaults attributed to one machine keep that owner. Mixed legacy vaults stay searchable and block machine writes until takeover.
+
 Use authenticated `DELETE /v1/index/items` with JSON fields `target` (`amem` or `vmem`), `scope` (project or vault ID), and `itemId` (entry ID or note stem). Omit `itemId` to withdraw the indexed scope. The server removes associated search, embedding and proposal data in the same transaction. A content fingerprint prevents the same deleted revision from being uploaded again. A revised vmem note can still be pushed.
 
 After an amem forget or purge, run `asrv push --amem-home DIR --amem-project KEY --machine-id MACHINE --amem-reconcile --token-file FILE`. Reconciliation requires a complete read-only export and the selected home's own machine ID. It withdraws absent entries for that authored machine and exact project key. Entries dropped by the CLI policy may be pushed again if a later policy permits them. amem reports withheld entries only as a count, so absent entries, including withheld ones, remain blocked from replay. Other machines and alias keys require their own complete reconciliation. If the upstream export refuses coverage, use authenticated index deletion for the affected scope.
@@ -79,7 +81,7 @@ After editing the server's `denyPaths` or `piiPatterns`, run `asrv rescreen --to
 
 Run `asrv token rotate --label LABEL --machine-id MACHINE --out NEW_TOKEN` against the server data directory to add a machine key. Omit `--machine-id` to add an owner key. Deploy the new token, then run `asrv token revoke --key-id OLD_ID` to revoke the old key. The server reads the bearer registry on each request, so rotation and revocation take effect without restarting it. The existing single-token file is read as an owner credential and moves to the multi-key format on the first rotation or revocation.
 
-Index deletion and rescreen require an owner bearer key. A machine bearer key can ingest and reconcile only data attributed to its own machine ID. Use an owner key for an amem export containing entries from multiple machines. An owner bearer key can reconcile any machine. An Access identity alone can authenticate ordinary requests.
+Amem index deletion and rescreen require an owner bearer key. An owner bearer may delete indexed vmem items or transfer vault ownership. Cloudflare Access authentication can accompany the bearer credential. A machine bearer may delete indexed vmem items only in its own vault. A machine bearer key can ingest and reconcile only data attributed to its own machine ID. Use an owner key for an amem export containing entries from multiple machines. An owner bearer key can reconcile any machine. An Access identity alone can authenticate ordinary requests.
 
 Set `ASRV_ACCESS_SUBJECTS` on the server to an optional comma-separated list of exact email addresses or Access service-token Client IDs. The server checks the identity in the signed Access JWT. Supply `--access-client-id-file` and `--access-client-secret-file` together on the client, or set `ASRV_ACCESS_CLIENT_ID_FILE` and `ASRV_ACCESS_CLIENT_SECRET_FILE`. Use the Access HTTPS endpoint. Commands that need owner or machine authorization also take the corresponding `--token-file`.
 
@@ -148,6 +150,7 @@ Use `pg_dump` and the PostgreSQL restore tooling for database backups. `asrv bac
 - `asrv setup` prints registration instructions.
 - `asrv lineage` traces attested relationships in the server index. Use `--json` for the graph.
 - `asrv search` queries the index with lexical, semantic or hybrid ranking.
+- `asrv vault takeover` transfers a vault to a new machine using an administrator credential.
 - `asrv vmem-sync` exports revision-bound vector deltas as JSON.
 - `asrv version` prints the version. `asrv --version` is also available.
 - `asrv help` lists commands and flags.

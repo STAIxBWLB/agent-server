@@ -155,6 +155,13 @@ impl ApiError {
             Self::Response {
                 code: Some(code), ..
             } => match code.as_str() {
+                "vault_quarantined" | "vault_machine_forbidden" => {
+                    "Use the owning machine key, or have an administrator run asrv vault takeover --vault V --machine NEW."
+                }
+                "vault_machine_key_required" => {
+                    "Create a machine key with asrv token rotate --machine-id and re-run asrv push."
+                }
+                "vault_unclaimed" => "Push the vault with its machine key to establish ownership.",
                 "invalid_lineage_query" => {
                     "Supply a canonical ref and check the typed --scope keys."
                 }

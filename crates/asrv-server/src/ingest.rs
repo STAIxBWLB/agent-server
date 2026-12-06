@@ -449,7 +449,15 @@ pub(crate) async fn ingest_vmem(
         }
         Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_vmem_bundle"),
     };
-    if !identity.can_write_machine(&bundle.machine_id) {
+    let Authenticated::Machine(machine) = identity else {
+        return crate::vault::json_error(
+            StatusCode::FORBIDDEN,
+            "vault_machine_key_required",
+            "A machine bearer key is required to push vmem.",
+            "Create a key with asrv token rotate --machine-id and use it for asrv push.",
+        );
+    };
+    if machine != bundle.machine_id {
         return machine_forbidden();
     }
     let mut stems = HashSet::new();
@@ -537,6 +545,13 @@ pub(crate) async fn ingest_vmem(
     .await;
     match response {
         Ok(Ok(counts)) => Json(counts).into_response(),
+        Ok(Err(failure)) if failure.is::<asrv_storage::VaultOwnershipError>() => {
+            crate::vault::ownership_error(
+                *failure
+                    .downcast_ref::<asrv_storage::VaultOwnershipError>()
+                    .expect("checked ownership error"),
+            )
+        }
         Ok(Err(failure)) if failure.is::<IngestRevisionConflict>() => {
             error(StatusCode::CONFLICT, "revision_conflict")
         }

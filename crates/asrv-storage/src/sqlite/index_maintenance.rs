@@ -52,26 +52,32 @@ pub(super) fn was_purged(
 
 pub(super) fn delete(db: &mut Connection, request: &IndexDelete) -> Result<usize> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let removed = delete_in_transaction(&tx, request)?;
+    tx.commit()?;
+    Ok(removed)
+}
+
+pub(super) fn delete_in_transaction(tx: &Transaction<'_>, request: &IndexDelete) -> Result<usize> {
     let items = match request.target {
         ProposalTarget::Amem => query_rows(
-            &tx,
+            tx,
             "SELECT id,entry_id,content_sha256 FROM amem_entries
                   WHERE project_id=?1 AND (?2 IS NULL OR entry_id=?2)",
             params![request.scope, request.item_id],
         )?,
         ProposalTarget::Vmem => query_rows(
-            &tx,
+            tx,
             "SELECT id,stem,content_sha256 FROM vmem_notes
                   WHERE vault_id=?1 AND (?2 IS NULL OR stem=?2)",
             params![request.scope, request.item_id],
         )?,
     };
     for (id, item, sha) in &items {
-        remove(&tx, request.target, &request.scope, *id, item, Some(sha))?;
+        remove(tx, request.target, &request.scope, *id, item, Some(sha))?;
     }
     // A previously removed source can still have historical or stale proposals.
     purge_proposals(
-        &tx,
+        tx,
         request.target.as_str(),
         &request.scope,
         request.item_id.as_deref(),
@@ -83,7 +89,6 @@ pub(super) fn delete(db: &mut Connection, request: &IndexDelete) -> Result<usize
             [&request.scope],
         )?;
     }
-    tx.commit()?;
     Ok(items.len())
 }
 

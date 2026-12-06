@@ -199,6 +199,7 @@ pub(super) fn vmem(
             "snapshot attribution does not match the vault bundle",
         ));
     }
+    vault::claim_for_push(tx, bundle.vault_id, bundle.machine_id)?;
     let position = bundle.revision.to_be_bytes();
     if let Some(old) = cursor(tx, bundle.machine_id, "vmem", bundle.vault_id)? {
         if old > bundle.revision {
@@ -237,14 +238,9 @@ pub(super) fn vmem(
         report.uploaded += 1;
     }
     tx.execute(
-        "DELETE FROM items WHERE kind='vmem' AND scope_id=$1 AND machine_id=$2
-         AND (item_id=ANY($3) OR ($4::text[] IS NOT NULL AND NOT(item_id=ANY($4))))",
-        &[
-            &bundle.vault_id,
-            &bundle.machine_id,
-            &bundle.remove,
-            &bundle.manifest,
-        ],
+        "DELETE FROM items WHERE kind='vmem' AND scope_id=$1
+         AND (item_id=ANY($2) OR ($3::text[] IS NOT NULL AND NOT(item_id=ANY($3))))",
+        &[&bundle.vault_id, &bundle.remove, &bundle.manifest],
     )?;
     if report.uploaded > 0 {
         wake(tx, now)?;

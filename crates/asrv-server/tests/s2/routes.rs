@@ -40,7 +40,8 @@ async fn call(
 #[tokio::test]
 async fn ingest_auth_attribution_screening_cursors_and_delta() {
     let dir = tempfile::tempdir().unwrap();
-    let token = crate::create_token(dir.path(), None)
+    crate::create_token(dir.path(), None).unwrap();
+    let token = crate::rotate_token(dir.path(), "fixture", Some("fixture"), None)
         .unwrap()
         .token
         .unwrap();
@@ -263,7 +264,8 @@ async fn hybrid_search_degrades_on_503_and_timeout_and_provider_rejects_alias() 
     std::fs::write(dir.path().join("config.json"),json!({"embeddingProviders":{"fixture":{
             "endpoint":format!("http://{address}/v1"),"model":"example-2","version":"1","dimensions":2,"onPrem":true
         }}}).to_string()).unwrap();
-    let token = crate::create_token(dir.path(), None)
+    crate::create_token(dir.path(), None).unwrap();
+    let token = crate::rotate_token(dir.path(), "fixture", Some("fixture"), None)
         .unwrap()
         .token
         .unwrap();
@@ -396,11 +398,17 @@ async fn amem_ingest_requires_authored_attribution_and_queues_each_entry_once() 
         hygiene_status: Default::default(),
         storage_driver: Default::default(),
     });
+    let vmem_token = crate::rotate_token(dir.path(), "vmem fixture", Some("fixture"), None)
+        .unwrap()
+        .token
+        .unwrap();
     let seed = json!({"machineId":"fixture","vaultId":"example","streamRevision":1,
         "items":[{"stem":"seed","body":"seed","contentSha256":format!("{:x}", Sha256::digest("seed")),
             "privacyTier":"standard"}]});
     assert_eq!(
-        call(&app, &token, "/v1/ingest/vmem", Some(seed)).await.0,
+        call(&app, &vmem_token, "/v1/ingest/vmem", Some(seed))
+            .await
+            .0,
         StatusCode::OK
     );
     let namespace = EmbeddingNamespace {
