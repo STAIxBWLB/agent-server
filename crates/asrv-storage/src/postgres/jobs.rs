@@ -75,6 +75,8 @@ pub(super) fn complete(client: &mut Client, lease: &JobLease, now: i64) -> Resul
 pub(super) fn normalize(client: &mut Client) -> Result<u64> {
     let ceiling = i64::from(crate::MAX_TOTAL_ATTEMPTS);
     let mut tx = client.transaction()?;
+    // Same fence as `PostgresStorageBackend::write`, so job locks are taken in one order.
+    tx.query_one("SELECT singleton FROM index_writer FOR UPDATE", &[])?;
     let changed = tx.execute(
         "WITH stale AS (
             SELECT id FROM jobs WHERE kind IN ('vmem_enrich','amem_hygiene')
