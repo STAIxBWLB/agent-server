@@ -92,12 +92,12 @@ fn lock_lease(tx: &mut Transaction<'_>, lease: &JobLease, now: i64, kind: &str) 
     )?.is_some())
 }
 
-fn complete(tx: &mut Transaction<'_>, lease: &JobLease) -> Result<()> {
+fn complete(tx: &mut Transaction<'_>, lease: &JobLease) -> Result<crate::JobFinish> {
     tx.execute(
         "UPDATE jobs SET state='completed',leased_until=NULL,error_class=NULL WHERE id=$1",
         &[&lease.id],
     )?;
-    Ok(())
+    Ok(crate::JobFinish::Completed)
 }
 
 pub(super) fn finish_vmem(
@@ -105,9 +105,9 @@ pub(super) fn finish_vmem(
     lease: &JobLease,
     drafts: &[NewProposal],
     now: i64,
-) -> Result<()> {
+) -> Result<crate::JobFinish> {
     if !lock_lease(tx, lease, now, VMEM_ENRICH)? {
-        return Ok(());
+        return Ok(crate::JobFinish::LeaseLost);
     }
     if let Some(input) = vmem_input(tx, lease, now)? {
         for draft in drafts {
@@ -266,9 +266,9 @@ pub(super) fn finish_hygiene(
     lease: &JobLease,
     drafts: &[NewProposal],
     now: i64,
-) -> Result<()> {
+) -> Result<crate::JobFinish> {
     if !lock_lease(tx, lease, now, AMEM_HYGIENE)? {
-        return Ok(());
+        return Ok(crate::JobFinish::LeaseLost);
     }
     if let Some(pair) = hygiene_input(tx, lease, now)? {
         for draft in drafts {

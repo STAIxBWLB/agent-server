@@ -69,6 +69,16 @@ pub(crate) fn lease_deadline(now: i64, lease_for: Duration) -> Result<i64> {
         .ok_or_else(|| Box::new(LeaseDurationError) as _)
 }
 
+/// What a lease-fenced finish committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobFinish {
+    Completed,
+    /// The job has more work and was queued again.
+    Requeued,
+    /// The lease expired or was superseded, so nothing was written.
+    LeaseLost,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stats {
     pub schema_version: u32,
@@ -177,7 +187,7 @@ pub trait StorageBackend: Send + Sync {
         lease: &JobLease,
         drafts: &[NewProposal],
         now: i64,
-    ) -> Result<()>;
+    ) -> Result<JobFinish>;
 
     fn delete_indexed(&self, request: &IndexDelete) -> Result<usize>;
     fn delete_vault_as_machine(&self, request: &IndexDelete, machine: &str) -> Result<usize>;
@@ -197,8 +207,12 @@ pub trait StorageBackend: Send + Sync {
     ) -> Result<IngestReport>;
     fn scan_amem_hygiene(&self, recipe: &str, after: i64, now: i64) -> Result<HygieneScan>;
     fn amem_hygiene_input(&self, lease: &JobLease, now: i64) -> Result<Option<HygienePair>>;
-    fn finish_amem_hygiene(&self, lease: &JobLease, drafts: &[NewProposal], now: i64)
-    -> Result<()>;
+    fn finish_amem_hygiene(
+        &self,
+        lease: &JobLease,
+        drafts: &[NewProposal],
+        now: i64,
+    ) -> Result<JobFinish>;
 
     fn ingest_vmem(&self, batch: VmemIngest<'_>, now: i64) -> Result<IngestReport>;
     fn ingest_cursors(&self, machine_id: &str) -> Result<Vec<IngestCursor>>;
@@ -246,7 +260,7 @@ pub trait StorageBackend: Send + Sync {
         namespace: &EmbeddingNamespace<'_>,
         results: &[EmbeddingResult<'_>],
         now: i64,
-    ) -> Result<()>;
+    ) -> Result<JobFinish>;
     fn embedding_progress(&self, namespace_id: &str) -> Result<EmbeddingProgress>;
     fn switch_embedding(&self, namespace_id: &str) -> Result<EmbeddingProgress>;
     fn active_embedding_namespace(&self) -> Result<Option<String>>;

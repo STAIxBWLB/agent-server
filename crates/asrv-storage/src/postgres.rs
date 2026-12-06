@@ -429,7 +429,7 @@ impl StorageBackend for PostgresStorageBackend {
         lease: &JobLease,
         drafts: &[NewProposal],
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<crate::JobFinish> {
         self.write(|tx| enrichment::finish_vmem(tx, lease, drafts, now))
     }
 
@@ -485,7 +485,7 @@ impl StorageBackend for PostgresStorageBackend {
         lease: &JobLease,
         drafts: &[NewProposal],
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<crate::JobFinish> {
         self.write(|tx| enrichment::finish_hygiene(tx, lease, drafts, now))
     }
 
@@ -573,7 +573,7 @@ impl StorageBackend for PostgresStorageBackend {
         namespace: &EmbeddingNamespace<'_>,
         results: &[EmbeddingResult<'_>],
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<crate::JobFinish> {
         self.write(|tx| embedding::finish(tx, lease, namespace, results, now))
     }
 

@@ -940,3 +940,68 @@ pub fn normalizes_seeded_legacy_rows_identically(factory: Factory, raw: crate::R
     assert_eq!(row("held"), ("leased".to_owned(), ceiling, ceiling, None));
     assert_eq!(row("embed"), ("queued".to_owned(), ceiling + 10, 90, None));
 }
+
+pub fn finishes_report_the_committed_outcome(factory: Factory) {
+    use asrv_storage::{
+        EmbeddingNamespace, EmbeddingOutcome, EmbeddingResult, EmbeddingStage, ItemKey, ItemScope,
+        JobFinish,
+    };
+
+    let data = tempdir().unwrap();
+    let storage = factory(&data);
+    for stem in ["a", "b"] {
+        let key = ItemKey {
+            scope: ItemScope::Vmem,
+            scope_id: "vault".into(),
+            item_id: stem.into(),
+        };
+        seed_vmem(storage.as_ref(), &key, &stem.repeat(64), stem);
+    }
+    let namespace = EmbeddingNamespace {
+        model: "fixture-model",
+        version: "1",
+        dimensions: 2,
+    };
+    let stage = EmbeddingStage::new("fixture".into(), &namespace, true);
+    storage.stage_embedding(&stage, 100).unwrap();
+    let finish = |lease: &asrv_storage::JobLease, now| {
+        let candidates = storage.embedding_candidates(&stage, 1).unwrap();
+        let results: Vec<_> = candidates
+            .iter()
+            .map(|item| EmbeddingResult {
+                item,
+                outcome: EmbeddingOutcome::Written {
+                    values: &[1.0, 0.0],
+                    upstream_model: "emb-fixture",
+                },
+            })
+            .collect();
+        storage
+            .finish_embedding_batch(lease, &namespace, &results, now)
+            .unwrap()
+    };
+    let first = storage.lease_next_job(100, LEASE).unwrap().unwrap();
+    assert_eq!(finish(&first, 101), JobFinish::Requeued);
+    // The superseded attempt writes nothing.
+    assert_eq!(finish(&first, 102), JobFinish::LeaseLost);
+    let second = storage.lease_next_job(102, LEASE).unwrap().unwrap();
+    assert_eq!(finish(&second, 103), JobFinish::Completed);
+
+    let stale = asrv_storage::JobLease {
+        id: second.id,
+        kind: asrv_storage::VMEM_ENRICH.into(),
+        attempt: second.attempt,
+    };
+    assert_eq!(
+        storage.finish_vmem_enrichment(&stale, &[], 104).unwrap(),
+        JobFinish::LeaseLost
+    );
+    let stale = asrv_storage::JobLease {
+        kind: asrv_storage::AMEM_HYGIENE.into(),
+        ..stale
+    };
+    assert_eq!(
+        storage.finish_amem_hygiene(&stale, &[], 104).unwrap(),
+        JobFinish::LeaseLost
+    );
+}
