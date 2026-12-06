@@ -30,6 +30,8 @@ const READ_JOB: &str =
 
 #[path = "suite/advanced.rs"]
 mod advanced;
+#[path = "suite/arev.rs"]
+mod arev;
 #[path = "suite/core.rs"]
 mod core;
 
@@ -157,6 +159,16 @@ mod sqlite_backend {
         use super::sqlite;
         advanced_cases!(sqlite, true);
     }
+
+    mod arev {
+        use super::sqlite;
+        backend_tests!(
+            arev,
+            sqlite,
+            true,
+            arev_rows_dedupe_and_cursor_advances_only_from_its_expected_value
+        );
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -237,6 +249,16 @@ mod postgres_backend {
     mod advanced {
         use super::{enabled, postgres};
         advanced_cases!(postgres, enabled());
+    }
+
+    mod arev {
+        use super::{enabled, postgres};
+        backend_tests!(
+            arev,
+            postgres,
+            enabled(),
+            arev_rows_dedupe_and_cursor_advances_only_from_its_expected_value
+        );
     }
 
     #[test]
