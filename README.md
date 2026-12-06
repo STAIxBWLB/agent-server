@@ -2,7 +2,7 @@
 
 Optional container-first central archive, hybrid vector recall, asynchronous enrichment, and cross-project insight server for the agent tool family (`ahub`, `amem`, `vmem`, `acon`, `ares`, `adec`, `arev`), built as a Rust workspace whose core indexing crate (`crates/asrv-index`) can support local shared indexing.
 
-Status: `0.2.0` ships screened amem and vmem ingest, hybrid search, lineage, reviewed vmem export, server-side amem hygiene proposals, MCP and Agent Console integration, and controls for indexed data, credentials and backups. The plan of record and delivery phases live in issue #1.
+Status: `0.3.0` ships screened amem and vmem ingest, hybrid search with CJK lexical matching, lineage, reviewed vmem export, server-side amem hygiene proposals, MCP and Agent Console integration, controls for indexed data, credentials and backups, one owning machine per vault, and an optional PostgreSQL backend with verified migration from SQLite. The plan of record and delivery phases live in issue #1.
 
 ## Install and release
 
@@ -131,7 +131,7 @@ Use `pg_dump` and the PostgreSQL restore tooling for database backups. `asrv bac
 
 ### Cut over from SQLite to PostgreSQL
 
-Stop asrv and any other writers to the SQLite database. Preserve a backup of the database, auth registry and config. Start only the target PostgreSQL service. Use a fresh database with an empty asrv schema, and keep PostgreSQL credentials in the Compose secret.
+The source must be at SQLite schema 13. Upgrade a 0.2.0 archive first: back it up, then start 0.3.0 `asrv serve` once on the SQLite driver. Stop asrv and any other writers to the SQLite database. Preserve a backup of the database, auth registry and config. Start only the target PostgreSQL service. Use a fresh database with an empty asrv schema, and keep PostgreSQL credentials in the Compose secret.
 
 ```sh
 docker compose --env-file .env.example stop asrv asrv-tunnel asrv-pg
@@ -141,7 +141,7 @@ docker compose --env-file .env.example --profile pg run --rm asrv-pg \
   --to 'postgres://asrv@asrv-postgres/asrv?sslmode=disable' --dry-run --json
 ```
 
-Review the schema, table counts and skipped stages. Repeat with `--confirm` in place of `--dry-run`, and verify `cutoverReady: true` after row counts and SHA-256 manifests match. Legacy deltas retain absent provenance and the target rebuilds lexical indexes. Pre-vector rebuild stages are reported by namespace ID. After cutover, rerun each skipped stage with `asrv index rebuild --provider NAME` against the PostgreSQL service.
+Review the schema, table counts and skipped stages. Repeat with `--confirm` in place of `--dry-run`, and verify `cutoverReady: true` after row counts and SHA-256 manifests match. Legacy deltas retain absent provenance and the target rebuilds lexical indexes. Pre-vector rebuild stages are reported by namespace ID. Legacy `adec_shadows` rows are not copied: check `skippedShadowRows` and keep the SQLite snapshot if those rows matter. After cutover, rerun each skipped stage with `asrv index rebuild --provider NAME` against the PostgreSQL service.
 
 Start only `asrv-pg` and check health, status and representative queries. Preserve the SQLite snapshot until cutover is verified. If verification fails, keep the source unchanged, discard the failed target schema, and rerun with source writers stopped.
 
