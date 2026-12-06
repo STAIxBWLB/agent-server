@@ -9,16 +9,25 @@ use r2d2_postgres::PostgresConnectionManager;
 use crate::*;
 
 mod embedding;
+mod enrichment;
 mod ingest;
 mod jobs;
+mod lineage;
+mod maintenance;
+mod proposals;
 mod search;
+mod usage;
 
-const MIGRATIONS: &[&str] = &[include_str!("postgres/schema.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("postgres/schema.sql"),
+    include_str!("postgres/advanced.sql"),
+];
 type Manager = PostgresConnectionManager<NoTls>;
 
 #[derive(Debug)]
 pub enum StorageError {
-    PostgresUnsupported(&'static str),
+    PostgresUseConnect,
+    PostgresUsePgDump,
     PostgresDimensions,
     PostgresSchemaTooNew { found: i32, supported: i32 },
 }
@@ -26,8 +35,8 @@ pub enum StorageError {
 impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::PostgresUnsupported(operation) => write!(f,
-                "{operation} is not yet supported on postgres. Use the sqlite storage driver."),
+            Self::PostgresUseConnect => f.write_str("A local data directory cannot open PostgreSQL. Set storage.url and use PostgresStorageBackend::connect."),
+            Self::PostgresUsePgDump => f.write_str("A PostgreSQL database cannot be backed up as a SQLite file. Use pg_dump."),
             Self::PostgresDimensions => f.write_str("PostgreSQL supports at most 16000 embedding dimensions. Choose a smaller embedding model or use the sqlite driver."),
             Self::PostgresSchemaTooNew { found, supported } => write!(f,
                 "PostgreSQL schema {found} is newer than supported schema {supported}. Upgrade asrv before opening this schema."),
@@ -120,10 +129,6 @@ impl PostgresStorageBackend {
     }
 }
 
-fn unsupported<T>(operation: &'static str) -> Result<T> {
-    Err(StorageError::PostgresUnsupported(operation).into())
-}
-
 fn kind(scope: ItemScope) -> &'static str {
     match scope {
         ItemScope::Amem => "amem",
@@ -162,7 +167,7 @@ impl StorageBackend for PostgresStorageBackend {
     where
         Self: Sized,
     {
-        unsupported("open by local data directory")
+        Err(StorageError::PostgresUseConnect.into())
     }
 
     fn close(self) -> Result<()>
@@ -205,56 +210,56 @@ impl StorageBackend for PostgresStorageBackend {
     }
 
     fn backup(&self, _destination: &Path) -> Result<()> {
-        unsupported("backup")
+        Err(StorageError::PostgresUsePgDump.into())
     }
 
-    fn upsert_lineage_edge(&self, _edge: &LineageEdge) -> Result<()> {
-        unsupported("upsert_lineage_edge")
+    fn upsert_lineage_edge(&self, edge: &LineageEdge) -> Result<()> {
+        self.write(|tx| lineage::upsert(tx, edge))
     }
 
-    fn delete_lineage_edge(&self, _edge: &LineageEdge) -> Result<()> {
-        unsupported("delete_lineage_edge")
+    fn delete_lineage_edge(&self, edge: &LineageEdge) -> Result<()> {
+        lineage::delete(&mut *self.client()?, edge)
     }
 
     fn lineage(
         &self,
-        _reference: &str,
-        _groups: &[std::collections::BTreeSet<LineageScope>],
-        _extra: &[LineageScope],
+        reference: &str,
+        groups: &[std::collections::BTreeSet<LineageScope>],
+        extra: &[LineageScope],
     ) -> Result<LineageLookup> {
-        unsupported("lineage")
+        lineage::lookup(&mut *self.client()?, reference, groups, extra)
     }
 
-    fn record_llm_usage(&self, _entry: &LlmUsage) -> Result<()> {
-        unsupported("record_llm_usage")
+    fn record_llm_usage(&self, entry: &LlmUsage) -> Result<()> {
+        usage::record(&mut *self.client()?, entry)
     }
 
-    fn llm_usage_for_job(&self, _job_id: i64) -> Result<Vec<LlmUsage>> {
-        unsupported("llm_usage_for_job")
+    fn llm_usage_for_job(&self, job_id: i64) -> Result<Vec<LlmUsage>> {
+        usage::list(&mut *self.client()?, job_id)
     }
 
-    fn insert_proposal(&self, _proposal: &NewProposal) -> Result<i64> {
-        unsupported("insert_proposal")
+    fn insert_proposal(&self, proposal: &NewProposal) -> Result<i64> {
+        self.write(|tx| proposals::insert(tx, proposal))
     }
 
-    fn list_proposals(&self, _query: &ProposalQuery) -> Result<ProposalPage> {
-        unsupported("list_proposals")
+    fn list_proposals(&self, query: &ProposalQuery) -> Result<ProposalPage> {
+        proposals::list(&mut *self.client()?, query)
     }
 
-    fn ack_proposal(&self, _id: i64, _ack: &ProposalAck) -> Result<Proposal> {
-        unsupported("ack_proposal")
+    fn ack_proposal(&self, id: i64, ack: &ProposalAck) -> Result<Proposal> {
+        self.write(|tx| proposals::ack(tx, id, ack))
     }
 
-    fn queue_vmem_enrichment(&self, _recipe: &VmemEnrichmentRecipe<'_>, _now: i64) -> Result<()> {
-        unsupported("queue_vmem_enrichment")
+    fn queue_vmem_enrichment(&self, recipe: &VmemEnrichmentRecipe<'_>, now: i64) -> Result<()> {
+        self.write(|tx| enrichment::queue_vmem(tx, recipe, now))
     }
 
     fn vmem_enrichment_input(
         &self,
-        _lease: &JobLease,
-        _now: i64,
+        lease: &JobLease,
+        now: i64,
     ) -> Result<Option<VmemEnrichmentInput>> {
-        unsupported("vmem_enrichment_input")
+        enrichment::vmem_input(&mut *self.client()?, lease, now)
     }
 
     fn vmem_current_hash(&self, vault: &str, stem: &str) -> Result<Option<String>> {
@@ -269,27 +274,27 @@ impl StorageBackend for PostgresStorageBackend {
 
     fn finish_vmem_enrichment(
         &self,
-        _lease: &JobLease,
-        _drafts: &[NewProposal],
-        _now: i64,
+        lease: &JobLease,
+        drafts: &[NewProposal],
+        now: i64,
     ) -> Result<()> {
-        unsupported("finish_vmem_enrichment")
+        self.write(|tx| enrichment::finish_vmem(tx, lease, drafts, now))
     }
 
-    fn delete_indexed(&self, _request: &IndexDelete) -> Result<usize> {
-        unsupported("delete_indexed")
+    fn delete_indexed(&self, request: &IndexDelete) -> Result<usize> {
+        self.write(|tx| maintenance::delete(tx, request))
     }
 
-    fn rescreen_indexed(&self, _policy: &asrv_index::ScreenPolicy) -> Result<RescreenReport> {
-        unsupported("rescreen_indexed")
+    fn rescreen_indexed(&self, policy: &asrv_index::ScreenPolicy) -> Result<RescreenReport> {
+        self.write(|tx| maintenance::rescreen(tx, policy))
     }
 
-    fn begin_amem_reconcile(&self, _machine: &str, _project: &str) -> Result<i64> {
-        unsupported("begin_amem_reconcile")
+    fn begin_amem_reconcile(&self, machine: &str, project: &str) -> Result<i64> {
+        self.write(|tx| maintenance::begin(tx, machine, project))
     }
 
-    fn reconcile_amem(&self, _manifest: &AmemReconcile) -> Result<usize> {
-        unsupported("reconcile_amem")
+    fn reconcile_amem(&self, manifest: &AmemReconcile) -> Result<usize> {
+        self.write(|tx| maintenance::reconcile(tx, manifest))
     }
 
     fn ingest_amem_with_times(
@@ -301,21 +306,21 @@ impl StorageBackend for PostgresStorageBackend {
         self.write(|tx| ingest::amem(tx, items, authored, now))
     }
 
-    fn scan_amem_hygiene(&self, _recipe: &str, _after: i64, _now: i64) -> Result<HygieneScan> {
-        unsupported("scan_amem_hygiene")
+    fn scan_amem_hygiene(&self, recipe: &str, after: i64, now: i64) -> Result<HygieneScan> {
+        self.write(|tx| enrichment::scan(tx, recipe, after, now))
     }
 
-    fn amem_hygiene_input(&self, _lease: &JobLease, _now: i64) -> Result<Option<HygienePair>> {
-        unsupported("amem_hygiene_input")
+    fn amem_hygiene_input(&self, lease: &JobLease, now: i64) -> Result<Option<HygienePair>> {
+        enrichment::hygiene_input(&mut *self.client()?, lease, now)
     }
 
     fn finish_amem_hygiene(
         &self,
-        _lease: &JobLease,
-        _drafts: &[NewProposal],
-        _now: i64,
+        lease: &JobLease,
+        drafts: &[NewProposal],
+        now: i64,
     ) -> Result<()> {
-        unsupported("finish_amem_hygiene")
+        self.write(|tx| enrichment::finish_hygiene(tx, lease, drafts, now))
     }
 
     fn ingest_vmem(&self, batch: VmemIngest<'_>, now: i64) -> Result<IngestReport> {

@@ -13,11 +13,11 @@ fn sqlite(data: &TempDir) -> Box<dyn StorageBackend> {
 }
 
 macro_rules! backend_tests {
-    ($group:ident, $factory:path, $($case:ident),+ $(,)?) => {
+    ($group:ident, $factory:path, $enabled:expr, $($case:ident),+ $(,)?) => {
         $(
             #[test]
             fn $case() {
-                $group::$case($factory);
+                if $enabled { crate::$group::$case($factory); }
             }
         )+
     };
@@ -49,19 +49,12 @@ macro_rules! core_cases {
     };
 }
 
-mod sqlite_backend {
-    use super::*;
-
-    mod core {
-        use super::sqlite;
-        core_cases!(sqlite, true);
-    }
-
-    mod advanced {
-        use super::{super::advanced, sqlite};
+macro_rules! advanced_cases {
+    ($factory:path, $enabled:expr) => {
         backend_tests!(
             advanced,
-            sqlite,
+            $factory,
+            $enabled,
             dead_revision_reuses_the_job_and_preserves_the_lease_fence,
             worker_skips_enrichment_without_a_provider_and_prefers_later_embedding_jobs,
             amem_reconciliation_fences_stale_manifests_and_only_withdraws_the_selected_slice,
@@ -73,6 +66,20 @@ mod sqlite_backend {
             lineage_filters_scopes_and_deletes_edges,
             lineage_bounds_depth_and_node_count_including_cycles,
         );
+    };
+}
+
+mod sqlite_backend {
+    use super::*;
+
+    mod core {
+        use super::sqlite;
+        core_cases!(sqlite, true);
+    }
+
+    mod advanced {
+        use super::sqlite;
+        advanced_cases!(sqlite, true);
     }
 }
 
@@ -103,6 +110,11 @@ mod postgres_backend {
     mod core {
         use super::{enabled, postgres};
         core_cases!(postgres, enabled());
+    }
+
+    mod advanced {
+        use super::{enabled, postgres};
+        advanced_cases!(postgres, enabled());
     }
 
     #[test]
@@ -146,7 +158,7 @@ mod postgres_backend {
     }
 
     #[test]
-    fn postgres_refuses_oversize_vectors_and_unimplemented_operations() {
+    fn postgres_refuses_oversize_vectors_and_sqlite_lifecycle() {
         if !enabled() {
             return;
         }
@@ -171,12 +183,22 @@ mod postgres_backend {
             limit.downcast_ref::<StorageError>(),
             Some(StorageError::PostgresDimensions)
         ));
+        let opening = PostgresStorageBackend::open(dir.path())
+            .err()
+            .expect("expected driver error");
+        assert!(matches!(
+            opening.downcast_ref::<StorageError>(),
+            Some(StorageError::PostgresUseConnect)
+        ));
+        let message = opening.to_string();
+        assert!(message.contains("connect") && message.contains("storage.url"));
         let unsupported = backend
             .backup(dir.path().join("backup").as_path())
             .unwrap_err();
         assert!(matches!(
             unsupported.downcast_ref::<StorageError>(),
-            Some(StorageError::PostgresUnsupported("backup"))
+            Some(StorageError::PostgresUsePgDump)
         ));
+        assert!(unsupported.to_string().contains("pg_dump"));
     }
 }
