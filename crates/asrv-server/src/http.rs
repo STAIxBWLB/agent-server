@@ -133,7 +133,7 @@ pub async fn worker(data_dir: PathBuf) -> Result<(), ServerError> {
     let policy = crate::ingest::load_screen_policy(&data_dir.join("config.json"))
         .map_err(ServerError::ScreenPolicy)?;
     let (storage, _) = open_worker_storage(data_dir.clone()).await?;
-    let result = work_loop(
+    work_loop(
         Arc::clone(&storage),
         data_dir,
         Arc::new(RwLock::new(policy)),
@@ -142,7 +142,7 @@ pub async fn worker(data_dir: PathBuf) -> Result<(), ServerError> {
     )
     .await;
     let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
-    result
+    Ok(())
 }
 
 async fn open_worker_storage(
@@ -445,11 +445,12 @@ async fn work_loop(
     policy: Arc<RwLock<asrv_index::ScreenPolicy>>,
     hygiene_status: Arc<RwLock<HygieneStatus>>,
     shutdown: impl Future<Output = ()>,
-) -> Result<(), ServerError> {
+) {
     tokio::pin!(shutdown);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_config_error = None;
+    let mut dispatch_lock_failed = false;
     let mut hygiene_after = 0;
     let mut hygiene_skipped = 0usize;
     let mut last_hygiene_skipped = 0usize;
@@ -530,9 +531,16 @@ async fn work_loop(
         let allow_hygiene = hygiene.is_some();
         let allow_vmem = enricher.is_some();
         let _policy_guard = policy.read().await;
-        let _dispatch_guard = dispatch_lock(data_dir.clone(), true)
-            .await
-            .map_err(|_| ServerError::Storage)?;
+        let Ok(_dispatch_guard) = dispatch_lock(data_dir.clone(), true).await else {
+            if !dispatch_lock_failed {
+                eprintln!(
+                    "Cannot acquire the worker dispatch lock. Check data directory permissions and available resources. The worker will retry."
+                );
+                dispatch_lock_failed = true;
+            }
+            continue;
+        };
+        dispatch_lock_failed = false;
         let Ok(Some(job)) = tokio::task::spawn_blocking(move || {
             read_storage
                 .lease_configured_job(
@@ -587,7 +595,6 @@ async fn work_loop(
         })
         .await;
     }
-    Ok(())
 }
 
 /// Only LLM-backed jobs wait on a slow provider, so only they get its longer lease.
@@ -732,6 +739,59 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn work_loop_retries_after_dispatch_lock_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("dispatch.lock");
+        std::fs::create_dir(&lock).unwrap();
+        let storage: Arc<dyn StorageBackend> =
+            Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+        storage
+            .enqueue_job(
+                asrv_storage::NewJob {
+                    dedupe_key: "lock-recovery",
+                    kind: "unsupported-fixture",
+                    max_attempts: 1,
+                },
+                0,
+            )
+            .unwrap();
+
+        let worker = work_loop(
+            Arc::clone(&storage),
+            dir.path().to_path_buf(),
+            Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
+            Arc::new(RwLock::new(HygieneStatus::Disabled)),
+            pending(),
+        );
+        tokio::pin!(worker);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut worker)
+                .await
+                .is_err(),
+            "work_loop exited during the lock failure"
+        );
+        let jobs = storage.stats().unwrap().jobs;
+        assert_eq!((jobs.queued, jobs.leased), (1, 0));
+
+        std::fs::remove_dir(&lock).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                () = &mut worker => panic!("work_loop exited while recovering"),
+                () = async {
+                    while storage.stats().unwrap().jobs.dead_letter == 0 {
+                        sleep(Duration::from_millis(25)).await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .expect("the same work loop dispatched the job after lock recovery");
+        let jobs = storage.list_dead_letter_jobs(1).unwrap();
+        assert_eq!(jobs[0].attempts, 1);
+        assert_eq!(jobs[0].error, JobErrorClass::UnsupportedKind);
+    }
 
     #[test]
     fn slow_lease_matches_each_job_kind_to_its_own_worker() {

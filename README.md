@@ -188,7 +188,7 @@ For separate processes, start `asrv serve --no-worker --data-dir DIR` and `asrv 
 ASRV_NO_WORKER=true docker compose --env-file .env.example --profile worker up -d asrv asrv-worker
 ```
 
-The worker uses the same non-root UID/GID and data volume as the API and publishes no ports.
+The worker uses the same non-root UID/GID and data volume as the API and publishes no ports. The dispatch lock coordinates API writes and provider requests when both processes run on the same host and share one writable data directory.
 
 ## Agent Console plugin
 
