@@ -2144,7 +2144,7 @@ fi
 
 #[cfg(unix)]
 #[test]
-fn adec_push_resumes_across_month_files_and_keeps_the_cursor_on_torn_lines() {
+fn adec_push_resumes_across_month_files_and_advances_past_skipped_lines() {
     use serde_json::json;
     use std::{
         io::{BufRead, BufReader, Read, Write},
@@ -2276,7 +2276,8 @@ done
     let rows: Vec<Value> = received.try_iter().collect();
     assert!(rows.is_empty());
 
-    // A torn trailing line is a fail-open gap: exit 0, cursor kept.
+    // A trailing unterminated line is a gap, but nextCursor stops before it: the
+    // cursor move is still sent and the stored cursor does not change.
     let gap = push();
     assert!(gap.status.success(), "{:?}", gap.stderr);
     let report: Value = serde_json::from_slice(&gap.stdout).unwrap();
@@ -2287,10 +2288,32 @@ done
     assert_eq!(report["adecCursorAdvanced"], false);
     assert!(String::from_utf8_lossy(&gap.stderr).contains("adec export gap"));
     let upload = received.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(upload.get("cursor").is_none());
+    assert_eq!(upload["cursor"]["next"], next(resume));
     assert_eq!(
         stored.lock().unwrap().as_deref(),
         Some(next(resume).as_str())
+    );
+
+    // Invalid rows and committed torn lines are permanent upstream: the export moves past
+    // them, so the cursor advances and the gap is still reported.
+    let invalid = include_str!("fixtures/adec-v0.3.1-invalid.jsonl");
+    fs::write(
+        fake.path().join(format!("export-{}", next(resume))),
+        invalid,
+    )
+    .unwrap();
+    let skipped = push();
+    assert!(skipped.status.success(), "{:?}", skipped.stderr);
+    let report: Value = serde_json::from_slice(&skipped.stdout).unwrap();
+    assert_eq!(
+        report["adecGap"],
+        json!({"incomplete":true,"tornLines":0,"invalidRows":2})
+    );
+    assert_eq!(report["adecCursorAdvanced"], true);
+    received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        stored.lock().unwrap().as_deref(),
+        Some(next(invalid).as_str())
     );
 
     // Only the pinned release is accepted, and nothing is read before the gate.

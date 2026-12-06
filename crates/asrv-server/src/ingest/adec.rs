@@ -142,10 +142,11 @@ pub fn adec_source(project_id: &str) -> String {
     format!("adec:{project_id}")
 }
 
-/// An exported token: short, single-line, without whitespace. Prose never fits.
+/// An exported token: single-line, without whitespace. Prose never fits. Upstream bounds
+/// most IDs at 64 characters; model and version are unbounded there, so allow 400.
 fn token(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= 128
+        && value.len() <= 400
         && !value.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 

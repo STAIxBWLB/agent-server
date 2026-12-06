@@ -259,7 +259,7 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
         candidates += push.candidates;
         if let Some(gap) = &push.gap {
             eprintln!(
-                "adec export gap: incomplete={}, tornLines={}, invalidRows={}; rows were sent and the cursor was kept, so the next push reads this range again.",
+                "adec export gap: incomplete={}, tornLines={}, invalidRows={}; agent-decide skipped those lines permanently, so the cursor still advanced past them. A trailing unterminated line is read on the next push.",
                 gap.incomplete, gap.torn_lines, gap.invalid_rows
             );
         }
@@ -360,12 +360,11 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
     if let Some(push) = &adec_push {
         fields.push((
             "Adec cursor",
-            if push.gap.is_some() {
-                "kept (export gap)".into()
-            } else if push.cursor_advanced {
-                "advanced".into()
-            } else {
-                "unchanged".into()
+            match (push.cursor_advanced, push.gap.is_some()) {
+                (true, true) => "advanced (export skipped lines)".into(),
+                (true, false) => "advanced".into(),
+                (false, true) => "unchanged (export skipped lines)".into(),
+                (false, false) => "unchanged".into(),
             },
         ));
     }

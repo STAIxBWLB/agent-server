@@ -23,8 +23,9 @@ pub(super) struct AdecPush {
     pub(super) gap: Option<AdecGap>,
 }
 
-/// An export the collector could not prove complete. Its rows are sent, but the stored
-/// cursor stays put so the next push reads the same range again.
+/// Lines the export skipped. agent-decide v0.3.1 moves nextCursor past invalid rows and
+/// committed torn lines (they are permanent) and never past a trailing unterminated
+/// line, so the cursor still advances; the gap is only reported.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct AdecGap {
@@ -72,7 +73,7 @@ fn upload_error(why: &'static str) -> Failure {
     Failure::new(
         "could not push adec shadow rows",
         why,
-        "Reproduce the export with adec shadow export --format jsonl and report the oversized row. The stored cursor was not moved.",
+        "Reproduce the export with adec shadow export --format jsonl and report the row that failed. The stored cursor was not moved.",
     )
 }
 
@@ -175,7 +176,7 @@ pub(super) async fn push(
     let export = parse_export(&read_command(&args, MAX_EXPORT_BYTES)?)?;
     let trailer = export.trailer;
     push.candidates = export.rows.len();
-    let complete = !trailer.incomplete && trailer.torn_lines == 0 && trailer.invalid_rows == 0;
+    let skipped = trailer.incomplete || trailer.torn_lines > 0 || trailer.invalid_rows > 0;
     let rows: Vec<AdecRow> = export
         .rows
         .into_iter()
@@ -198,11 +199,12 @@ pub(super) async fn push(
         let last = chunks.len() - 1;
         for (index, rows) in chunks.into_iter().enumerate() {
             // Only the final request moves the cursor, after every row was accepted.
+            // nextCursor never passes an unterminated line, so advancing is always safe.
             let bundle = AdecBundle {
                 machine_id: machine.into(),
                 project_id: project.into(),
                 rows,
-                cursor: (complete && index == last).then(|| AdecCursor {
+                cursor: (index == last).then(|| AdecCursor {
                     expected: cursor.clone(),
                     next: trailer.next_cursor.clone(),
                 }),
@@ -221,9 +223,9 @@ pub(super) async fn push(
             };
             add_counts(counts, &report);
         }
-        push.cursor_advanced = complete && cursor.as_deref() != Some(&trailer.next_cursor);
+        push.cursor_advanced = cursor.as_deref() != Some(&trailer.next_cursor);
     }
-    if !complete {
+    if skipped {
         push.gap = Some(AdecGap {
             incomplete: trailer.incomplete,
             torn_lines: trailer.torn_lines,
