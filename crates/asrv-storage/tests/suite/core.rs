@@ -739,6 +739,54 @@ pub fn terminalizes_legacy_rows_at_the_ceiling_including_held_leases(factory: Fa
     assert_eq!(dead[0].error, JobErrorClass::LeaseExpired);
 }
 
+pub fn recovers_many_expired_legacy_leases_concurrently(factory: Factory) {
+    let data = tempdir().unwrap();
+    let storage = factory(&data);
+    let kinds = [
+        asrv_storage::VMEM_ENRICH,
+        asrv_storage::AMEM_HYGIENE,
+        asrv_storage::VMEM_ENRICH,
+    ];
+    for (index, kind) in kinds.iter().enumerate() {
+        legacy(storage.as_ref(), &format!("crash-{index}"), kind);
+    }
+    // Held leases outlast the setup loop, then all expire together.
+    const LONG: Duration = Duration::from_secs(10_000_000);
+    let mut now = 0;
+    for _ in 0..asrv_storage::MAX_TOTAL_ATTEMPTS * kinds.len() as u32 {
+        now += 1000;
+        let lease = storage
+            .lease_configured_job(now, LONG, true, true)
+            .unwrap()
+            .unwrap();
+        if lease.attempt < asrv_storage::MAX_TOTAL_ATTEMPTS {
+            storage
+                .fail_job(&lease, now, JobErrorClass::Transient)
+                .unwrap();
+        }
+    }
+    assert_eq!(storage.normalize_retry_budgets().unwrap(), 3);
+    now += LONG.as_secs() as i64 + 1;
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                assert!(
+                    storage
+                        .lease_configured_job(now, LEASE, true, true)
+                        .unwrap()
+                        .is_none()
+                );
+            });
+        }
+    });
+    let dead = storage.list_dead_letter_jobs(10).unwrap();
+    assert_eq!(dead.len(), 3);
+    assert!(
+        dead.iter()
+            .all(|job| job.error == JobErrorClass::LeaseExpired)
+    );
+}
+
 pub fn extending_a_lease_never_shortens_it(factory: Factory) {
     let data = tempdir().unwrap();
     let storage = factory(&data);

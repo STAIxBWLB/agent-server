@@ -30,6 +30,7 @@ macro_rules! core_cases {
             retries_failed_jobs_and_dead_letters_exhausted_crash_leases,
             clamps_enrichment_budgets_persisted_by_older_versions,
             terminalizes_legacy_rows_at_the_ceiling_including_held_leases,
+            recovers_many_expired_legacy_leases_concurrently,
             extending_a_lease_never_shortens_it,
             advances_scoped_cursors_monotonically,
             ingests_vmem_with_replay_and_revision_fences,
