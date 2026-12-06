@@ -22,7 +22,7 @@ use crate::{
     ProposalQuery, SearchDetails, VectorDelta, VmemIngest,
 };
 
-use asrv_index::{HYBRID_SCHEMA, HybridIndex};
+use asrv_index::{CJK_LEXICAL_SCHEMA, HYBRID_SCHEMA, HybridIndex};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
@@ -69,6 +69,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     index_maintenance::SCHEMA,
     lineage::SCHEMA,
     hygiene::SCHEMA,
+    CJK_LEXICAL_SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
