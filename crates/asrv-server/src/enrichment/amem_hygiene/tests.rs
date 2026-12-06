@@ -39,7 +39,7 @@ impl Fixture {
         let count = Arc::clone(&calls);
         let app = Router::new().route("/v1/chat/completions", post(move || {
             count.fetch_add(1, Ordering::Relaxed);
-            async {
+            async move {
                 let content = json!({"items":[{"artifact":{"kind":kind,"text":"Fixture synthesis"},
                     "sourceRefs":[FIRST,SECOND]}]}).to_string();
                 Json(json!({"model":"fixture-served","choices":[{"finish_reason":"stop","message":{"content":content}}]}))
