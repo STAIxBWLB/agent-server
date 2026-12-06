@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0
+
+- Delete indexed items, propagate amem forget and purge during reconciliation, and rescreen stored content after policy changes. Locally screened entries can be pushed again when policy permits.
+- Rotate and revoke bearer keys, bind machine keys to their machine IDs on ingest, and use Cloudflare Access subject allowlists and client service tokens.
+- Back up SQLite through a read-only connection. Older binaries give upgrade guidance when the schema is newer, and the restore procedure covers the database, credentials and configuration.
+- Trace source-bound relationships with bounded lineage queries across configured scopes.
+- Use Agent Console panels for search, lineage and system status, with an inbox for proposals and dead-letter alerts.
+- Connect MCP clients over stdio or authenticated HTTP. The CLI prints setup instructions and a tool manifest, and release archives include the MCP skill and Agent Console plugin.
+- Review amem consolidation, supersession and contradiction proposals with both source hashes and authored timestamps. Older entries can recover their authored timestamps on an identical push.
+- Release publishing requires successful CI on the tagged main commit and refuses an existing release. Release rehearsals smoke-test the packaged image.
+
 ## 0.1.0
 
 - Add the non-root asrv server and Compose configuration for a persistent SQLite archive.
