@@ -36,6 +36,7 @@ services:
       - ASRV_ACCESS_TEAM
       - ASRV_ACCESS_AUD
       - ASRV_ACCESS_SUBJECTS
+      - ASRV_STORAGE_DRIVER=postgres
       - ASRV_STORAGE_URL=${ASRV_STORAGE_URL:-postgres://asrv@asrv-postgres/asrv?sslmode=disable}
       - ASRV_STORAGE_PASSWORD_FILE=/run/secrets/asrv_pg_password
     secrets:

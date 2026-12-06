@@ -162,7 +162,13 @@ fn connection_config(url: &str, schema: &str, password: Option<&str>) -> Result<
     let compose_internal = password.is_some()
         && config.get_hosts() == [Host::Tcp("asrv-postgres".into())]
         && config.get_hostaddrs().is_empty();
-    if !loopback && !compose_internal {
+    if loopback || compose_internal {
+        // Match the previous local NoTls default. Require remains an explicit
+        // request for certificate- and hostname-verified TLS.
+        if config.get_ssl_mode() == SslMode::Prefer {
+            config.ssl_mode(SslMode::Disable);
+        }
+    } else {
         if config.get_ssl_mode() == SslMode::Disable {
             return Err(StorageError::PostgresTlsRequired.into());
         }
@@ -563,8 +569,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(local.get_ssl_mode(), SslMode::Disable);
+        let loopback_prefer =
+            connection_config("postgres://fixture@localhost/fixture", "asrv", None).unwrap();
+        assert_eq!(loopback_prefer.get_ssl_mode(), SslMode::Disable);
+        let loopback_require = connection_config(
+            "postgres://fixture@localhost/fixture?sslmode=require",
+            "asrv",
+            None,
+        )
+        .unwrap();
+        assert_eq!(loopback_require.get_ssl_mode(), SslMode::Require);
         let compose = connection_config(
-            "postgres://fixture@asrv-postgres/fixture?sslmode=disable",
+            "postgres://fixture@asrv-postgres/fixture",
             "asrv",
             Some("fixture"),
         )

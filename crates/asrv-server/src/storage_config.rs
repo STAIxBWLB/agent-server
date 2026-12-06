@@ -42,7 +42,7 @@ struct Selection {
     url: Option<String>,
 }
 
-fn selection(data_dir: &Path) -> Result<Selection, ServerError> {
+fn configured_selection(data_dir: &Path) -> Result<Selection, ServerError> {
     let file = match File::open(data_dir.join("config.json")) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Selection::default()),
@@ -59,6 +59,17 @@ fn selection(data_dir: &Path) -> Result<Selection, ServerError> {
     serde_json::from_slice::<Config>(&bytes)
         .map(|config| config.storage)
         .map_err(|_| ServerError::StorageConfig)
+}
+
+fn selection(data_dir: &Path) -> Result<Selection, ServerError> {
+    let mut config = configured_selection(data_dir)?;
+    config.driver = match std::env::var("ASRV_STORAGE_DRIVER") {
+        Ok(value) if value == "sqlite" => StorageDriver::Sqlite,
+        Ok(value) if value == "postgres" => StorageDriver::Postgres,
+        Err(std::env::VarError::NotPresent) => config.driver,
+        _ => return Err(ServerError::StorageDriverOverride),
+    };
+    Ok(config)
 }
 
 pub fn require_sqlite_storage(data_dir: &Path) -> Result<(), ServerError> {

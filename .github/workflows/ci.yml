@@ -112,7 +112,7 @@ jobs:
           docker compose --env-file .env.example config -q
           docker compose --env-file .env.example --profile pg config -q
           docker compose --env-file .env.example --profile pg --profile tunnel config --format json |
-            jq -e '.networks.postgres_internal.internal and (.services["asrv-postgres"].ports // [] | length == 0) and (.services["asrv-pg"].depends_on["asrv-postgres"].condition == "service_healthy")'
+            jq -e '.networks.postgres_internal.internal and (.services["asrv-postgres"].ports // [] | length == 0) and (.services["asrv-pg"].depends_on["asrv-postgres"].condition == "service_healthy") and .services["asrv-pg"].environment.ASRV_STORAGE_DRIVER == "postgres"'
           docker compose --env-file .env.example config --format json |
             jq -e '.services.asrv.ports[0].host_ip == "127.0.0.1"'
           docker compose --env-file /dev/null config --format json |

@@ -28,7 +28,11 @@ pub fn run(cli: &Cli, command: &IndexCommand, data_dir: &Path) -> Result<(), Fai
         Failure::new(
             "could not administer the SQLite index",
             error.to_string(),
-            "Choose a SQLite data directory for this command.",
+            if matches!(error, asrv_server::ServerError::SqliteFileRequired) {
+                "Choose a SQLite data directory for this command."
+            } else {
+                "Check the data directory and its storage configuration."
+            },
         )
     })?;
     match command {

@@ -1145,7 +1145,7 @@ async fn serve_selects_postgres_and_routes_ingest_search_and_status() {
     let dir = tempdir().unwrap();
     fs::write(
         dir.path().join("config.json"),
-        r#"{"storage":{"driver":"postgres","url":"invalid-fixture-url"}}"#,
+        r#"{"storage":{"driver":"sqlite","url":"invalid-fixture-url"}}"#,
     )
     .unwrap();
     let token_path = dir.path().join("token");
@@ -1173,6 +1173,7 @@ async fn serve_selects_postgres_and_routes_ingest_search_and_status() {
         Command::new(env!("CARGO_BIN_EXE_asrv"))
             .env_clear()
             .env("ASRV_HOME", dir.path())
+            .env("ASRV_STORAGE_DRIVER", "postgres")
             .env("ASRV_STORAGE_URL", url)
             .args(["serve", "--port", &address.port().to_string()])
             .stderr(Stdio::inherit())

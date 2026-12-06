@@ -87,6 +87,10 @@ pub enum ServerError {
     Storage,
     #[error("Invalid storage configuration. Check storage.driver and storage.url in config.json.")]
     StorageConfig,
+    #[error(
+        "Invalid ASRV_STORAGE_DRIVER. Set it to sqlite or postgres, or unset it to use storage.driver in config.json."
+    )]
+    StorageDriverOverride,
     #[error("PostgreSQL has no configured URL. Set storage.url or ASRV_STORAGE_URL.")]
     StorageUrlMissing,
     #[error(
