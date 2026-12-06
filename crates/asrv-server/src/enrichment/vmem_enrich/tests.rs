@@ -658,7 +658,7 @@ async fn batch_pair_fences_privacy_ledger_provenance_and_spend() {
     primary_task.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn permanently_timing_out_provider_stops_at_the_total_attempt_ceiling() {
     let fixture = Fixture::new().await;
     fixture.seed("vault", "slow", "A note", PrivacyTier::Standard);
@@ -691,23 +691,18 @@ async fn permanently_timing_out_provider_stops_at_the_total_attempt_ceiling() {
             .unwrap()
         {
             attempts += 1;
-            // The first rounds go through the real provider call and its 1 s timeout.
-            let class = if attempts <= 2 {
-                let error = worker
-                    .run(&fixture.storage, lease.clone())
-                    .await
-                    .unwrap_err();
-                error.job_class()
-            } else {
-                JobErrorClass::Transient
-            };
+            // Every attempt takes the real provider path and hits its 1 s timeout.
+            let error = worker
+                .run(&fixture.storage, lease.clone())
+                .await
+                .unwrap_err();
+            let class = error.job_class();
             assert_eq!(class, JobErrorClass::Transient, "round {round}");
             fixture.storage.fail_job(&lease, clock, class).unwrap();
             clock += 10_000;
         }
     }
     assert_eq!(attempts, asrv_storage::MAX_TOTAL_ATTEMPTS);
-    assert_eq!(fixture.requests.load(Ordering::Relaxed), 2);
     assert_eq!(fixture.storage.list_dead_letter_jobs(10).unwrap().len(), 1);
     assert_eq!(fixture.storage.stats().unwrap().jobs.retry_exhausted, 1);
 }

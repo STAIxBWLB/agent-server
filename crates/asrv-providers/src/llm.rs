@@ -503,7 +503,8 @@ impl LlmProvider {
             &self.config.endpoint,
             &self.config.accepted_response_models,
         );
-        match self.config.max_tokens {
+        // The documented default keeps the legacy identity, spelled out or not.
+        match self.config.max_tokens.filter(|tokens| *tokens != 2048) {
             Some(tokens) => Identity::WithTokens(base, tokens),
             None => Identity::Default(base),
         }

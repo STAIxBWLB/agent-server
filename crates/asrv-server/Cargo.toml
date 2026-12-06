@@ -28,3 +28,6 @@ tower = { version = "0.5", features = ["util"] }
 
 [features]
 postgres = ["asrv-storage/postgres"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
