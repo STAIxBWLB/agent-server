@@ -1,0 +1,2 @@
+ALTER TABLE deltas ALTER COLUMN created_at DROP NOT NULL;
+ALTER TABLE deltas ALTER COLUMN upstream_model DROP NOT NULL;

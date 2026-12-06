@@ -162,6 +162,6 @@ pub(super) fn delta(
         cursor:r.get(0),stem:r.get(1),expected_sha:r.get(2),model:r.get(3),version:r.get(4),
         dimensions:u32::try_from(r.get::<_,i32>(5))?,
         bytes:r.get::<_,Vec<f32>>(6).into_iter().flat_map(f32::to_le_bytes).collect(),
-        created_at:Some(r.get(7)),upstream_model:Some(r.get(8)),
+        created_at:r.get(7),upstream_model:r.get(8),
     })).collect()
 }

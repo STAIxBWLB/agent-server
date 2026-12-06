@@ -14,7 +14,8 @@ use crate::*;
 
 mod embedding;
 mod enrichment;
-mod ingest;
+pub(crate) mod import;
+pub(crate) mod ingest;
 mod jobs;
 mod lineage;
 mod maintenance;
@@ -23,10 +24,11 @@ mod search;
 mod usage;
 mod vault;
 
-const MIGRATIONS: &[&str] = &[
+pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("postgres/schema.sql"),
     include_str!("postgres/advanced.sql"),
     include_str!("postgres/vault.sql"),
+    include_str!("postgres/nullable_deltas.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -136,7 +138,10 @@ impl PostgresStorageBackend {
         Ok(self.pool.get()?)
     }
 
-    fn write<T>(&self, operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T> {
+    pub(crate) fn write<T>(
+        &self,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut client = self.client()?;
         let mut tx = client.transaction()?;
         tx.query_one("SELECT singleton FROM index_writer FOR UPDATE", &[])?;
@@ -144,6 +149,14 @@ impl PostgresStorageBackend {
         tx.commit()?;
         Ok(value)
     }
+}
+
+pub(crate) fn inspect_target(url: &str, schema: &str, password: Option<&str>) -> Result<Client> {
+    let config = connection_config(url, schema, password)?;
+    let tls = MakeTlsConnector::new(
+        native_tls::TlsConnector::new().map_err(|_| StorageError::PostgresTlsSetup)?,
+    );
+    Ok(config.connect(tls)?)
 }
 
 fn connection_config(url: &str, schema: &str, password: Option<&str>) -> Result<Config> {

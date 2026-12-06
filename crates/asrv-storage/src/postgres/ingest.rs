@@ -76,13 +76,17 @@ fn clear_vectors(tx: &mut Transaction<'_>, id: i64) -> Result<()> {
     Ok(())
 }
 
-fn save(tx: &mut Transaction<'_>, item: &IndexItem<'_>, at: Option<&str>) -> Result<i64> {
-    let key = item.key;
+pub(crate) fn lexical_document(body: &str) -> String {
     // A tsvector has a 1 MiB lexeme budget including per-token overhead.
     // Leave headroom and keep the full original body for non-lexical use.
     const MAX_LEXICAL_BYTES: usize = 64 * 1024;
-    let prefix_end = item.body.floor_char_boundary(MAX_LEXICAL_BYTES);
-    let document = item.body[..prefix_end].replace('\0', " ");
+    let prefix_end = body.floor_char_boundary(MAX_LEXICAL_BYTES);
+    body[..prefix_end].replace('\0', " ")
+}
+
+fn save(tx: &mut Transaction<'_>, item: &IndexItem<'_>, at: Option<&str>) -> Result<i64> {
+    let key = item.key;
+    let document = lexical_document(item.body);
     Ok(tx.query_one(
         "INSERT INTO items(kind,scope_id,item_id,machine_id,session_id,authored_at,content_sha256,privacy_tier,body,document)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_tsvector('simple',$10))

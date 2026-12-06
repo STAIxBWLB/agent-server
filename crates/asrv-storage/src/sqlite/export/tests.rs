@@ -1,0 +1,354 @@
+use std::time::Duration;
+
+use tempfile::TempDir;
+
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+
+use crate::migrate::*;
+use crate::*;
+use crate::{postgres::import, sqlite::export};
+
+const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const LEASE: Duration = Duration::from_secs(30);
+const AMEM_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OTHER_ID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn temp_schema(data: &TempDir) -> String {
+    format!(
+        "asrv_migrate_{}",
+        &format!(
+            "{:x}",
+            Sha256::digest(data.path().as_os_str().as_encoded_bytes())
+        )[..20]
+    )
+}
+
+fn namespace() -> EmbeddingNamespace<'static> {
+    EmbeddingNamespace {
+        model: "fixture-embed",
+        version: "1",
+        dimensions: 2,
+    }
+}
+
+fn seed(data: &TempDir) -> SqliteStorageBackend {
+    let storage = SqliteStorageBackend::open(data.path()).unwrap();
+    assert_eq!(storage.ping().unwrap(), SQLITE_SCHEMA);
+    let key = |scope, scope_id: &str, item_id: &str| ItemKey {
+        scope,
+        scope_id: scope_id.into(),
+        item_id: item_id.into(),
+    };
+    let note = key(ItemScope::Vmem, "vault", "legacy");
+    let forgotten = key(ItemScope::Vmem, "vault", "gone");
+    let a = key(ItemScope::Amem, "project", AMEM_ID);
+    let b = key(ItemScope::Amem, "project", OTHER_ID);
+    let item = |key, body| IndexItem {
+        key,
+        machine_id: "fixture",
+        session_id: Some("fixture-session"),
+        content_sha256: HASH,
+        body,
+        privacy_tier: PrivacyTier::Standard,
+    };
+    storage
+        .ingest_vmem(
+            VmemIngest {
+                machine_id: "fixture",
+                vault_id: "vault",
+                revision: 1,
+                fingerprint: [7; 32],
+                items: &[
+                    item(&note, "사업단 archive"),
+                    item(&forgotten, "old evidence"),
+                ],
+                manifest: None,
+                remove: &[],
+            },
+            100,
+        )
+        .unwrap();
+    storage
+        .take_over_vault("vault", "new-machine", 101)
+        .unwrap();
+    storage
+        .delete_indexed(&IndexDelete {
+            target: ProposalTarget::Vmem,
+            scope: "vault".into(),
+            item_id: Some("gone".into()),
+        })
+        .unwrap();
+    storage
+        .ingest_amem_with_times(
+            &[item(&a, "fixture evidence"), item(&b, "fixture evidence")],
+            &["2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"],
+            102,
+        )
+        .unwrap();
+    storage.begin_amem_reconcile("fixture", "project").unwrap();
+    let ns = namespace();
+    let stage = EmbeddingStage::new("fixture".into(), &ns, true);
+    storage.stage_embedding(&stage, 103).unwrap();
+    let lease = storage.lease_next_job(103, LEASE).unwrap().unwrap();
+    let candidates = storage.embedding_candidates(&stage, 30).unwrap();
+    let results = candidates
+        .iter()
+        .map(|item| EmbeddingResult {
+            item,
+            outcome: EmbeddingOutcome::Written {
+                values: &[0.6, 0.8],
+                upstream_model: "fixture-embed",
+            },
+        })
+        .collect::<Vec<_>>();
+    storage
+        .finish_embedding_batch(&lease, &ns, &results, 103)
+        .unwrap();
+    storage.switch_embedding(&stage.namespace_id).unwrap();
+    storage
+        .queue_vmem_enrichment(
+            &VmemEnrichmentRecipe {
+                fingerprint: "fixture",
+            },
+            104,
+        )
+        .unwrap();
+    storage.scan_amem_hygiene("fixture", 0, 105).unwrap();
+    storage
+        .insert_proposal(&NewProposal {
+            target: ProposalTarget::Vmem,
+            scope: "vault".into(),
+            kind: ProposalKind::Summary,
+            producer: ProposalProducer {
+                provider: "fixture".into(),
+                model: "model-1".into(),
+                version: "1".into(),
+                prompt_sha256: HASH.into(),
+                created_at: "2026-12-05T00:00:00Z".into(),
+            },
+            source_refs: vec![ProposalSourceRef {
+                kind: ProposalTarget::Vmem,
+                id: "legacy".into(),
+                sha256: HASH.into(),
+            }],
+            expected_sha: Some(HASH.into()),
+            entry_id: None,
+            payload: serde_json::json!({"text":"fixture summary"}),
+            uncertainty: None,
+            competing_interpretations: vec![],
+        })
+        .unwrap();
+    let usage_job = storage
+        .enqueue_job(
+            NewJob {
+                dedupe_key: "usage",
+                kind: "fixture",
+                max_attempts: 1,
+            },
+            106,
+        )
+        .unwrap();
+    storage
+        .record_llm_usage(&LlmUsage {
+            job_id: usage_job,
+            task_class: LlmTaskClass::DistillSession,
+            provider: "fixture".into(),
+            model: "model-1".into(),
+            prompt_tokens: Some(3),
+            completion_tokens: Some(4),
+            latency_ms: 5,
+            status: LlmUsageStatus::Generated,
+        })
+        .unwrap();
+    let pre_vector = EmbeddingStage::new(
+        "fixture".into(),
+        &EmbeddingNamespace {
+            version: "2",
+            ..namespace()
+        },
+        true,
+    );
+    storage.stage_embedding(&pre_vector, 107).unwrap();
+    let pending_note = key(ItemScope::Vmem, "vault", "pending");
+    storage
+        .ingest_vmem(
+            VmemIngest {
+                machine_id: "new-machine",
+                vault_id: "vault",
+                revision: 1,
+                fingerprint: [8; 32],
+                items: &[item_for_machine(&pending_note, "new-machine")],
+                manifest: None,
+                remove: &[],
+            },
+            108,
+        )
+        .unwrap();
+    // Model the nullable metadata left by a pre-provenance release.
+    Connection::open(data.path().join("server.db"))
+        .unwrap()
+        .execute(
+            "UPDATE vector_deltas SET created_at=NULL,upstream_model=NULL WHERE stem='legacy'",
+            [],
+        )
+        .unwrap();
+    storage
+}
+
+fn item_for_machine<'a>(key: &'a ItemKey, machine_id: &'a str) -> IndexItem<'a> {
+    IndexItem {
+        key,
+        machine_id,
+        session_id: None,
+        content_sha256: HASH,
+        body: "fixture pending",
+        privacy_tier: PrivacyTier::Standard,
+    }
+}
+
+fn query() -> ProposalQuery {
+    ProposalQuery {
+        target: ProposalTarget::Vmem,
+        scope: "vault".into(),
+        status: ProposalStatus::Pending,
+        after_id: 0,
+        limit: 10,
+    }
+}
+
+#[test]
+fn copies_canonical_rows_and_matches_read_apis() {
+    let Ok(url) = std::env::var("ASRV_TEST_PG_URL") else {
+        return;
+    };
+    let data = tempfile::tempdir().unwrap();
+    let sqlite = seed(&data);
+    let source = data.path().join("server.db");
+    let schema = temp_schema(&data);
+    let preview = migrate_impl(&source, &url, None, &schema, MigrationMode::DryRun, || {}).unwrap();
+    assert!(!preview.cutover_ready);
+    assert!(!import::target_schema_exists(&url, &schema).unwrap());
+
+    let report = migrate_impl(&source, &url, None, &schema, MigrationMode::Confirm, || {}).unwrap();
+    assert!(report.cutover_ready);
+    assert_eq!(preview.tables, report.tables);
+    assert_eq!(report.skipped_stages.count, 1);
+    assert_eq!(
+        report.skipped_stages.namespace_ids,
+        [EmbeddingNamespace {
+            version: "2",
+            ..namespace()
+        }
+        .id()]
+    );
+    for table in &report.tables {
+        assert!(table.rows > 0, "expected fixture rows for {}", table.table);
+    }
+
+    let postgres = PostgresStorageBackend::connect(&url, &schema).unwrap();
+    assert_eq!(
+        sqlite.vmem_hashes("vault").unwrap(),
+        postgres.vmem_hashes("vault").unwrap()
+    );
+    for phrase in ["archive", "사업단"] {
+        let keys = |db: &dyn StorageBackend| {
+            db.lexical_search(phrase, SearchFilter::default(), 10)
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&sqlite), keys(&postgres));
+        assert_eq!(keys(&postgres).len(), 1);
+    }
+    let ns = namespace();
+    let a = sqlite.enrichment_delta("vault", &ns.id(), 0, 10).unwrap();
+    let b = postgres.enrichment_delta("vault", &ns.id(), 0, 10).unwrap();
+    assert_eq!(a.len(), b.len());
+    assert_eq!(b[0].bytes, a[0].bytes);
+    assert_eq!(b[0].created_at, None);
+    assert_eq!(b[0].upstream_model, None);
+    let a = sqlite.list_proposals(&query()).unwrap().items;
+    let b = postgres.list_proposals(&query()).unwrap().items;
+    assert_eq!(
+        serde_json::to_value(a).unwrap(),
+        serde_json::to_value(b).unwrap()
+    );
+    let graph = |db: &dyn StorageBackend| {
+        let LineageLookup::Found(graph) = db.lineage("vault:vault:legacy", &[], &[]).unwrap()
+        else {
+            panic!("missing lineage");
+        };
+        serde_json::to_value(graph).unwrap()
+    };
+    assert_eq!(graph(&sqlite), graph(&postgres));
+    assert!(matches!(
+        migrate_impl(&source, &url, None, &schema, MigrationMode::Confirm, || {}),
+        Err(MigrationError::TargetNotEmpty)
+    ));
+}
+
+#[test]
+fn refuses_wrong_schema_and_oversized_namespaces_before_connecting() {
+    let data = tempfile::tempdir().unwrap();
+    let source = data.path().join("server.db");
+    Connection::open(&source).unwrap();
+    assert!(matches!(
+        migrate_storage(&source, "invalid", None, MigrationMode::DryRun),
+        Err(MigrationError::SourceSchema(0))
+    ));
+    let storage = SqliteStorageBackend::open(data.path()).unwrap();
+    let key = ItemKey {
+        scope: ItemScope::Vmem,
+        scope_id: "fixture".into(),
+        item_id: "item".into(),
+    };
+    storage
+        .upsert_items(&[item_for_machine(&key, "fixture")])
+        .unwrap();
+    let mut values = vec![0.0; 16001];
+    values[0] = 1.0;
+    storage
+        .put_vectors(
+            &EmbeddingNamespace {
+                dimensions: values.len(),
+                ..namespace()
+            },
+            &[ItemVector {
+                key: &key,
+                expected_sha256: HASH,
+                values: &values,
+            }],
+        )
+        .unwrap();
+    assert!(matches!(
+        migrate_storage(&source, "invalid", None, MigrationMode::DryRun),
+        Err(MigrationError::OversizedNamespace)
+    ));
+}
+
+#[test]
+fn source_update_rolls_back_target_copy() {
+    let Ok(url) = std::env::var("ASRV_TEST_PG_URL") else {
+        return;
+    };
+    let data = tempfile::tempdir().unwrap();
+    let source = data.path().join("server.db");
+    let sqlite = seed(&data);
+    let schema = temp_schema(&data);
+    let result = migrate_impl(&source, &url, None, &schema, MigrationMode::Confirm, || {
+        sqlite
+            .upsert_machine(MachineMeta {
+                machine_id: "concurrent",
+                last_seen_at: 200,
+            })
+            .unwrap();
+    });
+    assert!(matches!(result, Err(MigrationError::SourceChanged)));
+    let tables: Vec<_> = export::PROJECTIONS
+        .iter()
+        .map(|projection| projection.table)
+        .collect();
+    import::check_empty(&url, &schema, None, &tables).unwrap();
+}

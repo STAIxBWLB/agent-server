@@ -6,6 +6,8 @@ mod index_maintenance;
 mod ingest;
 mod llm;
 #[cfg(feature = "postgres")]
+pub mod migrate;
+#[cfg(feature = "postgres")]
 mod postgres;
 mod proposals;
 mod sqlite;
