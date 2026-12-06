@@ -1126,6 +1126,30 @@ fn sqlite_backup_refuses_postgres_before_opening_files() {
     assert!(!dir.path().join("server.db").exists());
 }
 
+#[cfg(not(feature = "postgres"))]
+#[test]
+fn index_admin_requires_postgres_feature_for_postgres_storage() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"storage":{"driver":"postgres"},"embeddingProviders":{"local":{"endpoint":"http://127.0.0.1:1/v1","model":"fixture-embed","version":"1","dimensions":2,"onPrem":true}}}"#,
+    ).unwrap();
+    for args in [
+        &["index", "rebuild", "--provider", "local"][..],
+        &["index", "switch", "--namespace", "fixture", "--confirm"],
+    ] {
+        let result = run(dir.path(), args);
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("no PostgreSQL backend"), "{error}");
+        assert!(
+            error.contains("rebuild asrv with --features postgres"),
+            "{error}"
+        );
+    }
+    assert!(!dir.path().join("server.db").exists());
+}
+
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn serve_selects_postgres_and_routes_ingest_search_and_status() {
@@ -1177,6 +1201,12 @@ async fn serve_selects_postgres_and_routes_ingest_search_and_status() {
                 "version": "1",
                 "dimensions": 2,
                 "onPrem": true
+            }, "oversized": {
+                "endpoint": format!("http://{provider_address}/v1"),
+                "model": "fixture-oversized",
+                "version": "1",
+                "dimensions": 16001,
+                "onPrem": true
             }}
         })
         .to_string(),
@@ -1191,6 +1221,79 @@ async fn serve_selects_postgres_and_routes_ingest_search_and_status() {
             .env("ASRV_STORAGE_URL", &url);
         command
     };
+    let refuse_uninitialized = || {
+        for args in [
+            &["index", "rebuild", "--provider", "local"][..],
+            &["index", "switch", "--namespace", "fixture", "--confirm"],
+        ] {
+            let output = postgres_command().args(args).output().unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            assert!(error.contains("no recorded asrv migrations"), "{error}");
+            assert!(
+                error.contains("Start asrv serve once or check the storage URL"),
+                "{error}"
+            );
+        }
+    };
+    refuse_uninitialized();
+
+    let source = tempdir().unwrap();
+    SqliteStorageBackend::open(source.path())
+        .unwrap()
+        .upsert_machine(MachineMeta {
+            machine_id: "migrated-machine",
+            last_seen_at: 1,
+        })
+        .unwrap();
+    let source_url = format!("sqlite://{}", source.path().join("server.db").display());
+    let migrate = |mode: &str| -> Value {
+        let output = run(
+            source.path(),
+            &[
+                "storage",
+                "migrate",
+                "--from",
+                &source_url,
+                "--to",
+                &url,
+                mode,
+                "--json",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let preview = migrate("--dry-run");
+    assert_eq!(preview["cutoverReady"], false);
+    refuse_uninitialized();
+    let migrated = migrate("--confirm");
+    assert_eq!(migrated["cutoverReady"], true);
+    assert_eq!(preview["tables"], migrated["tables"]);
+    assert!(
+        migrated["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|table| { table["table"] == "machines" && table["rows"] == 1 })
+    );
+
+    let oversized = postgres_command()
+        .args(["index", "rebuild", "--provider", "oversized"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&oversized.stderr);
+    assert!(!oversized.status.success());
+    assert!(error.contains("16000 embedding dimensions"), "{error}");
+    assert!(
+        error.contains("Choose a smaller embedding model or use the sqlite driver"),
+        "{error}"
+    );
+
     let token_path = dir.path().join("token");
     assert!(
         run(

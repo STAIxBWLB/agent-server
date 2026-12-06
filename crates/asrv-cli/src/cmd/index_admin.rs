@@ -35,9 +35,7 @@ pub async fn run(cli: &Cli, command: &IndexCommand, data_dir: &Path) -> Result<(
                         Failure::new(
                             "could not queue the embedding rebuild",
                             error.to_string(),
-                            error
-                                .schema_upgrade_hint()
-                                .unwrap_or("Check config.json and the data directory."),
+                            next_step(&error),
                         )
                     })?;
             report_progress(
@@ -53,16 +51,10 @@ pub async fn run(cli: &Cli, command: &IndexCommand, data_dir: &Path) -> Result<(
             let progress = storage_operation(move || switch_embedding(&data_dir, &namespace_id))
                 .await
                 .map_err(|error| {
-                    let next = match &error {
-                        ServerError::EmbeddingSwitchCause(refusal) => refusal.next,
-                        _ => error.schema_upgrade_hint().unwrap_or(
-                            "Check the data directory and the selected storage configuration.",
-                        ),
-                    };
                     Failure::new(
                         "could not switch the embedding namespace",
                         error.to_string(),
-                        next,
+                        next_step(&error),
                     )
                 })?;
             report_progress(
@@ -73,6 +65,35 @@ pub async fn run(cli: &Cli, command: &IndexCommand, data_dir: &Path) -> Result<(
                 &progress,
             )
         }
+    }
+}
+
+fn next_step(error: &ServerError) -> &'static str {
+    match error {
+        ServerError::EmbeddingSwitchCause(refusal) => refusal.next,
+        ServerError::StorageMissing => "Start asrv serve once or check the data directory.",
+        ServerError::PostgresFeatureRequired => {
+            "Use the PostgreSQL-enabled image or rebuild asrv with --features postgres."
+        }
+        #[cfg(feature = "postgres")]
+        ServerError::PostgresStorage(asrv_storage::StorageError::PostgresDimensions) => {
+            "Choose a smaller embedding model or use the sqlite driver."
+        }
+        #[cfg(feature = "postgres")]
+        ServerError::PostgresStorage(asrv_storage::StorageError::PostgresSchemaMissing) => {
+            "Start asrv serve once or check the storage URL."
+        }
+        #[cfg(feature = "postgres")]
+        ServerError::PostgresStorage(
+            asrv_storage::StorageError::PostgresSchemaNeedsMigration { .. },
+        ) => "Start asrv serve with the current binary to migrate the schema.",
+        #[cfg(feature = "postgres")]
+        ServerError::PostgresStorage(asrv_storage::StorageError::PostgresSchemaTooNew {
+            ..
+        }) => "Upgrade asrv before opening this schema.",
+        _ => error
+            .schema_upgrade_hint()
+            .unwrap_or("Check the data directory and the selected storage configuration."),
     }
 }
 

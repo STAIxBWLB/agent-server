@@ -139,6 +139,12 @@ async fn run_with_config_loader(
 fn stage_error(error: Box<dyn std::error::Error + Send + Sync>) -> ServerError {
     match error.downcast::<EmbeddingStageError>() {
         Ok(cause) => (*cause).into(),
+        #[cfg(feature = "postgres")]
+        Err(error) => match error.downcast::<asrv_storage::StorageError>() {
+            Ok(cause) => ServerError::PostgresStorage(*cause),
+            Err(_) => ServerError::Storage,
+        },
+        #[cfg(not(feature = "postgres"))]
         Err(_) => ServerError::Storage,
     }
 }

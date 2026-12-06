@@ -20,7 +20,7 @@ pub enum StorageCommand {
     },
 }
 
-pub fn run(cli: &Cli, command: &StorageCommand) -> Result<(), Failure> {
+pub async fn run(cli: &Cli, command: &StorageCommand) -> Result<(), Failure> {
     let StorageCommand::Migrate {
         from,
         to,
@@ -68,7 +68,20 @@ pub fn run(cli: &Cli, command: &StorageCommand) -> Result<(), Failure> {
     } else {
         MigrationMode::Confirm
     };
-    let report = migrate_storage(source, to, password.as_deref(), mode).map_err(|error| {
+    let source = source.to_path_buf();
+    let to = to.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        migrate_storage(&source, &to, password.as_deref(), mode)
+    })
+    .await
+    .map_err(|_| {
+        Failure::new(
+            "storage migration failed",
+            "the blocking migration task did not complete",
+            "Keep the SQLite source and check the target before retrying.",
+        )
+    })?;
+    let report = result.map_err(|error| {
         Failure::new(
             "storage migration failed",
             error.to_string(),
