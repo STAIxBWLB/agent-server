@@ -58,6 +58,12 @@ pub enum Command {
         #[command(subcommand)]
         command: TokenCommand,
     },
+    /// Migrate the local SQLite archive to PostgreSQL.
+    #[cfg(feature = "postgres")]
+    Storage {
+        #[command(subcommand)]
+        command: crate::storage_migrate::StorageCommand,
+    },
     /// Create an online SQLite snapshot.
     Backup {
         #[arg(long)]
@@ -180,6 +186,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("- `"))
             .filter_map(|line| line.split_once('`'))
             .map(|(command, _)| command)
+            .filter(|command| cfg!(feature = "postgres") || *command != "asrv storage migrate")
             .collect();
         documented.sort_unstable();
 

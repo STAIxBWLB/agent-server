@@ -1301,3 +1301,26 @@ async fn serve_selects_postgres_and_routes_ingest_search_and_status() {
     assert_eq!(audit["machineId"], "other");
     assert!(!dir.path().join("server.db").exists());
 }
+
+#[cfg(feature = "postgres")]
+#[test]
+fn storage_migrate_requires_confirmation_before_opening_either_database() {
+    let data = tempdir().unwrap();
+    let missing = format!("sqlite://{}/missing.db", data.path().display());
+    let output = run(
+        data.path(),
+        &[
+            "storage",
+            "migrate",
+            "--from",
+            &missing,
+            "--to",
+            "postgres://fixture:never-print-this@database.example.test/fixture",
+        ],
+    );
+    assert!(!output.status.success());
+    let failure = String::from_utf8_lossy(&output.stderr);
+    assert!(failure.contains("--confirm"), "{failure}");
+    assert!(!failure.contains("never-print-this"));
+    assert!(!data.path().join("missing.db").exists());
+}

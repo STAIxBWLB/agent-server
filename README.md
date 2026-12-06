@@ -129,12 +129,30 @@ The profile sets `ASRV_STORAGE_DRIVER=postgres`, supplies the connection URL and
 Use `pg_dump` and the PostgreSQL restore tooling for database backups. `asrv backup` and the SQLite index administration commands require the SQLite driver. Keep the data directory's auth registry and configuration in the deployment backup as well.
 
 
+### Cut over from SQLite to PostgreSQL
+
+Stop asrv and any other writers to the SQLite database. Preserve a backup of the database, auth registry and config. Start only the target PostgreSQL service. Use a fresh database with an empty asrv schema, and keep PostgreSQL credentials in the Compose secret.
+
+```sh
+docker compose --env-file .env.example stop asrv asrv-tunnel asrv-pg
+docker compose --env-file .env.example --profile pg up -d asrv-postgres
+docker compose --env-file .env.example --profile pg run --rm asrv-pg \
+  storage migrate --from sqlite:///data/server.db \
+  --to 'postgres://asrv@asrv-postgres/asrv?sslmode=disable' --dry-run --json
+```
+
+Review the schema, table counts and skipped stages. Repeat with `--confirm` in place of `--dry-run`, and verify `cutoverReady: true` after row counts and SHA-256 manifests match. Legacy deltas retain absent provenance and the target rebuilds lexical indexes. Pre-vector rebuild stages are reported by namespace ID. Complete those rebuilds before migration if they are needed at cutover.
+
+Start only `asrv-pg` and check health, status and representative queries. Preserve the SQLite snapshot until cutover is verified. If verification fails, keep the source unchanged, discard the failed target schema, and rerun with source writers stopped.
+
+
 ## CLI reference
 
 - `asrv serve` starts the API and worker on `127.0.0.1:8790` by default. Use `--no-worker` for an API-only process.
 - `asrv token create` initializes the owner principal. Use `--out FILE` to write the raw token to a new file with mode `0600`.
 - `asrv token rotate` adds a successor bearer key.
 - `asrv token revoke` revokes one bearer key by ID.
+- `asrv storage migrate` copies a SQLite schema 13 snapshot to PostgreSQL and verifies the manifest. Available in the PostgreSQL-enabled image.
 - `asrv backup` writes an online SQLite snapshot to a new path given by `--out FILE`.
 - `asrv health` probes the public health endpoint.
 - `asrv status` reports storage and queue counts using an owner token supplied by `--token-file FILE`.
