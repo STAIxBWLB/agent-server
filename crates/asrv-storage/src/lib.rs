@@ -7,6 +7,7 @@ mod ingest;
 mod llm;
 #[cfg(feature = "postgres")]
 pub mod migrate;
+mod ops;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod proposals;
@@ -33,6 +34,9 @@ pub use ingest::{
     valid_vmem_stem,
 };
 pub use llm::{LlmTaskClass, LlmUsage, LlmUsageStatus};
+pub use ops::{
+    JobRetry, NamespaceCoverage, RETRY_ATTEMPTS, RETRY_EXHAUSTED, UsageSummary, utc_month_start,
+};
 #[cfg(feature = "postgres")]
 pub use postgres::{PostgresStorageBackend, StorageError};
 pub use proposals::*;
@@ -307,6 +311,16 @@ pub trait StorageBackend: Send + Sync {
     /// Return false if this lease has expired or been superseded.
     fn fail_job(&self, lease: &JobLease, now: i64, error: JobErrorClass) -> Result<bool>;
     fn list_dead_letter_jobs(&self, limit: u32) -> Result<Vec<DeadLetter>>;
+    /// Dead-lettered jobs per last error class, for status reporting.
+    fn dead_letter_classes(&self) -> Result<Vec<(JobErrorClass, u64)>>;
+    /// Queue a dead-lettered job again with `RETRY_ATTEMPTS` more attempts, keeping its
+    /// attempt counter so stale leases stay fenced. Enrichment and hygiene jobs never pass
+    /// the total attempt ceiling.
+    fn retry_dead_letter_job(&self, id: i64, now: i64) -> Result<JobRetry>;
+    /// Coverage of every staged embedding namespace, ordered by namespace ID.
+    fn embedding_coverage(&self) -> Result<Vec<NamespaceCoverage>>;
+    /// LLM usage recorded at or after `since`, grouped by provider, model, task class and status.
+    fn llm_usage_summary(&self, since: i64) -> Result<Vec<UsageSummary>>;
 }
 
 #[cfg(test)]

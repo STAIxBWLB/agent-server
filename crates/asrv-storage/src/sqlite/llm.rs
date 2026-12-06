@@ -89,6 +89,29 @@ pub(super) fn usage_for_job(db: &Connection, job_id: i64) -> Result<Vec<LlmUsage
     Ok(usage)
 }
 
+pub(super) fn summary(db: &Connection, since: i64) -> Result<Vec<crate::UsageSummary>> {
+    let mut statement = db.prepare(
+        "SELECT provider, model, task_class, status, COUNT(*),
+                coalesce(sum(prompt_tokens), 0), coalesce(sum(completion_tokens), 0)
+         FROM llm_usage_log WHERE recorded_at >= ?1
+         GROUP BY provider, model, task_class, status
+         ORDER BY provider, model, task_class, status",
+    )?;
+    let rows = statement.query_map([since], |row| {
+        let bad = || rusqlite::Error::InvalidQuery;
+        Ok(crate::UsageSummary {
+            provider: row.get(0)?,
+            model: row.get(1)?,
+            task_class: LlmTaskClass::from_db(&row.get::<_, String>(2)?).ok_or_else(bad)?,
+            status: LlmUsageStatus::from_db(&row.get::<_, String>(3)?).ok_or_else(bad)?,
+            calls: row.get::<_, i64>(4)? as u64,
+            prompt_tokens: row.get::<_, i64>(5)? as u64,
+            completion_tokens: row.get::<_, i64>(6)? as u64,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

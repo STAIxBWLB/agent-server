@@ -46,3 +46,29 @@ pub(super) fn tokens_for_month(client: &mut Client, provider: &str, now: i64) ->
     )?.get(0);
     Ok(u64::try_from(total)?)
 }
+
+pub(super) fn summary(client: &mut Client, since: i64) -> Result<Vec<crate::UsageSummary>> {
+    client
+        .query(
+            "SELECT provider, model, task_class, status, count(*),
+                    coalesce(sum(prompt_tokens),0)::bigint, coalesce(sum(completion_tokens),0)::bigint
+             FROM llm_usage WHERE recorded_at>=$1
+             GROUP BY provider, model, task_class, status
+             ORDER BY provider, model, task_class, status",
+            &[&since],
+        )?
+        .into_iter()
+        .map(|row| {
+            let bad_row = || IndexError::Corrupt("invalid LLM usage row");
+            Ok(crate::UsageSummary {
+                provider: row.get(0),
+                model: row.get(1),
+                task_class: LlmTaskClass::from_db(row.get(2)).ok_or_else(bad_row)?,
+                status: LlmUsageStatus::from_db(row.get(3)).ok_or_else(bad_row)?,
+                calls: u64::try_from(row.get::<_, i64>(4))?,
+                prompt_tokens: u64::try_from(row.get::<_, i64>(5))?,
+                completion_tokens: u64::try_from(row.get::<_, i64>(6))?,
+            })
+        })
+        .collect()
+}

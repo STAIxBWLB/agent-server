@@ -329,3 +329,34 @@ pub(super) fn switch(tx: &mut Transaction<'_>, id: &str) -> Result<EmbeddingProg
     tx.execute("INSERT INTO active_namespace VALUES (true,$1) ON CONFLICT(singleton) DO UPDATE SET namespace_id=excluded.namespace_id",&[&id])?;
     Ok(progress)
 }
+
+pub(super) fn coverage(db: &mut Client) -> Result<Vec<crate::NamespaceCoverage>> {
+    let stages = db.query(
+        "SELECT s.namespace_id, s.provider, s.on_prem, j.state,
+                EXISTS(SELECT 1 FROM active_namespace a WHERE a.namespace_id=s.namespace_id)
+         FROM stages s JOIN jobs j ON j.id=s.job_id ORDER BY s.namespace_id",
+        &[],
+    )?;
+    stages
+        .into_iter()
+        .map(|row| {
+            let namespace_id: String = row.get(0);
+            let on_prem: bool = row.get(2);
+            let remaining: i64 = db
+                .query_one(
+                    &format!("SELECT count(*) {UNCOVERED}"),
+                    &[&namespace_id, &on_prem],
+                )?
+                .get(0);
+            Ok(crate::NamespaceCoverage {
+                progress: progress(db, &namespace_id)?,
+                remaining: u64::try_from(remaining)?,
+                provider: row.get(1),
+                on_prem,
+                active: row.get(4),
+                job_state: row.get(3),
+                namespace_id,
+            })
+        })
+        .collect()
+}

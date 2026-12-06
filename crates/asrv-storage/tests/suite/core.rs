@@ -1005,3 +1005,225 @@ pub fn finishes_report_the_committed_outcome(factory: Factory) {
         JobFinish::LeaseLost
     );
 }
+
+fn dead_letter(storage: &dyn StorageBackend, key: &str, error: JobErrorClass, now: i64) -> i64 {
+    let id = storage
+        .enqueue_job(
+            NewJob {
+                dedupe_key: key,
+                kind: "fixture",
+                max_attempts: 1,
+            },
+            now,
+        )
+        .unwrap();
+    let lease = storage.lease_next_job(now, LEASE).unwrap().unwrap();
+    assert_eq!(lease.id, id);
+    assert!(storage.fail_job(&lease, now, error).unwrap());
+    id
+}
+
+pub fn dead_letters_report_reasons_and_retry_keeps_the_lease_fence(factory: Factory) {
+    use asrv_storage::JobRetry;
+
+    let data = tempdir().unwrap();
+    let storage = factory(&data);
+    let exhausted = dead_letter(storage.as_ref(), "exhausted", JobErrorClass::Transient, 100);
+    let terminal = dead_letter(
+        storage.as_ref(),
+        "terminal",
+        JobErrorClass::EmbeddingConfig,
+        101,
+    );
+    let dead = storage.list_dead_letter_jobs(10).unwrap();
+    let reasons: Vec<_> = dead.iter().map(|job| (job.id, job.reason())).collect();
+    assert_eq!(
+        reasons,
+        [
+            (exhausted, asrv_storage::RETRY_EXHAUSTED),
+            (terminal, "embedding_config")
+        ]
+    );
+    assert_eq!(
+        storage.dead_letter_classes().unwrap(),
+        [
+            (JobErrorClass::EmbeddingConfig, 1),
+            (JobErrorClass::Transient, 1)
+        ]
+    );
+
+    let stale = asrv_storage::JobLease {
+        id: exhausted,
+        kind: "fixture".into(),
+        attempt: 1,
+    };
+    assert_eq!(
+        storage.retry_dead_letter_job(exhausted, 200).unwrap(),
+        JobRetry::Requeued
+    );
+    assert_eq!(
+        storage.retry_dead_letter_job(exhausted, 200).unwrap(),
+        JobRetry::NotDeadLetter
+    );
+    assert_eq!(
+        storage.retry_dead_letter_job(i64::MAX, 200).unwrap(),
+        JobRetry::NotDeadLetter
+    );
+    assert_eq!(
+        storage.dead_letter_classes().unwrap(),
+        [(JobErrorClass::EmbeddingConfig, 1)]
+    );
+    let retried = storage.lease_next_job(200, LEASE).unwrap().unwrap();
+    assert_eq!((retried.id, retried.attempt), (exhausted, 2));
+    // The pre-retry attempt number stays fenced.
+    assert!(!storage.complete_job(&stale, 201).unwrap());
+    assert!(storage.complete_job(&retried, 201).unwrap());
+
+    // Enrichment jobs never pass the total attempt ceiling.
+    let ceiling = legacy(storage.as_ref(), "ceiling", asrv_storage::VMEM_ENRICH);
+    assert_eq!(storage.normalize_retry_budgets().unwrap(), 1);
+    let mut now = 1000;
+    for _ in 0..asrv_storage::MAX_TOTAL_ATTEMPTS {
+        now += 1000;
+        let lease = storage
+            .lease_configured_job(now, LEASE, true, false)
+            .unwrap()
+            .unwrap();
+        storage
+            .fail_job(&lease, now, JobErrorClass::Transient)
+            .unwrap();
+    }
+    let dead = storage.list_dead_letter_jobs(10).unwrap();
+    let job = dead.iter().find(|job| job.id == ceiling).unwrap();
+    assert_eq!(job.reason(), asrv_storage::RETRY_EXHAUSTED);
+    assert_eq!(
+        storage.retry_dead_letter_job(ceiling, now).unwrap(),
+        JobRetry::CeilingReached
+    );
+}
+
+pub fn summarizes_llm_usage_since_a_time(factory: Factory) {
+    use asrv_storage::{LlmTaskClass, LlmUsage, LlmUsageStatus, UsageSummary};
+
+    let data = tempdir().unwrap();
+    let storage = factory(&data);
+    let job_id = enqueue(storage.as_ref(), 1);
+    let usage = |provider: &str, status, recorded_at, prompt, completion| LlmUsage {
+        job_id,
+        task_class: LlmTaskClass::VmemEnrich,
+        provider: provider.into(),
+        model: "model-1".into(),
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        latency_ms: 5,
+        recorded_at,
+        status,
+    };
+    for entry in [
+        usage(
+            "local",
+            LlmUsageStatus::Generated,
+            Some(99),
+            Some(500),
+            Some(500),
+        ),
+        usage(
+            "local",
+            LlmUsageStatus::Generated,
+            Some(100),
+            Some(7),
+            Some(3),
+        ),
+        usage("local", LlmUsageStatus::Generated, Some(150), None, Some(2)),
+        usage(
+            "local",
+            LlmUsageStatus::ProviderError,
+            Some(160),
+            None,
+            None,
+        ),
+        usage(
+            "batch",
+            LlmUsageStatus::Generated,
+            Some(170),
+            Some(1),
+            Some(1),
+        ),
+        usage(
+            "local",
+            LlmUsageStatus::Generated,
+            None,
+            Some(900),
+            Some(900),
+        ),
+    ] {
+        storage.record_llm_usage(&entry).unwrap();
+    }
+    let row = |provider: &str, status, calls, prompt_tokens, completion_tokens| UsageSummary {
+        provider: provider.into(),
+        model: "model-1".into(),
+        task_class: LlmTaskClass::VmemEnrich,
+        status,
+        calls,
+        prompt_tokens,
+        completion_tokens,
+    };
+    assert_eq!(
+        storage.llm_usage_summary(100).unwrap(),
+        [
+            row("batch", LlmUsageStatus::Generated, 1, 1, 1),
+            row("local", LlmUsageStatus::Generated, 2, 7, 5),
+            row("local", LlmUsageStatus::ProviderError, 1, 0, 0),
+        ]
+    );
+    assert!(storage.llm_usage_summary(171).unwrap().is_empty());
+}
+
+pub fn reports_embedding_coverage_per_namespace(factory: Factory) {
+    use asrv_storage::{
+        EmbeddingNamespace, EmbeddingOutcome, EmbeddingResult, EmbeddingStage, ItemKey, ItemScope,
+    };
+
+    let data = tempdir().unwrap();
+    let storage = factory(&data);
+    assert!(storage.embedding_coverage().unwrap().is_empty());
+    for stem in ["a", "b"] {
+        let key = ItemKey {
+            scope: ItemScope::Vmem,
+            scope_id: "vault".into(),
+            item_id: stem.into(),
+        };
+        seed_vmem(storage.as_ref(), &key, &stem.repeat(64), stem);
+    }
+    let namespace = EmbeddingNamespace {
+        model: "fixture-model",
+        version: "1",
+        dimensions: 2,
+    };
+    let stage = EmbeddingStage::new("fixture".into(), &namespace, true);
+    storage.stage_embedding(&stage, 100).unwrap();
+    let [coverage] = storage.embedding_coverage().unwrap().try_into().unwrap();
+    assert_eq!(coverage.namespace_id, stage.namespace_id);
+    assert_eq!(coverage.provider, "fixture");
+    assert!(coverage.on_prem && !coverage.active);
+    assert_eq!(coverage.job_state, "queued");
+    assert_eq!((coverage.progress.written, coverage.remaining), (0, 2));
+
+    let lease = storage.lease_next_job(100, LEASE).unwrap().unwrap();
+    let candidates = storage.embedding_candidates(&stage, 1).unwrap();
+    let results: Vec<_> = candidates
+        .iter()
+        .map(|item| EmbeddingResult {
+            item,
+            outcome: EmbeddingOutcome::Written {
+                values: &[1.0, 0.0],
+                upstream_model: "emb-fixture",
+            },
+        })
+        .collect();
+    storage
+        .finish_embedding_batch(&lease, &namespace, &results, 100)
+        .unwrap();
+    let [coverage] = storage.embedding_coverage().unwrap().try_into().unwrap();
+    assert_eq!((coverage.progress.written, coverage.remaining), (1, 1));
+}

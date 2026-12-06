@@ -57,6 +57,15 @@ pub fn switch_embedding(
         })
 }
 
+/// Coverage of every staged embedding namespace, for `asrv index status`.
+pub fn embedding_coverage(
+    data_dir: &Path,
+) -> Result<Vec<asrv_storage::NamespaceCoverage>, ServerError> {
+    crate::storage_config::open_existing(data_dir)?
+        .embedding_coverage()
+        .map_err(|_| ServerError::Storage)
+}
+
 pub async fn run_embed_batch(
     storage: Arc<dyn StorageBackend>,
     data_dir: PathBuf,

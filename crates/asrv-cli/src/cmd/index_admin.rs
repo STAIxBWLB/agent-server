@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use asrv_server::{ServerError, stage_embedding, switch_embedding};
+use asrv_server::{ServerError, embedding_coverage, stage_embedding, switch_embedding};
 use asrv_storage::EmbeddingProgress;
 use clap::Subcommand;
 use serde_json::json;
@@ -14,6 +14,8 @@ pub enum IndexCommand {
         #[arg(long)]
         provider: String,
     },
+    /// Show embedding coverage for every staged namespace.
+    Status,
     /// Make a fully processed namespace with usable vectors active.
     Switch {
         #[arg(long)]
@@ -45,6 +47,18 @@ pub async fn run(cli: &Cli, command: &IndexCommand, data_dir: &Path) -> Result<(
                 Some(job_id),
                 &progress,
             )
+        }
+        IndexCommand::Status => {
+            let namespaces = storage_operation(move || embedding_coverage(&data_dir))
+                .await
+                .map_err(|error| {
+                    Failure::new(
+                        "could not read embedding coverage",
+                        error.to_string(),
+                        next_step(&error),
+                    )
+                })?;
+            report_coverage(cli, &namespaces)
         }
         IndexCommand::Switch { namespace, .. } => {
             let namespace_id = namespace.clone();
@@ -138,4 +152,50 @@ fn report_progress(
         fields.insert(1, ("Job ID", job_id.to_string()));
     }
     output(cli, title, &payload, &fields)
+}
+
+fn report_coverage(
+    cli: &Cli,
+    namespaces: &[asrv_storage::NamespaceCoverage],
+) -> Result<(), Failure> {
+    let payload = json!({
+        "namespaces": namespaces.iter().map(|namespace| json!({
+            "namespaceId": namespace.namespace_id,
+            "provider": namespace.provider,
+            "onPrem": namespace.on_prem,
+            "active": namespace.active,
+            "jobState": namespace.job_state,
+            "written": namespace.progress.written,
+            "failed": namespace.progress.failed,
+            "skipped": namespace.progress.skipped,
+            "remaining": namespace.remaining,
+            "upstreamModel": namespace.progress.upstream_model,
+        })).collect::<Vec<_>>(),
+    });
+    let mut fields = vec![("Namespaces", namespaces.len().to_string())];
+    for namespace in namespaces {
+        fields.push((
+            "Namespace",
+            format!(
+                "{}{}  {} ({})  {}  written {}, failed {}, skipped {}, remaining {}",
+                namespace.namespace_id,
+                if namespace.active { " (active)" } else { "" },
+                namespace.provider,
+                if namespace.on_prem {
+                    "on-prem"
+                } else {
+                    "off-prem"
+                },
+                namespace.job_state,
+                namespace.progress.written,
+                namespace.progress.failed,
+                namespace.progress.skipped,
+                namespace.remaining,
+            ),
+        ));
+    }
+    if namespaces.is_empty() {
+        fields.push(("Next", "Run asrv index rebuild --provider NAME.".to_owned()));
+    }
+    output(cli, "Embedding coverage", &payload, &fields)
 }

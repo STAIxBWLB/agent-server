@@ -654,6 +654,22 @@ impl StorageBackend for PostgresStorageBackend {
     fn list_dead_letter_jobs(&self, limit: u32) -> Result<Vec<DeadLetter>> {
         jobs::dead(&mut *self.client()?, limit)
     }
+
+    fn dead_letter_classes(&self) -> Result<Vec<(JobErrorClass, u64)>> {
+        jobs::dead_classes(&mut *self.client()?)
+    }
+
+    fn retry_dead_letter_job(&self, id: i64, now: i64) -> Result<crate::JobRetry> {
+        jobs::retry(&mut *self.client()?, id, now)
+    }
+
+    fn embedding_coverage(&self) -> Result<Vec<crate::NamespaceCoverage>> {
+        embedding::coverage(&mut *self.client()?)
+    }
+
+    fn llm_usage_summary(&self, since: i64) -> Result<Vec<crate::UsageSummary>> {
+        usage::summary(&mut *self.client()?, since)
+    }
 }
 
 #[cfg(test)]

@@ -679,21 +679,7 @@ impl StorageBackend for SqliteStorageBackend {
         )?;
         let rows = statement.query_map([limit], |row| {
             let error: String = row.get(3)?;
-            let error = match error.as_str() {
-                "unsupported_kind" => JobErrorClass::UnsupportedKind,
-                "lease_expired" => JobErrorClass::LeaseExpired,
-                "transient" => JobErrorClass::Transient,
-                "embedding_config" => JobErrorClass::EmbeddingConfig,
-                "embedding_client" => JobErrorClass::EmbeddingClient,
-                "embedding_response" => JobErrorClass::EmbeddingResponse,
-                "embedding_transient" => JobErrorClass::EmbeddingTransient,
-                "provider_model_mismatch" => JobErrorClass::ProviderModelMismatch,
-                "enrichment_input" => JobErrorClass::EnrichmentInput,
-                "enrichment_response" => JobErrorClass::EnrichmentResponse,
-                "enrichment_config" => JobErrorClass::EnrichmentConfig,
-                "enrichment_auth" => JobErrorClass::EnrichmentAuth,
-                _ => return Err(rusqlite::Error::InvalidQuery),
-            };
+            let error = JobErrorClass::from_storage(&error).ok_or(rusqlite::Error::InvalidQuery)?;
             Ok(DeadLetter {
                 id: row.get(0)?,
                 kind: row.get(1)?,
@@ -702,6 +688,63 @@ impl StorageBackend for SqliteStorageBackend {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn dead_letter_classes(&self) -> Result<Vec<(JobErrorClass, u64)>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT coalesce(enrichment_error_class,error_class), COUNT(*) FROM jobs
+             WHERE state = 'dead_letter' GROUP BY 1 ORDER BY 1",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let class: String = row.get(0)?;
+            let class = JobErrorClass::from_storage(&class).ok_or(rusqlite::Error::InvalidQuery)?;
+            Ok((class, row.get::<_, i64>(1)? as u64))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn retry_dead_letter_job(&self, id: i64, now: i64) -> Result<crate::JobRetry> {
+        let connection = self.lock()?;
+        let changed = connection.execute(
+            "UPDATE jobs SET state = 'queued', available_at = ?2,
+                max_attempts = CASE WHEN kind IN (?4, ?5) THEN min(attempts + ?3, ?6)
+                    ELSE attempts + ?3 END,
+                error_class = NULL, enrichment_error_class = NULL
+             WHERE id = ?1 AND state = 'dead_letter'
+               AND (kind NOT IN (?4, ?5) OR attempts < ?6)",
+            params![
+                id,
+                now,
+                crate::RETRY_ATTEMPTS,
+                crate::VMEM_ENRICH,
+                crate::AMEM_HYGIENE,
+                crate::MAX_TOTAL_ATTEMPTS
+            ],
+        )?;
+        if changed == 1 {
+            return Ok(crate::JobRetry::Requeued);
+        }
+        let dead: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ?1 AND state = 'dead_letter')",
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(if dead {
+            crate::JobRetry::CeilingReached
+        } else {
+            crate::JobRetry::NotDeadLetter
+        })
+    }
+
+    fn embedding_coverage(&self) -> Result<Vec<crate::NamespaceCoverage>> {
+        let connection = self.lock()?;
+        embedding::coverage(&connection)
+    }
+
+    fn llm_usage_summary(&self, since: i64) -> Result<Vec<crate::UsageSummary>> {
+        let connection = self.lock()?;
+        llm::summary(&connection, since)
     }
 }
 

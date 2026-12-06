@@ -13,7 +13,7 @@ pub struct EmbeddingStage {
     pub upstream_model: Option<String>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EmbeddingProgress {
     pub written: u64,
     pub failed: u64,

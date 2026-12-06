@@ -5,6 +5,7 @@ mod enrichment;
 mod http;
 mod index_maintenance;
 pub mod ingest;
+mod jobs_routes;
 mod lineage;
 mod log;
 pub mod mcp;
@@ -20,7 +21,7 @@ use std::{
 };
 
 pub use auth::{CreatedToken, create_token, read_token, revoke_token, rotate_token};
-pub use embed_worker::{stage_embedding, switch_embedding};
+pub use embed_worker::{embedding_coverage, stage_embedding, switch_embedding};
 pub use http::{serve, worker};
 pub use search::{DeltaResponse, SearchMode, SearchRequest, SearchScope};
 pub use storage_config::require_sqlite_storage;
