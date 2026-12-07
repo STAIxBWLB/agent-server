@@ -113,10 +113,10 @@ pub(crate) fn lineage_edges<'a>(
     rows: impl Iterator<Item = &'a str>,
 ) -> std::collections::BTreeSet<crate::LineageEdge> {
     #[derive(serde::Deserialize)]
-    struct Endpoints<'a> {
-        from: &'a str,
-        to: &'a str,
-        kind: &'a str,
+    struct Endpoints {
+        from: String,
+        to: String,
+        kind: String,
     }
 
     let scope = crate::LineageScope {
@@ -124,8 +124,8 @@ pub(crate) fn lineage_edges<'a>(
         id: study_id.into(),
     };
     rows.filter_map(|row| {
-        let endpoints: Endpoints<'_> = serde_json::from_str(row).ok()?;
-        let prefix = match endpoints.kind {
+        let endpoints: Endpoints = serde_json::from_str(row).ok()?;
+        let prefix = match endpoints.kind.as_str() {
             "claim-evidence" => "card:",
             "claim-attempt" => "attempt:",
             "claim-reference" => "ref:",
@@ -140,7 +140,7 @@ pub(crate) fn lineage_edges<'a>(
                 scope: scope.clone(),
             },
             to: crate::LineageNode {
-                reference: endpoints.to.into(),
+                reference: endpoints.to,
                 scope: scope.clone(),
             },
         };
