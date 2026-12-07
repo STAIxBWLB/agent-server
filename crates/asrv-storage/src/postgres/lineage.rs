@@ -27,7 +27,7 @@ pub(super) fn upsert(tx: &mut Transaction<'_>, edge: &LineageEdge) -> Result<()>
     Ok(())
 }
 
-pub(super) fn delete(db: &mut Client, edge: &LineageEdge) -> Result<()> {
+pub(super) fn delete(db: &mut impl ::postgres::GenericClient, edge: &LineageEdge) -> Result<()> {
     db.execute(
         "DELETE FROM lineage_edges e USING lineage_nodes src,lineage_nodes dst
          WHERE e.src=src.id AND e.dst=dst.id AND src.ref=$1 AND src.scope=$2 AND dst.ref=$3 AND dst.scope=$4",

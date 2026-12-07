@@ -140,6 +140,12 @@ async fn ares_snapshots_replace_rows_and_edges_and_fence_the_cursor() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
+    let (status, refs) = claim_refs(&app, &token, "cache-helps").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(refs.iter().any(|r| r == "ref:ev:site-visit"), "{refs:?}");
+    let (status, _) = claim_refs(&app, &token, "cache-costs").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     // The second snapshot drops cache-helps and its edge and links cache-costs instead.
     let (status, report) = call(
         &app,

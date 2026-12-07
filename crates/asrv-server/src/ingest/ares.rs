@@ -7,14 +7,10 @@
 //! of its study and the lineage edges they attested. Every node uses the study scope,
 //! never a project scope, because a study directory names no project.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use asrv_index::{ScreenItem, ScreenOutcome, ScreenPolicy, screen_item};
-use asrv_storage::{
-    AresConflict, AresCursorAdvance, AresRow, AresSnapshot, LineageEdge, LineageNode, LineageScope,
-    ScopeKind, valid_study_id,
-};
+use asrv_storage::{AresConflict, AresCursorAdvance, AresRow, AresSnapshot, valid_study_id};
 use axum::{
     Extension, Json,
     extract::{Query, State, rejection::JsonRejection},
@@ -241,31 +237,6 @@ pub fn screen_ares(
     }
 }
 
-/// The lineage edge one edge row attests, from `claim:<studyId>:<claimId>` to the
-/// card, attempt, evidence or reference node, both in the study scope.
-pub fn ares_edge(study_id: &str, from: &str, to: &str) -> Option<LineageEdge> {
-    let scope = LineageScope {
-        kind: ScopeKind::Study,
-        id: study_id.into(),
-    };
-    let edge = LineageEdge {
-        from: LineageNode {
-            reference: format!("claim:{study_id}:{from}"),
-            scope: scope.clone(),
-        },
-        to: LineageNode {
-            reference: to.into(),
-            scope,
-        },
-    };
-    (edge.from.valid() && edge.to.valid()).then_some(edge)
-}
-
-fn edges_of(study_id: &str, rows: impl Iterator<Item = (String, String)>) -> BTreeSet<LineageEdge> {
-    rows.filter_map(|(from, to)| ares_edge(study_id, &from, &to))
-        .collect()
-}
-
 pub(crate) async fn ingest_ares(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Authenticated>,
@@ -337,34 +308,6 @@ pub(crate) async fn ingest_ares(
                 row: json,
             })
             .collect();
-        let fresh = edges_of(
-            &bundle.study_id,
-            accepted.iter().filter_map(|row| match row {
-                AresStreamRow::Edge(r) => Some((r.from.clone(), r.to.clone())),
-                _ => None,
-            }),
-        );
-        let stale = edges_of(
-            &bundle.study_id,
-            state
-                .storage
-                .ares_rows(&bundle.study_id)?
-                .into_iter()
-                .filter(|r| r.row_type == "edge")
-                .filter_map(|r| serde_json::from_str::<AresStreamRow>(&r.row).ok())
-                .filter_map(|row| match row {
-                    AresStreamRow::Edge(r) => Some((r.from, r.to)),
-                    _ => None,
-                }),
-        );
-        // Edges first: if the snapshot write fails the cursor has not moved, so a retry
-        // sends the same snapshot and converges on the same edge set.
-        for edge in stale.difference(&fresh) {
-            state.storage.delete_lineage_edge(edge)?;
-        }
-        for edge in &fresh {
-            state.storage.upsert_lineage_edge(edge)?;
-        }
         let report = state.storage.ingest_ares(
             &AresSnapshot {
                 machine_id: &bundle.machine_id,

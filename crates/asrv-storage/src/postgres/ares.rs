@@ -4,7 +4,7 @@ use ::postgres::{GenericClient, Transaction};
 
 use crate::{
     AresConflict, AresReport, AresSnapshot, AresStoredRow, Result,
-    ares::{flag, validate},
+    ares::{flag, lineage_edges, validate},
 };
 
 pub(super) fn ingest(
@@ -29,6 +29,7 @@ pub(super) fn ingest(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
         &[&format!("ares:{}", batch.study_id)],
     )?;
+    let previous = rows(tx, batch.study_id)?;
     let mut prior: HashMap<(String, String), (String, i64, String)> = tx
         .query(
             "SELECT row_type, row_key, content_sha256, private, machine_id FROM ares_links
@@ -92,6 +93,27 @@ pub(super) fn ingest(
         if written != 1 {
             return Err(AresConflict::Cursor.into());
         }
+    }
+    let stale = lineage_edges(
+        batch.study_id,
+        previous
+            .iter()
+            .filter(|row| row.row_type == "edge")
+            .map(|row| row.row.as_str()),
+    );
+    let fresh = lineage_edges(
+        batch.study_id,
+        batch
+            .rows
+            .iter()
+            .filter(|row| row.row_type == "edge")
+            .map(|row| row.row),
+    );
+    for edge in stale.difference(&fresh) {
+        super::lineage::delete(tx, edge)?;
+    }
+    for edge in &fresh {
+        super::lineage::upsert(tx, edge)?;
     }
     Ok(report)
 }

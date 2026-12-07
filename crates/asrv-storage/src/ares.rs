@@ -107,3 +107,34 @@ pub struct AresStoredRow {
 pub(crate) fn flag(value: bool) -> i64 {
     i64::from(value)
 }
+
+pub(crate) fn lineage_edges<'a>(
+    study_id: &str,
+    rows: impl Iterator<Item = &'a str>,
+) -> std::collections::BTreeSet<crate::LineageEdge> {
+    #[derive(serde::Deserialize)]
+    struct Endpoints<'a> {
+        from: &'a str,
+        to: &'a str,
+    }
+
+    let scope = crate::LineageScope {
+        kind: crate::ScopeKind::Study,
+        id: study_id.into(),
+    };
+    rows.filter_map(|row| {
+        let endpoints: Endpoints<'_> = serde_json::from_str(row).ok()?;
+        let edge = crate::LineageEdge {
+            from: crate::LineageNode {
+                reference: format!("claim:{study_id}:{}", endpoints.from),
+                scope: scope.clone(),
+            },
+            to: crate::LineageNode {
+                reference: endpoints.to.into(),
+                scope: scope.clone(),
+            },
+        };
+        (edge.from.valid() && edge.to.valid()).then_some(edge)
+    })
+    .collect()
+}

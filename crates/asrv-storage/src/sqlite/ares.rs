@@ -2,7 +2,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
     AresConflict, AresReport, AresSnapshot, AresStoredRow, Result,
-    ares::{flag, validate},
+    ares::{flag, lineage_edges, validate},
 };
 
 pub(super) const SCHEMA: &str = "
@@ -45,6 +45,7 @@ pub(super) fn ingest(
             return Err(AresConflict::Cursor.into());
         }
     }
+    let previous = rows(&tx, batch.study_id)?;
     let mut prior = std::collections::HashMap::new();
     {
         let mut stmt = tx.prepare(
@@ -110,6 +111,27 @@ pub(super) fn ingest(
              updated_at=excluded.updated_at",
             params![batch.machine_id, advance.source, advance.next, now],
         )?;
+    }
+    let stale = lineage_edges(
+        batch.study_id,
+        previous
+            .iter()
+            .filter(|row| row.row_type == "edge")
+            .map(|row| row.row.as_str()),
+    );
+    let fresh = lineage_edges(
+        batch.study_id,
+        batch
+            .rows
+            .iter()
+            .filter(|row| row.row_type == "edge")
+            .map(|row| row.row),
+    );
+    for edge in stale.difference(&fresh) {
+        super::lineage::delete(&tx, edge)?;
+    }
+    for edge in &fresh {
+        super::lineage::upsert_in(&tx, edge)?;
     }
     tx.commit()?;
     Ok(report)
