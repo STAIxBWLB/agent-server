@@ -116,6 +116,7 @@ pub(crate) fn lineage_edges<'a>(
     struct Endpoints<'a> {
         from: &'a str,
         to: &'a str,
+        kind: &'a str,
     }
 
     let scope = crate::LineageScope {
@@ -124,6 +125,15 @@ pub(crate) fn lineage_edges<'a>(
     };
     rows.filter_map(|row| {
         let endpoints: Endpoints<'_> = serde_json::from_str(row).ok()?;
+        let prefix = match endpoints.kind {
+            "claim-evidence" => "card:",
+            "claim-attempt" => "attempt:",
+            "claim-reference" => "ref:",
+            _ => return None,
+        };
+        if !endpoints.to.starts_with(prefix) {
+            return None;
+        }
         let edge = crate::LineageEdge {
             from: crate::LineageNode {
                 reference: format!("claim:{study_id}:{}", endpoints.from),
