@@ -61,6 +61,9 @@ pub struct PushCommand {
     /// Push one agent-research study read through `ares study stream DIR --format jsonl --read-only` (v0.10.0).
     #[arg(long, value_name = "DIR", requires = "machine_id")]
     ares: Option<std::path::PathBuf>,
+    /// Refresh the full ares snapshot after editing study stream settings.
+    #[arg(long, requires = "ares")]
+    ares_refresh: bool,
     #[arg(long)]
     dry_run: bool,
     #[arg(long)]
@@ -281,8 +284,15 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
             .machine_id
             .as_deref()
             .expect("clap requires a machine ID");
-        let (push, result) =
-            ares::push(client.as_ref(), machine, dir, &policy, &mut counts).await?;
+        let (push, result) = ares::push(
+            client.as_ref(),
+            machine,
+            dir,
+            cmd.ares_refresh,
+            &policy,
+            &mut counts,
+        )
+        .await?;
         candidates += push.candidates;
         if let Some(gap) = &push.gap {
             eprintln!(

@@ -2254,7 +2254,7 @@ done
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         }
     });
-    let push = || {
+    let push = |extra: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_asrv"))
             .env_clear()
             .env("PATH", bin.path())
@@ -2263,13 +2263,14 @@ done
             .arg("--ares")
             .arg(study.path())
             .args(["--machine-id", "fixture", "--endpoint", &endpoint, "--json"])
+            .args(extra)
             .output()
             .unwrap()
     };
 
     // The first snapshot, then the second from the stored cursor.
     for (rows, cursor) in [(4, next(full)), (3, next(second))] {
-        let output = push();
+        let output = push(&[]);
         assert!(output.status.success(), "{:?}", output.stderr);
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["aresCursorAdvanced"], true);
@@ -2286,7 +2287,7 @@ done
     }
 
     // An unchanged study sends nothing.
-    let output = push();
+    let output = push(&[]);
     assert!(output.status.success(), "{:?}", output.stderr);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["aresUnchanged"], true);
@@ -2302,7 +2303,7 @@ done
         (truncated, json!({"incomplete":true,"missingTrailer":true})),
     ] {
         fs::write(fake.path().join(format!("stream-{}", next(second))), stream).unwrap();
-        let output = push();
+        let output = push(&[]);
         assert!(output.status.success(), "{:?}", output.stderr);
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["aresGap"], gap);
@@ -2315,9 +2316,24 @@ done
         );
     }
 
+    // Changing only stream settings leaves the producer cursor unchanged.
+    let private = second.replace("\"private\":false", "\"private\":true");
+    fs::write(fake.path().join("stream-start"), private).unwrap();
+    let output = push(&["--ares-refresh"]);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["aresUnchanged"], false);
+    assert_eq!(report["aresCursorAdvanced"], false);
+    let upload = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(upload["cursor"]["expected"], next(second));
+    assert_eq!(upload["cursor"]["next"], next(second));
+    let rows = upload["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row["private"] == true));
+
     // Only the pinned release is accepted, and only the read-only stream is run.
     fs::write(fake.path().join("manifest"), r#"{"version":"0.9.0"}"#).unwrap();
-    let old = push();
+    let old = push(&[]);
     assert!(!old.status.success());
     assert!(String::from_utf8_lossy(&old.stderr).contains("0.10.0"));
     let args = fs::read_to_string(fake.path().join("args")).unwrap();

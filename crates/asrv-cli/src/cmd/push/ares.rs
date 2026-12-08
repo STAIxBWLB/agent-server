@@ -197,6 +197,7 @@ pub(super) async fn push(
     client: Option<&ApiClient>,
     machine: &str,
     dir: &Path,
+    refresh: bool,
     policy: &ScreenPolicy,
     counts: &mut IngestCounts,
 ) -> Result<(AresPush, Result<(), ApiError>), Failure> {
@@ -229,7 +230,7 @@ pub(super) async fn push(
         "jsonl",
         "--read-only",
     ];
-    if let Some(cursor) = &cursor {
+    if let Some(cursor) = cursor.as_deref().filter(|_| !refresh) {
         args.extend(["--cursor", cursor]);
     }
     let (study_id, rows, next_cursor) = match parse_stream(&read_command(&args, MAX_STREAM_BYTES)?)?
