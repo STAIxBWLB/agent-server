@@ -36,12 +36,19 @@ async fn call(
 }
 
 fn app(dir: &std::path::Path) -> (Router, String, Arc<dyn StorageBackend>) {
+    app_with_policy(dir, asrv_index::ScreenPolicy::default())
+}
+
+fn app_with_policy(
+    dir: &std::path::Path,
+    policy: asrv_index::ScreenPolicy,
+) -> (Router, String, Arc<dyn StorageBackend>) {
     let token = crate::create_token(dir, None).unwrap().token.unwrap();
     let storage: Arc<dyn StorageBackend> = Arc::new(SqliteStorageBackend::open(dir).unwrap());
     let app = router(AppState {
         data_dir: dir.to_owned(),
         load_embedding_config: asrv_providers::EmbeddingConfig::load,
-        screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
+        screen_policy: Arc::new(RwLock::new(policy)),
         storage: Arc::clone(&storage),
         access: None,
         started: Instant::now(),
@@ -156,4 +163,33 @@ async fn adec_ingest_refuses_text_unknown_keys_and_other_machines() {
     let (status, body) = call(&app, &machine, "POST", "/v1/ingest/adec", Some(bundle)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["error"], "machine_forbidden");
+}
+
+#[tokio::test]
+async fn adec_refuses_screened_envelope_before_writing() {
+    for policy in [
+        asrv_index::ScreenPolicy::new(&[], &[PROJECT]).unwrap(),
+        asrv_index::ScreenPolicy::new(&[PROJECT], &[]).unwrap(),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, token, storage) = app_with_policy(dir.path(), policy);
+        let (rows, trailer) = page(FIRST);
+        let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":rows,"cursor":{"expected":null,"next":trailer["nextCursor"]}});
+        let (status, reply) = call(&app, &token, "POST", "/v1/ingest/adec", Some(bundle)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply["error"], "ingest_envelope_screened");
+        assert!(!reply.to_string().contains(PROJECT));
+        assert!(
+            storage
+                .adec_cursor("fixture", &crate::ingest::adec_source(PROJECT))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            storage
+                .adec_shadow("fixture", "11111111111111111111111111111111")
+                .unwrap()
+                .is_none()
+        );
+    }
 }

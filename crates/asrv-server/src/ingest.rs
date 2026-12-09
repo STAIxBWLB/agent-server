@@ -235,6 +235,33 @@ pub fn screen_snapshot(snapshot: &VmemSnapshot, policy: &ScreenPolicy) -> Result
     }
 }
 
+/// Screen bundle attribution as text under the same policy as ingest content.
+pub fn screen_envelope(values: &[&str], policy: &ScreenPolicy) -> bool {
+    matches!(
+        screen_item(
+            ScreenItem {
+                text: values,
+                paths: &[]
+            },
+            policy
+        ),
+        ScreenOutcome::Accepted(_)
+    )
+}
+
+pub const ENVELOPE_SCREENED: &str = "ingest_envelope_screened";
+pub const ENVELOPE_CAUSE: &str = "envelope attribution matched the screening policy";
+pub const ENVELOPE_NEXT: &str =
+    "Rename the attribution key or adjust the screening policy before retrying.";
+
+fn envelope_refusal() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error": ENVELOPE_SCREENED, "cause": ENVELOPE_CAUSE, "next": ENVELOPE_NEXT})),
+    )
+        .into_response()
+}
+
 fn error(status: StatusCode, code: &'static str) -> Response {
     (status, Json(json!({"error":code}))).into_response()
 }
