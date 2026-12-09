@@ -459,11 +459,7 @@ fn source_update_rolls_back_target_copy() {
             .unwrap();
     });
     assert!(matches!(result, Err(MigrationError::SourceChanged)));
-    let tables: Vec<_> = export::PROJECTIONS
-        .iter()
-        .map(|projection| projection.table)
-        .collect();
-    import::check_empty(&url, &schema, None, &tables).unwrap();
+    import::check_empty(&url, &schema, None).unwrap();
 }
 
 #[test]
@@ -555,4 +551,68 @@ fn rejects_unreleased_ares_schema_19_on_open_and_export() {
     ));
     let source = Connection::open(&path).unwrap();
     assert_eq!(asrv_index::schema_version(&source).unwrap(), 19);
+}
+
+#[test]
+fn refuses_occupied_newer_target_families_for_schema_13() {
+    let Ok(url) = std::env::var("ASRV_TEST_PG_URL") else {
+        return;
+    };
+    let data = tempfile::tempdir().unwrap();
+    let source = data.path().join("server.db");
+    let fixture =
+        asrv_index::open_with_migrations(&source, &crate::sqlite::MIGRATIONS[..13]).unwrap();
+    fixture
+        .execute(
+            "INSERT INTO machines (machine_id,last_seen_at) VALUES ('source-machine',1)",
+            [],
+        )
+        .unwrap();
+    drop(fixture);
+
+    for (table, seed) in [
+        (
+            "arev_cursors",
+            "INSERT INTO arev_cursors VALUES ('fixture','review','cursor',1)",
+        ),
+        (
+            "adec_cursors",
+            "INSERT INTO adec_cursors VALUES ('fixture','decision','cursor',1)",
+        ),
+        (
+            "distill_jobs",
+            // Isolate the capture table from jobs, which older sources already check.
+            // Use the CI database superuser to seed only this fixture row.
+            "BEGIN;
+             SET LOCAL session_replication_role = replica;
+             INSERT INTO distill_jobs (job_id,capture) VALUES (1,NULL);
+             COMMIT",
+        ),
+        (
+            "ares_cursors",
+            "INSERT INTO ares_cursors VALUES
+             ('fixture','study','fd755a3f-7f3a-4617-bf88-4cef7affdec6','cursor',1,1)",
+        ),
+    ] {
+        let target_dir = tempfile::tempdir().unwrap();
+        let schema = temp_schema(&target_dir);
+        PostgresStorageBackend::connect(&url, &schema).unwrap();
+        let mut target = crate::postgres::inspect_target(&url, &schema, None).unwrap();
+        target.batch_execute(seed).unwrap();
+
+        for mode in [MigrationMode::DryRun, MigrationMode::Confirm] {
+            let result = migrate_impl(&source, &url, None, &schema, mode, || {
+                panic!("copied rows into occupied {table}")
+            });
+            assert!(
+                matches!(result, Err(MigrationError::TargetNotEmpty)),
+                "{table}: {result:?}"
+            );
+        }
+        let machines: i64 = target
+            .query_one("SELECT count(*) FROM machines", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(machines, 0, "{table}");
+    }
 }

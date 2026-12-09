@@ -15,10 +15,9 @@ pub(crate) fn check_empty(
     url: &str,
     schema: &str,
     password: Option<&str>,
-    tables: &[Table],
 ) -> MigrationResult<usize> {
     let mut target = inspect_target(url, schema, password).map_err(|_| MigrationError::Target)?;
-    target_empty(&mut target, schema, tables)?;
+    target_empty(&mut target, schema)?;
     Ok(MIGRATIONS.len())
 }
 
@@ -26,13 +25,12 @@ pub(crate) fn with_import<T>(
     url: &str,
     schema: &str,
     password: Option<&str>,
-    tables: &[Table],
     copy: impl FnOnce(&mut Import<'_, '_>) -> MigrationResult<T>,
 ) -> MigrationResult<T> {
     let backend = PostgresStorageBackend::connect_with_password(url, schema, password)
         .map_err(|_| MigrationError::Target)?;
     backend.write(|transaction| {
-        target_empty(transaction, schema, tables)?;
+        target_empty(transaction, schema)?;
         transaction.batch_execute("ALTER TABLE items DISABLE TRIGGER USER; ALTER TABLE proposals DISABLE TRIGGER USER;")
             .map_err(|_| MigrationError::Target)?;
         Ok(copy(&mut Import { transaction })?)
@@ -219,11 +217,7 @@ fn bind(cell: Cell, ty: &Type, table: &'static str) -> MigrationResult<Box<dyn T
         _ => Err(mismatch()),
     }
 }
-fn target_empty(
-    target: &mut impl GenericClient,
-    schema_name: &str,
-    tables: &[Table],
-) -> MigrationResult<()> {
+fn target_empty(target: &mut impl GenericClient, schema_name: &str) -> MigrationResult<()> {
     if !schema_exists(target, schema_name)? {
         return Ok(());
     }
@@ -238,12 +232,21 @@ fn target_empty(
     if schema != MIGRATIONS.len() as i32 {
         return Err(MigrationError::TargetSchema);
     }
+    // The installed schema can contain data in tables that the source never had.
+    // The migration version and writer lock each have an initialized metadata row.
+    let tables = target
+        .query(
+            "SELECT pg_catalog.format('%I.%I', schemaname, tablename)
+             FROM pg_catalog.pg_tables
+             WHERE schemaname=$1 AND tablename NOT IN ('schema_version', 'index_writer')
+             ORDER BY tablename",
+            &[&schema_name],
+        )
+        .map_err(|_| MigrationError::TargetSchema)?;
     for table in tables {
+        let qualified: &str = table.get(0);
         let occupied: bool = target
-            .query_one(
-                &format!("SELECT EXISTS(SELECT 1 FROM {schema_name}.{})", table.name),
-                &[],
-            )
+            .query_one(&format!("SELECT EXISTS(SELECT 1 FROM {qualified})"), &[])
             .map_err(|_| MigrationError::TargetSchema)?
             .get(0);
         if occupied {

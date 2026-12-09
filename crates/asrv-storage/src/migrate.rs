@@ -167,11 +167,7 @@ pub(crate) fn migrate_impl(
 ) -> MigrationResult<MigrationReport> {
     export::with_snapshot(source, |snapshot| {
         let projections = snapshot.projections();
-        let tables: Vec<_> = projections
-            .iter()
-            .map(|projection| projection.table)
-            .collect();
-        let target_version = import::check_empty(url, target_schema, password, &tables)?;
+        let target_version = import::check_empty(url, target_schema, password)?;
         let source_schema = snapshot.schema;
         let index_sequence = snapshot.index_sequence;
         let sequence_manifest = index_manifest(index_sequence);
@@ -190,7 +186,7 @@ pub(crate) fn migrate_impl(
             }
         } else {
             let delta_sequence = snapshot.delta_sequence()?;
-            import::with_import(url, target_schema, password, &tables, |target| {
+            import::with_import(url, target_schema, password, |target| {
                 for projection in &projections {
                     let table = &projection.table;
                     let statement = target.prepare_insert(table)?;
