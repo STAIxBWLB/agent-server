@@ -70,9 +70,9 @@ pub fn valid_ares_cursor(value: &str) -> bool {
     let Some((count, hash)) = value.strip_prefix("v1:").and_then(|v| v.split_once(':')) else {
         return false;
     };
-    !count.is_empty()
+    (1..=8).contains(&count.len())
+        && (count.len() == 1 || !count.starts_with('0'))
         && count.bytes().all(|b| b.is_ascii_digit())
-        && count.parse::<u64>().is_ok()
         && hash.len() == 64
         && hash
             .bytes()
@@ -140,13 +140,15 @@ pub(crate) fn lineage_edges<'a>(
     };
     rows.filter_map(|row| {
         let endpoints: Endpoints = serde_json::from_str(row).ok()?;
-        let prefix = match endpoints.kind.as_str() {
-            "claim-evidence" => "card:",
-            "claim-attempt" => "attempt:",
-            "claim-reference" => "ref:",
-            _ => return None,
+        let matches_kind = match endpoints.kind.as_str() {
+            "claim-evidence" => {
+                endpoints.to.starts_with("card:") || endpoints.to.starts_with("ev:")
+            }
+            "claim-attempt" => endpoints.to.starts_with("attempt:"),
+            "claim-reference" => endpoints.to.starts_with("ref:"),
+            _ => false,
         };
-        if !endpoints.to.starts_with(prefix) {
+        if !matches_kind {
             return None;
         }
         let edge = crate::LineageEdge {

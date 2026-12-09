@@ -19,6 +19,9 @@ fn row(row_type: &'static str, row_key: &'static str, sha: &'static str) -> Ares
         private: false,
         content_sha256: sha,
         row: match row_key {
+            "cache-helps|claim-evidence|ev:field-notes" => {
+                r#"{"from":"cache-helps","to":"ev:field-notes","kind":"claim-evidence"}"#
+            }
             "cache-helps|claim-reference|ref:ev:site-visit" => {
                 r#"{"from":"cache-helps","to":"ref:ev:site-visit","kind":"claim-reference"}"#
             }
@@ -61,17 +64,28 @@ pub fn ares_snapshots_replace_the_study_and_fence_the_cursor(factory: Factory) {
             "cache-helps|claim-reference|ref:ev:site-visit",
             SHA_A,
         ),
+        row("edge", "cache-helps|claim-evidence|ev:field-notes", SHA_A),
     ];
     let report = storage
         .ingest_ares(&snapshot(&first, None, CURSOR_A, 0), 10)
         .unwrap();
-    assert_eq!((report.uploaded, report.deduped, report.removed), (4, 0, 0));
+    assert_eq!((report.uploaded, report.deduped, report.removed), (5, 0, 0));
     assert_eq!(
         storage.ares_cursor("m1", SOURCE).unwrap(),
         Some((CURSOR_A.into(), 1))
     );
 
-    // A second snapshot drops the removed claim and its edge and keeps the rest.
+    let first_claim = format!("claim:{STUDY}:cache-helps");
+    let direct_evidence_linked = || match storage.lineage(&first_claim, &[], &[]).unwrap() {
+        LineageLookup::Found(graph) => graph
+            .nodes
+            .iter()
+            .any(|node| node.reference == "ev:field-notes"),
+        _ => false,
+    };
+    assert!(direct_evidence_linked());
+
+    // A second snapshot drops the removed claim and its edges and keeps the rest.
     let second = [
         row("study", STUDY, SHA_A),
         row("claim", "cache-costs", SHA_B),
@@ -84,7 +98,8 @@ pub fn ares_snapshots_replace_the_study_and_fence_the_cursor(factory: Factory) {
     let report = storage
         .ingest_ares(&snapshot(&second, Some(CURSOR_A), CURSOR_B, 1), 11)
         .unwrap();
-    assert_eq!((report.uploaded, report.deduped, report.removed), (2, 1, 2));
+    assert_eq!((report.uploaded, report.deduped, report.removed), (2, 1, 3));
+    assert!(!direct_evidence_linked());
     let keys: Vec<(String, String)> = storage
         .ares_rows(STUDY)
         .unwrap()

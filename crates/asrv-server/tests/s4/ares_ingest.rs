@@ -90,7 +90,15 @@ async fn claim_refs(app: &Router, token: &str, claim: &str) -> (StatusCode, Vec<
 async fn ares_snapshots_replace_rows_and_edges_and_fence_the_cursor() {
     let dir = tempfile::tempdir().unwrap();
     let (app, token, storage) = app(dir.path());
-    let first = bundle(FULL, None);
+    let mut first = bundle(FULL, None);
+    first["rows"].as_array_mut().unwrap().push(json!({
+        "type": "edge",
+        "from": "cache-helps",
+        "to": "ev:field-notes",
+        "kind": "claim-evidence",
+        "schema": "agent-research.study-stream/v1",
+        "private": false,
+    }));
     assert_eq!(
         call(
             &app,
@@ -107,20 +115,27 @@ async fn ares_snapshots_replace_rows_and_edges_and_fence_the_cursor() {
     assert_eq!(status, StatusCode::OK, "{report}");
     assert_eq!(
         (&report["uploaded"], &report["removed"]),
-        (&json!(4), &json!(0))
+        (&json!(5), &json!(0))
     );
     let next = first["cursor"]["next"].as_str().unwrap().to_owned();
     let cursor_path = format!("/v1/ingest/ares/cursor?machineId=fixture&source={SOURCE}");
     let (_, state) = call(&app, &token, "GET", &cursor_path, None).await;
     assert_eq!(state["cursor"], json!(next));
     assert_eq!(state["revision"], 1);
-    for field in ["expected", "next"] {
-        let mut malformed = bundle(SECOND, Some(&next));
-        malformed["cursor"][field] = json!("synthetic invalid cursor");
-        let (status, body) = call(&app, &token, "POST", "/v1/ingest/ares", Some(malformed)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"], "invalid_ares_cursor");
-        assert!(!body.to_string().contains("synthetic invalid cursor"));
+    for malformed_cursor in [
+        "synthetic invalid cursor".to_owned(),
+        format!("v1:01:{}", "a".repeat(64)),
+        format!("v1:123456789:{}", "a".repeat(64)),
+    ] {
+        for field in ["expected", "next"] {
+            let mut malformed = bundle(SECOND, Some(&next));
+            malformed["cursor"][field] = json!(malformed_cursor);
+            let (status, body) =
+                call(&app, &token, "POST", "/v1/ingest/ares", Some(malformed)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["error"], "invalid_ares_cursor");
+            assert!(!body.to_string().contains(&malformed_cursor));
+        }
     }
     let mut foreign = bundle(SECOND, None);
     foreign["source"] = json!(format!("ares-dir:{}", "a".repeat(64)));
@@ -129,13 +144,10 @@ async fn ares_snapshots_replace_rows_and_edges_and_fence_the_cursor() {
     assert_eq!(body["error"], "ares_ownership_conflict");
     let (status, refs) = claim_refs(&app, &token, "cache-helps").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        refs,
-        [
-            format!("claim:{STUDY}:cache-helps"),
-            "ref:ev:site-visit".into()
-        ]
-    );
+    assert_eq!(refs.len(), 3);
+    assert!(refs.contains(&format!("claim:{STUDY}:cache-helps")));
+    assert!(refs.iter().any(|r| r == "ref:ev:site-visit"), "{refs:?}");
+    assert!(refs.iter().any(|r| r == "ev:field-notes"), "{refs:?}");
     let stored = storage.ares_rows(STUDY).unwrap();
     assert!(
         stored
@@ -172,11 +184,12 @@ async fn ares_snapshots_replace_rows_and_edges_and_fence_the_cursor() {
     assert_eq!(status, StatusCode::OK, "{report}");
     assert_eq!(
         (&report["deduped"], &report["removed"]),
-        (&json!(2), &json!(2))
+        (&json!(2), &json!(3))
     );
     // Nodes persist, but the removed claim no longer reaches its reference.
     let (_, refs) = claim_refs(&app, &token, "cache-helps").await;
     assert!(!refs.iter().any(|r| r == "ref:ev:site-visit"), "{refs:?}");
+    assert!(!refs.iter().any(|r| r == "ev:field-notes"), "{refs:?}");
     let (_, refs) = claim_refs(&app, &token, "cache-costs").await;
     assert_eq!(
         refs,
