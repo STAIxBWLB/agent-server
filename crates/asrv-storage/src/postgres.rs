@@ -14,6 +14,7 @@ use crate::*;
 
 mod adec;
 mod arev;
+mod capture;
 mod cjk;
 mod embedding;
 mod enrichment;
@@ -41,6 +42,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         (draft::jsonb->>'privacyTier' IS NULL OR
             (target = 'amem' AND draft::jsonb->>'privacyTier' IN ('public', 'private', 'pii')));",
     include_str!("postgres/adec.sql"),
+    include_str!("postgres/capture_proposals.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -342,7 +344,7 @@ impl StorageBackend for PostgresStorageBackend {
                JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='r'),0),
              count(*) FILTER(WHERE state='queued'),count(*) FILTER(WHERE state='leased'),
              count(*) FILTER(WHERE state='failed'),count(*) FILTER(WHERE state='dead_letter'),
-             count(*) FILTER(WHERE state='dead_letter' AND kind IN ('vmem_enrich','amem_hygiene') AND attempts>=$2) FROM jobs",
+             count(*) FILTER(WHERE state='dead_letter' AND kind IN ('vmem_enrich','amem_hygiene','distill_session') AND attempts>=$2) FROM jobs",
              &[&self.schema, &i64::from(crate::MAX_TOTAL_ATTEMPTS)],
         )?;
         Ok(Stats {
@@ -389,6 +391,23 @@ impl StorageBackend for PostgresStorageBackend {
     }
     fn llm_tokens_for_month(&self, provider: &str, now: i64) -> Result<u64> {
         usage::tokens_for_month(&mut *self.client()?, provider, now)
+    }
+
+    fn ingest_capture(&self, session: &crate::CaptureSession, now: i64) -> Result<bool> {
+        capture::ingest(&mut *self.client()?, session, now)
+    }
+
+    fn distill_input(&self, lease: &JobLease, now: i64) -> Result<Option<crate::CaptureSession>> {
+        capture::input(&mut *self.client()?, lease, now)
+    }
+
+    fn finish_distill(
+        &self,
+        lease: &JobLease,
+        proposals: &[NewProposal],
+        now: i64,
+    ) -> Result<crate::JobFinish> {
+        capture::finish(&mut *self.client()?, lease, proposals, now)
     }
 
     fn insert_proposal(&self, proposal: &NewProposal) -> Result<i64> {
@@ -627,12 +646,13 @@ impl StorageBackend for PostgresStorageBackend {
         jobs::enqueue(&mut *self.client()?, job, now)
     }
 
-    fn lease_configured_job(
+    fn lease_enrichment_job(
         &self,
         now: i64,
         lease_for: Duration,
         allow_vmem: bool,
         allow_hygiene: bool,
+        allow_distill: bool,
     ) -> Result<Option<JobLease>> {
         jobs::lease(
             &mut *self.client()?,
@@ -640,6 +660,7 @@ impl StorageBackend for PostgresStorageBackend {
             lease_for,
             allow_vmem,
             allow_hygiene,
+            allow_distill,
         )
     }
 
@@ -818,11 +839,17 @@ mod tests {
                 privacy_tier: PrivacyTier::Standard,
             }])
             .unwrap();
-        storage.client().unwrap().batch_execute(
-            "ALTER TABLE items DROP COLUMN cjk_document, DROP COLUMN cjk_text, DROP COLUMN cjk_exact;
+        let mut client = storage.client().unwrap();
+        client
+            .batch_execute(include_str!("postgres/proposal_lifecycle.sql"))
+            .unwrap();
+        client.batch_execute(
+            "DROP TABLE capture_sources, distill_jobs;
+             ALTER TABLE items DROP COLUMN cjk_document, DROP COLUMN cjk_text, DROP COLUMN cjk_exact;
              ALTER TABLE llm_usage DROP COLUMN recorded_at;
              UPDATE schema_version SET version=4",
         ).unwrap();
+        drop(client);
         drop(storage);
         let migrated = PostgresStorageBackend::connect(&url, &schema).unwrap();
         let hits = migrated

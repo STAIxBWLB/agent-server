@@ -59,6 +59,20 @@ pub enum ProposalKind {
 }
 
 impl ProposalKind {
+    pub fn distilled_label(self) -> Option<&'static str> {
+        match self {
+            Self::Decision => Some("Decision"),
+            Self::Finding => Some("Finding"),
+            Self::Contract => Some("Contract"),
+            Self::Fail => Some("Failure"),
+            _ => None,
+        }
+    }
+
+    pub fn is_distilled(self) -> bool {
+        self.distilled_label().is_some()
+    }
+
     fn target(self) -> ProposalTarget {
         match self {
             Self::Summary | Self::InferLink | Self::Assertion => ProposalTarget::Vmem,
@@ -324,7 +338,9 @@ impl NewProposal {
                 || !ids.insert(&source.id)
                 || !hex(&source.sha256, 64)
                 || match source.kind {
-                    ProposalTarget::Amem => !hex(&source.id, 32),
+                    ProposalTarget::Amem => {
+                        !(hex(&source.id, 32) || (self.kind.is_distilled() && hex(&source.id, 64)))
+                    }
                     ProposalTarget::Vmem => !crate::valid_vmem_stem(&source.id),
                 }
         }) {

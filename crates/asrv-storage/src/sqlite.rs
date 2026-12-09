@@ -9,6 +9,7 @@ mod ingest;
 mod lineage;
 mod llm;
 use crate::LineageLookup;
+mod capture;
 #[cfg(test)]
 mod migration_tests;
 mod proposals;
@@ -84,6 +85,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
         CHECK (privacy_tier IS NULL OR
             (target = 'amem' AND privacy_tier IN ('public', 'private', 'pii')));",
     adec::SCHEMA,
+    include_str!("sqlite/capture_proposals.sql"),
 ];
 
 pub struct SqliteStorageBackend {
@@ -156,9 +158,9 @@ impl StorageBackend for SqliteStorageBackend {
                     COUNT(*) FILTER (WHERE state = 'leased'),
                     COUNT(*) FILTER (WHERE state = 'failed'),
                     COUNT(*) FILTER (WHERE state = 'dead_letter'),
-                    COUNT(*) FILTER (WHERE state = 'dead_letter' AND kind IN (?1, ?2) AND attempts >= ?3)
+                    COUNT(*) FILTER (WHERE state = 'dead_letter' AND kind IN (?1, ?2, ?4) AND attempts >= ?3)
              FROM jobs",
-            params![crate::VMEM_ENRICH, crate::AMEM_HYGIENE, crate::MAX_TOTAL_ATTEMPTS],
+            params![crate::VMEM_ENRICH, crate::AMEM_HYGIENE, crate::MAX_TOTAL_ATTEMPTS, crate::DISTILL_SESSION],
             |row| {
                 // SQLite COUNT returns a nonnegative signed integer.
                 Ok(Stats {
@@ -211,6 +213,23 @@ impl StorageBackend for SqliteStorageBackend {
     fn llm_tokens_for_month(&self, provider: &str, now: i64) -> Result<u64> {
         let db = self.lock()?;
         llm::tokens_for_month(&db, provider, now)
+    }
+
+    fn ingest_capture(&self, session: &crate::CaptureSession, now: i64) -> Result<bool> {
+        capture::ingest(&mut *self.lock()?, session, now)
+    }
+
+    fn distill_input(&self, lease: &JobLease, now: i64) -> Result<Option<crate::CaptureSession>> {
+        capture::input(&*self.lock()?, lease, now)
+    }
+
+    fn finish_distill(
+        &self,
+        lease: &JobLease,
+        proposals: &[NewProposal],
+        now: i64,
+    ) -> Result<crate::JobFinish> {
+        capture::finish(&mut *self.lock()?, lease, proposals, now)
     }
 
     fn insert_proposal(&self, proposal: &NewProposal) -> Result<i64> {
@@ -555,12 +574,13 @@ impl StorageBackend for SqliteStorageBackend {
         Ok(id)
     }
 
-    fn lease_configured_job(
+    fn lease_enrichment_job(
         &self,
         now: i64,
         lease_for: Duration,
         allow_vmem: bool,
         allow_hygiene: bool,
+        allow_distill: bool,
     ) -> Result<Option<JobLease>> {
         let seconds = i64::try_from(lease_for.as_secs())?;
         if seconds == 0 || lease_for.subsec_nanos() != 0 {
@@ -592,6 +612,7 @@ impl StorageBackend for SqliteStorageBackend {
                  WHERE id = (
                     SELECT id FROM jobs WHERE state IN ('queued', 'failed') AND available_at <= ?1
                     AND (?3 OR kind <> ?4) AND (?6 OR kind <> ?7)
+                    AND (?8 OR kind <> ?9)
                     ORDER BY CASE
                         WHEN kind = ?5 THEN 0
                         WHEN kind = ?4 AND attempts > 0 THEN 2
@@ -605,7 +626,9 @@ impl StorageBackend for SqliteStorageBackend {
                     crate::VMEM_ENRICH,
                     crate::EMBED_BATCH,
                     allow_hygiene,
-                    crate::AMEM_HYGIENE
+                    crate::AMEM_HYGIENE,
+                    allow_distill,
+                    crate::DISTILL_SESSION
                 ],
                 |row| {
                     Ok(JobLease {
@@ -629,14 +652,15 @@ impl StorageBackend for SqliteStorageBackend {
                     THEN 'transient' ELSE error_class END,
                 state = CASE WHEN state IN ('queued', 'failed') AND attempts >= ?1
                     THEN 'dead_letter' ELSE state END
-             WHERE kind IN (?2, ?3) AND ((max_attempts > ?1 AND attempts < ?1)
+             WHERE kind IN (?2, ?3, ?4) AND ((max_attempts > ?1 AND attempts < ?1)
                 OR (max_attempts > attempts AND attempts >= ?1)
                 OR (state IN ('queued', 'failed') AND attempts >= ?1)
                 OR (state = 'dead_letter' AND error_class IS NULL AND enrichment_error_class IS NULL))",
             params![
                 crate::MAX_TOTAL_ATTEMPTS,
                 crate::VMEM_ENRICH,
-                crate::AMEM_HYGIENE
+                crate::AMEM_HYGIENE,
+                crate::DISTILL_SESSION,
             ],
         )?;
         Ok(changed as u64)
@@ -716,18 +740,19 @@ impl StorageBackend for SqliteStorageBackend {
         let connection = self.lock()?;
         let changed = connection.execute(
             "UPDATE jobs SET state = 'queued', available_at = ?2,
-                max_attempts = CASE WHEN kind IN (?4, ?5) THEN min(attempts + ?3, ?6)
+                max_attempts = CASE WHEN kind IN (?4, ?5, ?7) THEN min(attempts + ?3, ?6)
                     ELSE attempts + ?3 END,
                 error_class = NULL, enrichment_error_class = NULL
              WHERE id = ?1 AND state = 'dead_letter'
-               AND (kind NOT IN (?4, ?5) OR attempts < ?6)",
+               AND (kind NOT IN (?4, ?5, ?7) OR attempts < ?6)",
             params![
                 id,
                 now,
                 crate::RETRY_ATTEMPTS,
                 crate::VMEM_ENRICH,
                 crate::AMEM_HYGIENE,
-                crate::MAX_TOTAL_ATTEMPTS
+                crate::MAX_TOTAL_ATTEMPTS,
+                crate::DISTILL_SESSION,
             ],
         )?;
         if changed == 1 {

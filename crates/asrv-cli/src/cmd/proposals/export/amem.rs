@@ -162,18 +162,78 @@ fn authored_hashes(home: &Path, scope: &str) -> Result<AuthoredSnapshot, Failure
     Ok(AuthoredSnapshot { hashes, withheld })
 }
 
+fn valid_provenance(producer: &asrv_storage::ProposalProducer) -> bool {
+    [&producer.provider, &producer.model, &producer.version]
+        .into_iter()
+        .all(|value| bounded(value, 128))
+        && valid_sha(&producer.prompt_sha256)
+        && valid_timestamp(&producer.created_at)
+        && OffsetDateTime::parse(&producer.created_at, &Rfc3339).is_ok()
+}
+
+fn distilled_row(proposal: &Proposal) -> Result<Value, Refusal> {
+    let privacy = tier(proposal)?;
+    let refs = &proposal.source_refs;
+    let mut ids = std::collections::BTreeSet::new();
+    if proposal.origin != "model-derived"
+        || proposal.expected_sha.is_some()
+        || refs.is_empty()
+        || refs.len() > asrv_storage::MAX_DISTILL_SOURCE_REFS
+        || !valid_provenance(&proposal.producer)
+        || refs.iter().any(|source| {
+            source.kind != ProposalTarget::Amem
+                || !valid_sha(&source.id)
+                || !valid_sha(&source.sha256)
+                || !ids.insert(source.id.as_str())
+        })
+        || !proposal
+            .entry_id
+            .as_deref()
+            .is_some_and(|id| ids.contains(id))
+    {
+        return Err("invalid");
+    }
+    let label = proposal.kind.distilled_label().ok_or("unsupported-kind")?;
+    let body = proposal.payload["text"]
+        .as_str()
+        .filter(|text| bounded(text, asrv_storage::MAX_DISTILL_REVIEW_TEXT_BYTES))
+        .ok_or("invalid")?;
+    // v0.53.0 imports untargeted candidates as kind note. Preserve the
+    // candidate's original classification in its review text.
+    let text = format!("{label}\n\n{body}");
+    if !bounded(&text, asrv_storage::MAX_DISTILL_REVIEW_TEXT_BYTES) {
+        return Err("invalid");
+    }
+    let identity = serde_json::to_vec(&(
+        &proposal.scope,
+        proposal.id,
+        refs,
+        &proposal.producer,
+        &text,
+        privacy,
+    ))
+    .map_err(|_| "invalid")?;
+    let refs: Vec<_> = refs
+        .iter()
+        .map(|source| {
+            json!({
+                "kind": "capture", "id": source.id, "sha256": source.sha256
+            })
+        })
+        .collect();
+    Ok(json!({
+        "proposalId": format!("asrv:{:x}", Sha256::digest(identity)),
+        "kind": "note", "origin": "model-derived", "producer": proposal.producer,
+        "sourceRefs": refs, "targets": [], "privacyTier": privacy, "text": text,
+    }))
+}
+
 fn wire_row(proposal: &Proposal, views: &[ShowRow]) -> Result<Value, Refusal> {
     let privacy = tier(proposal)?;
     let draft = proposal;
     let ids = binding(proposal)?;
     let producer = &draft.producer;
-    if ![&producer.provider, &producer.model, &producer.version]
-        .into_iter()
-        .all(|value| bounded(value, 128))
-        || !valid_sha(&producer.prompt_sha256)
-        || !valid_timestamp(&producer.created_at)
-        || OffsetDateTime::parse(&producer.created_at, &Rfc3339).is_err()
-    {
+    if !valid_provenance(producer) {
         return Err("invalid");
     }
     let raw_text = draft.payload["text"].as_str().ok_or("invalid")?;
@@ -301,6 +361,8 @@ pub(super) async fn run(command: &ExportCommand) -> Result<(), Failure> {
                 Err(reason)
             } else if proposal.status != ProposalStatus::Pending {
                 Err("target-stale")
+            } else if proposal.kind.is_distilled() {
+                distilled_row(&proposal)
             } else if let Ok(ids) = binding(&proposal) {
                 if hashes.is_none() {
                     let version = amem(home, &["--version"], 256)?;
@@ -410,6 +472,31 @@ fn write_output(path: &Path, home: &Path, output: &[u8]) -> Result<(), Failure> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distilled_note_matches_the_pinned_importer_fixture() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/agent-mem-v0.53.0-distill.json"
+        ))
+        .unwrap();
+        let mut expected = fixture["wire"].clone();
+        let mut refs = expected["sourceRefs"].clone();
+        for source in refs.as_array_mut().unwrap() {
+            source["kind"] = json!("amem");
+        }
+        let draft = json!({
+            "id": 1, "scope": fixture["project"], "kind": "contract",
+            "origin": "model-derived", "target": "amem", "status": "pending",
+            "privacyTier": expected["privacyTier"], "producer": expected["producer"],
+            "entryId": refs[0]["id"], "sourceRefs": refs,
+            "payload": {"text": "Keep fixture state local."},
+        });
+        let mut actual = distilled_row(&serde_json::from_value(draft).unwrap()).unwrap();
+        actual.as_object_mut().unwrap().remove("proposalId");
+        expected.as_object_mut().unwrap().remove("proposalId");
+        assert_eq!(actual, expected);
+        assert_eq!(fixture["receipt"]["imported"], 1);
+    }
 
     #[test]
     fn matches_rows_checked_by_the_pinned_importer() {

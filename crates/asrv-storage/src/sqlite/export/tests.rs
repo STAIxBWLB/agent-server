@@ -293,6 +293,25 @@ fn copies_canonical_rows_and_matches_read_apis() {
     };
     let data = tempfile::tempdir().unwrap();
     let sqlite = seed(&data);
+    assert!(
+        sqlite
+            .ingest_capture(
+                &CaptureSession {
+                    machine_id: "fixture".into(),
+                    project: "project".into(),
+                    session: HASH.into(),
+                    rows: vec![CaptureRow {
+                        id: "b".repeat(64),
+                        sha256: HASH.into(),
+                        privacy_tier: ProposalPrivacyTier::Private,
+                        text: "Synthetic capture for storage migration.".into(),
+                        paths: vec![],
+                    }],
+                },
+                109,
+            )
+            .unwrap()
+    );
     let source = data.path().join("server.db");
     let schema = temp_schema(&data);
     let preview = migrate_impl(&source, &url, None, &schema, MigrationMode::DryRun, || {}).unwrap();
