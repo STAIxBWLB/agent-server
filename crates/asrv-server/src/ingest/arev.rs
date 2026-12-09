@@ -226,6 +226,9 @@ pub(crate) async fn ingest_arev(
     let Ok(policy) = state.write_screen_policy().await else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable");
     };
+    if !super::screen_envelope(&[&bundle.machine_id, &bundle.project_id], &policy) {
+        return super::envelope_refusal();
+    }
     let response = tokio::task::spawn_blocking(move || {
         let mut counts = IngestCounts::default();
         let accepted: Vec<&ArevRow> = bundle

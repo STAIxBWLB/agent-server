@@ -213,6 +213,7 @@ pub(super) async fn push(
     machine: &str,
     dir: &Path,
     refresh: bool,
+    custom_policy: bool,
     policy: &ScreenPolicy,
     counts: &mut IngestCounts,
 ) -> Result<(AresPush, Result<(), ApiError>), Failure> {
@@ -221,6 +222,37 @@ pub(super) async fn push(
         return Err(source_error("ares must report version 0.10.0"));
     }
     let mut push = AresPush::default();
+    let dir_arg = dir
+        .to_str()
+        .ok_or_else(|| source_error("the study directory path is not valid UTF-8"))?;
+    let mut args = vec![
+        "study",
+        "stream",
+        dir_arg,
+        "--format",
+        "jsonl",
+        "--read-only",
+    ];
+    if !screen_envelope(&[machine, &source], policy) {
+        return Err(envelope_failure());
+    }
+    // A producer cursor can suppress all rows, including the study UUID.
+    // Check a local full stream before contacting the server when custom literals are configured.
+    if custom_policy && client.is_some() {
+        match parse_stream(&read_command(&args, MAX_STREAM_BYTES)?)? {
+            Stream::Snapshot { study_id, .. } if !screen_envelope(&[&study_id], policy) => {
+                return Err(envelope_failure());
+            }
+            Stream::Snapshot { .. } => {}
+            Stream::Gap(gap) => {
+                push.gap = Some(gap);
+                return Ok((push, Ok(())));
+            }
+            Stream::Unchanged => {
+                return Err(source_error("the full study stream omitted its snapshot"));
+            }
+        }
+    }
     let state = match client {
         Some(client) => {
             let mut url = client.url("/v1/ingest/ares/cursor")?;
@@ -235,17 +267,6 @@ pub(super) async fn push(
         None => AresCursorState::default(),
     };
     let cursor = state.cursor;
-    let dir_arg = dir
-        .to_str()
-        .ok_or_else(|| source_error("the study directory path is not valid UTF-8"))?;
-    let mut args = vec![
-        "study",
-        "stream",
-        dir_arg,
-        "--format",
-        "jsonl",
-        "--read-only",
-    ];
     if let Some(cursor) = cursor.as_deref().filter(|_| !refresh) {
         args.extend(["--cursor", cursor]);
     }
@@ -265,6 +286,9 @@ pub(super) async fn push(
             next_cursor,
         } => (study_id, rows, next_cursor),
     };
+    if !screen_envelope(&[&study_id], policy) {
+        return Err(envelope_failure());
+    }
     push.candidates = rows.len();
     if rows.len() > MAX_INGEST_ITEMS {
         return Err(upload_error(

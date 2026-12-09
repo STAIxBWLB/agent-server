@@ -118,6 +118,12 @@ pub fn prepare(
     {
         return Err("capture_attribution_mismatch");
     }
+    if !super::screen_envelope(
+        &[&export.project, &export.machine_id, &export.session],
+        policy,
+    ) {
+        return Err(super::ENVELOPE_SCREENED);
+    }
     let mut rows = Vec::new();
     let mut withheld = 0;
     let mut ids = BTreeSet::new();
@@ -232,8 +238,13 @@ pub(crate) async fn ingest(
         return error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable");
     };
     let receipt = tokio::task::spawn_blocking(move || {
-        let input = prepare(&bundle, &policy, false)
-            .map_err(|code| error(StatusCode::BAD_REQUEST, code))?;
+        let input = prepare(&bundle, &policy, false).map_err(|code| {
+            if code == super::ENVELOPE_SCREENED {
+                super::envelope_refusal()
+            } else {
+                error(StatusCode::BAD_REQUEST, code)
+            }
+        })?;
         let now = crate::unix_seconds()
             .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"))?;
         let stored = state

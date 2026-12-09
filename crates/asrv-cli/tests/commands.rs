@@ -2587,3 +2587,87 @@ fn capture_session_and_ares_are_mutually_exclusive() {
         assert!(stderr.contains("--ares"), "{stderr}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn collectors_refuse_screened_envelopes_before_connecting() {
+    use std::{io::ErrorKind, net::TcpListener, os::unix::fs::PermissionsExt};
+
+    const PROJECT: &str = "example.test/team/repo";
+    const STUDY: &str = "fd755a3f-7f3a-4617-bf88-4cef7affdec6";
+
+    let data = tempdir().unwrap();
+    let bin = tempdir().unwrap();
+    let study = tempdir().unwrap();
+    let stream = data.path().join("study.jsonl");
+    fs::write(&stream, include_str!("fixtures/ares-v0.10.0-full.jsonl")).unwrap();
+    let ares = bin.path().join("ares");
+    fs::write(
+        &ares,
+        r#"#!/bin/sh
+case "$1" in
+    manifest) printf '%s\n' '{"version":"0.10.0"}' ;;
+    study) /bin/cat "$TEST_ARES_STREAM" ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ares, fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let policy = data.path().join("policy.json");
+    let cases = [
+        (
+            vec![
+                "--amem-home",
+                ".",
+                "--amem-project",
+                PROJECT,
+                "--capture-session",
+                "1234567890abcdef",
+            ],
+            PROJECT,
+        ),
+        (vec!["--arev", "--arev-project", PROJECT], PROJECT),
+        (vec!["--adec", "--adec-project", PROJECT], PROJECT),
+        (vec!["--ares", study.path().to_str().unwrap()], STUDY),
+    ];
+
+    for (args, matched) in cases {
+        for field in ["piiPatterns", "denyPaths"] {
+            fs::write(&policy, serde_json::json!({ field: [matched] }).to_string()).unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_asrv"))
+                .env_clear()
+                .env("ASRV_HOME", data.path())
+                .env("PATH", bin.path())
+                .env("TEST_ARES_STREAM", &stream)
+                .args([
+                    "push",
+                    "--machine-id",
+                    "fixture",
+                    "--endpoint",
+                    &endpoint,
+                    "--policy-file",
+                ])
+                .arg(&policy)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("envelope attribution matched the screening policy"),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains("Rename the attribution key or adjust the screening policy"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains(matched), "{stderr}");
+            assert!(output.stdout.is_empty());
+            assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        }
+    }
+}

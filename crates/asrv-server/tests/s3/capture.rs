@@ -21,10 +21,11 @@ async fn capture_ingest_authenticates_and_queues_exactly_once() {
         .unwrap();
     let storage: Arc<dyn StorageBackend> =
         Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    let policy = Arc::new(RwLock::new(asrv_index::ScreenPolicy::default()));
     let app = router(AppState {
         data_dir: dir.path().to_owned(),
         load_embedding_config: asrv_providers::EmbeddingConfig::load,
-        screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
+        screen_policy: Arc::clone(&policy),
         storage: Arc::clone(&storage),
         access: None,
         started: Instant::now(),
@@ -54,6 +55,22 @@ async fn capture_ingest_authenticates_and_queues_exactly_once() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(storage.stats().unwrap().jobs.queued, 0);
+    for blocked in [
+        asrv_index::ScreenPolicy::new(&[], &[&bundle.project]).unwrap(),
+        asrv_index::ScreenPolicy::new(&[&bundle.project], &[]).unwrap(),
+    ] {
+        *policy.write().await = blocked;
+        let response = send(owner.clone(), payload.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(receipt["error"], "ingest_envelope_screened");
+        assert!(!receipt.to_string().contains(&bundle.project));
+        assert_eq!(storage.stats().unwrap().jobs.queued, 0);
+    }
+    *policy.write().await = asrv_index::ScreenPolicy::default();
     for expected in [2, 0] {
         let response = send(owner.clone(), payload.clone()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);

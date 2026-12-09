@@ -63,6 +63,8 @@ pub(super) fn snapshot(
                 "session contains PII rows; PII sessions are not uploaded",
                 "Keep this session local and choose another session to upload.",
             )
+        } else if why == asrv_server::ingest::ENVELOPE_SCREENED {
+            envelope_failure()
         } else {
             error(why)
         }

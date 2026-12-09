@@ -19,7 +19,7 @@ use std::{
 use asrv_index::ScreenPolicy;
 use asrv_server::ingest::{
     CursorState, IngestCounts, MAX_INGEST_BYTES, MAX_INGEST_ITEMS, VmemBundle, VmemSnapshot,
-    WirePrivacy, screen_snapshot, valid_id,
+    WirePrivacy, screen_envelope, screen_snapshot, valid_id,
 };
 use clap::Args;
 use sha2::{Digest, Sha256};
@@ -91,7 +91,20 @@ fn failed(why: impl Into<String>) -> Failure {
     )
 }
 
+fn envelope_failure() -> Failure {
+    Failure::new(
+        "could not push",
+        asrv_server::ingest::ENVELOPE_CAUSE,
+        asrv_server::ingest::ENVELOPE_NEXT,
+    )
+}
+
 fn push_failure(error: ApiError) -> Failure {
+    if matches!(&error, ApiError::Response { code: Some(code), .. }
+        if code == asrv_server::ingest::ENVELOPE_SCREENED)
+    {
+        return envelope_failure();
+    }
     let unreachable = matches!(error, ApiError::Unreachable);
     let mut failure = error.failure();
     if unreachable {
@@ -253,6 +266,25 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
         })?,
         None => ScreenPolicy::default(),
     };
+    let attribution = [
+        cmd.machine_id.as_deref().filter(|_| {
+            cmd.capture_session.is_some() || cmd.arev || cmd.adec || cmd.ares.is_some()
+        }),
+        cmd.amem_project
+            .as_deref()
+            .filter(|_| cmd.capture_session.is_some()),
+        cmd.capture_session.as_deref(),
+        cmd.arev_project.as_deref(),
+        cmd.adec_project.as_deref(),
+    ];
+    if !attribution
+        .into_iter()
+        .flatten()
+        .all(|value| screen_envelope(&[value], &policy))
+    {
+        return Err(envelope_failure());
+    }
+
     let client = if cmd.dry_run {
         None
     } else {
@@ -361,6 +393,7 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
             machine,
             dir,
             cmd.ares_refresh,
+            cmd.policy_file.is_some(),
             &policy,
             &mut counts,
         )

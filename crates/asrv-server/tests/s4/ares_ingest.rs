@@ -37,12 +37,19 @@ async fn call(
 }
 
 fn app(dir: &std::path::Path) -> (Router, String, Arc<dyn StorageBackend>) {
+    app_with_policy(dir, asrv_index::ScreenPolicy::default())
+}
+
+fn app_with_policy(
+    dir: &std::path::Path,
+    policy: asrv_index::ScreenPolicy,
+) -> (Router, String, Arc<dyn StorageBackend>) {
     let token = crate::create_token(dir, None).unwrap().token.unwrap();
     let storage: Arc<dyn StorageBackend> = Arc::new(SqliteStorageBackend::open(dir).unwrap());
     let app = router(AppState {
         data_dir: dir.to_owned(),
         load_embedding_config: asrv_providers::EmbeddingConfig::load,
-        screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
+        screen_policy: Arc::new(RwLock::new(policy)),
         storage: Arc::clone(&storage),
         access: None,
         started: Instant::now(),
@@ -248,5 +255,23 @@ async fn ares_ingest_refuses_invalid_claim_hashes_without_storing_the_bundle() {
         assert!(!body.to_string().contains(&hash));
         assert!(storage.ares_rows(STUDY).unwrap().is_empty());
         assert_eq!(storage.ares_cursor("fixture", SOURCE).unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn ares_refuses_screened_envelope_before_writing() {
+    for policy in [
+        asrv_index::ScreenPolicy::new(&[], &[STUDY]).unwrap(),
+        asrv_index::ScreenPolicy::new(&[STUDY], &[]).unwrap(),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, token, storage) = app_with_policy(dir.path(), policy);
+        let bundle = bundle(FULL, None);
+        let (status, reply) = call(&app, &token, "POST", "/v1/ingest/ares", Some(bundle)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply["error"], "ingest_envelope_screened");
+        assert!(!reply.to_string().contains(STUDY));
+        assert!(storage.ares_cursor("fixture", SOURCE).unwrap().is_none());
+        assert!(storage.ares_rows(STUDY).unwrap().is_empty());
     }
 }

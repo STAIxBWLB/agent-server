@@ -35,12 +35,16 @@ async fn call(
 }
 
 fn app(dir: &std::path::Path) -> (Router, String) {
+    app_with_policy(dir, asrv_index::ScreenPolicy::default())
+}
+
+fn app_with_policy(dir: &std::path::Path, policy: asrv_index::ScreenPolicy) -> (Router, String) {
     let token = crate::create_token(dir, None).unwrap().token.unwrap();
     let storage: Arc<dyn StorageBackend> = Arc::new(SqliteStorageBackend::open(dir).unwrap());
     let app = router(AppState {
         data_dir: dir.to_owned(),
         load_embedding_config: asrv_providers::EmbeddingConfig::load,
-        screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
+        screen_policy: Arc::new(RwLock::new(policy)),
         storage,
         access: None,
         started: Instant::now(),
@@ -174,4 +178,32 @@ async fn arev_ingest_refuses_text_foreign_projects_and_other_machines() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(counts["droppedSecret"], 1);
     assert_eq!(counts["uploaded"], 2);
+}
+
+#[tokio::test]
+async fn arev_refuses_screened_envelope_before_writing() {
+    for policy in [
+        asrv_index::ScreenPolicy::new(&[], &[PROJECT]).unwrap(),
+        asrv_index::ScreenPolicy::new(&[PROJECT], &[]).unwrap(),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, token) = app_with_policy(dir.path(), policy);
+        let (rows, trailer) = rows();
+        let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":rows,"cursor":{"expected":null,"next":trailer["nextCursor"]}});
+        let (status, reply) = call(&app, &token, "POST", "/v1/ingest/arev", Some(bundle)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply["error"], "ingest_envelope_screened");
+        assert!(!reply.to_string().contains(PROJECT));
+        let (_, state) = call(
+            &app,
+            &token,
+            "GET",
+            &format!("/v1/ingest/arev/cursor?machineId=fixture&projectId={PROJECT}"),
+            None,
+        )
+        .await;
+        assert!(state["cursor"].is_null());
+        let (status, _) = call(&app, &token, "GET", "/v1/lineage?ref=review:pkt-1", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 }
