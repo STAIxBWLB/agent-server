@@ -705,7 +705,7 @@ impl StorageBackend for PostgresStorageBackend {
         self.write(|tx| ares::ingest(tx, batch, now))
     }
 
-    fn ares_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {
+    fn ares_cursor(&self, machine_id: &str, source: &str) -> Result<Option<(String, i64)>> {
         ares::cursor(&mut *self.client()?, machine_id, source)
     }
 

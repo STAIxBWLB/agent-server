@@ -155,6 +155,13 @@ impl ApiError {
             Self::Response {
                 code: Some(code), ..
             } => match code.as_str() {
+                "ares_ownership_conflict" => {
+                    "Push from the collector already bound to the study. To transfer ownership, use asrv study takeover when available."
+                }
+                "invalid_ares_cursor" => {
+                    "Rerun asrv push with agent-research v0.10.0 and a complete study stream."
+                }
+                "cursor_conflict" => "Rerun asrv push to read the current snapshot state.",
                 "vault_quarantined" | "vault_machine_forbidden" => {
                     "Use the owning machine key, or have an administrator run asrv vault takeover --vault V --machine NEW."
                 }

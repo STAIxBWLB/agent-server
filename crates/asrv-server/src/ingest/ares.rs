@@ -10,7 +10,9 @@
 use std::sync::Arc;
 
 use asrv_index::{ScreenItem, ScreenOutcome, ScreenPolicy, screen_item};
-use asrv_storage::{AresConflict, AresCursorAdvance, AresRow, AresSnapshot, valid_study_id};
+use asrv_storage::{
+    AresConflict, AresCursorAdvance, AresRow, AresSnapshot, valid_ares_cursor, valid_study_id,
+};
 use axum::{
     Extension, Json,
     extract::{Query, State, rejection::JsonRejection},
@@ -43,6 +45,7 @@ pub struct AresBundle {
 pub struct AresCursor {
     pub expected: Option<String>,
     pub next: String,
+    pub revision: i64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -125,9 +128,10 @@ pub(crate) struct AresCursorQuery {
     source: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct AresCursorState {
     pub cursor: Option<String>,
+    pub revision: i64,
 }
 
 /// The cursor source of one study directory: `ares-dir:` and 64 lowercase hex digits.
@@ -237,6 +241,14 @@ pub fn screen_ares(
     }
 }
 
+fn refusal(status: StatusCode, code: &str, cause: &str, next: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({"error":code,"cause":cause,"next":next})),
+    )
+        .into_response()
+}
+
 pub(crate) async fn ingest_ares(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Authenticated>,
@@ -269,6 +281,16 @@ pub(crate) async fn ingest_ares(
     if !identity.can_write_machine(&bundle.machine_id) {
         return machine_forbidden();
     }
+    let Some(cursor) = bundle.cursor.filter(|cursor| {
+        valid_ares_cursor(&cursor.next) && cursor.expected.as_deref().is_none_or(valid_ares_cursor)
+    }) else {
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "invalid_ares_cursor",
+            "the bundle lacks valid ares v0.10.0 cursors",
+            "Rerun asrv push with the pinned ares version and a complete study stream.",
+        );
+    };
     let Ok(policy) = state.write_screen_policy().await else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable");
     };
@@ -313,11 +335,12 @@ pub(crate) async fn ingest_ares(
                 machine_id: &bundle.machine_id,
                 study_id: &bundle.study_id,
                 rows: &rows,
-                cursor: bundle.cursor.as_ref().map(|cursor| AresCursorAdvance {
+                cursor: AresCursorAdvance {
                     source: &bundle.source,
                     expected: cursor.expected.as_deref(),
                     next: &cursor.next,
-                }),
+                    revision: cursor.revision,
+                },
             },
             unix_seconds()?,
         )?;
@@ -330,7 +353,18 @@ pub(crate) async fn ingest_ares(
     match response {
         Ok(Ok(counts)) => Json(counts).into_response(),
         Ok(Err(failure)) => match failure.downcast_ref::<AresConflict>() {
-            Some(AresConflict::Cursor) => error(StatusCode::CONFLICT, "cursor_conflict"),
+            Some(AresConflict::Cursor) => refusal(
+                StatusCode::CONFLICT,
+                "cursor_conflict",
+                "the stored snapshot changed since this collector read its cursor and revision",
+                "Rerun asrv push to read the current cursor, revision and study settings.",
+            ),
+            Some(AresConflict::Ownership) => refusal(
+                StatusCode::CONFLICT,
+                "ares_ownership_conflict",
+                "the study belongs to a different collector or the source is bound to another study",
+                "Push from the owning collector. For ownership transfer, use asrv study takeover when available.",
+            ),
             None if failure.downcast_ref::<asrv_index::IndexError>().is_some() => {
                 error(StatusCode::BAD_REQUEST, "invalid_ares_bundle")
             }
@@ -356,7 +390,12 @@ pub(crate) async fn ares_cursor(
     })
     .await;
     match response {
-        Ok(Ok(cursor)) => Json(AresCursorState { cursor }).into_response(),
+        Ok(Ok(Some((cursor, revision)))) => Json(AresCursorState {
+            cursor: Some(cursor),
+            revision,
+        })
+        .into_response(),
+        Ok(Ok(None)) => Json(AresCursorState::default()).into_response(),
         _ => error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
     }
 }

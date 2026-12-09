@@ -274,11 +274,15 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
                     content_sha256: HASH,
                     row: "{}",
                 }],
-                cursor: Some(crate::AresCursorAdvance {
+                cursor: crate::AresCursorAdvance {
                     source: "ares-dir:fixture",
                     expected: None,
-                    next: "v1:1:cursor",
-                }),
+                    next: concat!(
+                        "v1:1:",
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    ),
+                    revision: 0,
+                },
             },
             111,
         )

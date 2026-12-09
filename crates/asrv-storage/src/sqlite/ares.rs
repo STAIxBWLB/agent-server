@@ -20,7 +20,9 @@ CREATE TABLE ares_links (
 CREATE TABLE ares_cursors (
     machine_id TEXT NOT NULL,
     source TEXT NOT NULL,
+    study_id TEXT NOT NULL UNIQUE,
     cursor TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0),
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (machine_id, source)
 ) STRICT;
@@ -33,17 +35,57 @@ pub(super) fn ingest(
 ) -> Result<AresReport> {
     validate(batch)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(advance) = &batch.cursor {
-        let stored: Option<String> = tx
-            .query_row(
-                "SELECT cursor FROM ares_cursors WHERE machine_id=?1 AND source=?2",
-                params![batch.machine_id, advance.source],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if stored.as_deref() != advance.expected {
-            return Err(AresConflict::Cursor.into());
+    let advance = &batch.cursor;
+    let stored: Option<(String, String, String, String, i64)> = tx
+        .query_row(
+            "SELECT study_id, machine_id, source, cursor, revision FROM ares_cursors
+             WHERE study_id=?1 OR (machine_id=?2 AND source=?3) LIMIT 1",
+            params![batch.study_id, batch.machine_id, advance.source],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    match stored {
+        Some((study, machine, source, _, _))
+            if study != batch.study_id
+                || machine != batch.machine_id
+                || source != advance.source =>
+        {
+            return Err(AresConflict::Ownership.into());
         }
+        Some((_, _, _, cursor, revision))
+            if Some(cursor.as_str()) == advance.expected && revision == advance.revision => {}
+        None if advance.expected.is_none() && advance.revision == 0 => {}
+        _ => return Err(AresConflict::Cursor.into()),
+    }
+    let revision = advance
+        .revision
+        .checked_add(1)
+        .ok_or(AresConflict::Cursor)?;
+    let written = tx.execute(
+        "INSERT INTO ares_cursors (machine_id, source, study_id, cursor, revision, updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(machine_id, source) DO UPDATE SET cursor=excluded.cursor,
+         revision=excluded.revision, updated_at=excluded.updated_at
+         WHERE ares_cursors.study_id=excluded.study_id",
+        params![
+            batch.machine_id,
+            advance.source,
+            batch.study_id,
+            advance.next,
+            revision,
+            now
+        ],
+    )?;
+    if written != 1 {
+        return Err(AresConflict::Ownership.into());
     }
     let previous = rows(&tx, batch.study_id)?;
     let mut prior = std::collections::HashMap::new();
@@ -104,14 +146,6 @@ pub(super) fn ingest(
         )?;
         report.removed += 1;
     }
-    if let Some(advance) = &batch.cursor {
-        tx.execute(
-            "INSERT INTO ares_cursors VALUES (?1,?2,?3,?4)
-             ON CONFLICT(machine_id, source) DO UPDATE SET cursor=excluded.cursor,
-             updated_at=excluded.updated_at",
-            params![batch.machine_id, advance.source, advance.next, now],
-        )?;
-    }
     let stale = lineage_edges(
         batch.study_id,
         previous
@@ -137,12 +171,16 @@ pub(super) fn ingest(
     Ok(report)
 }
 
-pub(super) fn cursor(db: &Connection, machine_id: &str, source: &str) -> Result<Option<String>> {
+pub(super) fn cursor(
+    db: &Connection,
+    machine_id: &str,
+    source: &str,
+) -> Result<Option<(String, i64)>> {
     Ok(db
         .query_row(
-            "SELECT cursor FROM ares_cursors WHERE machine_id=?1 AND source=?2",
+            "SELECT cursor, revision FROM ares_cursors WHERE machine_id=?1 AND source=?2",
             params![machine_id, source],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
 }

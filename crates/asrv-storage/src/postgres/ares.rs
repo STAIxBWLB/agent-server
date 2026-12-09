@@ -13,22 +13,54 @@ pub(super) fn ingest(
     now: i64,
 ) -> Result<AresReport> {
     validate(batch)?;
-    if let Some(advance) = &batch.cursor {
-        let stored: Option<String> = tx
-            .query_opt(
-                "SELECT cursor FROM ares_cursors WHERE machine_id=$1 AND source=$2 FOR UPDATE",
-                &[&batch.machine_id, &advance.source],
-            )?
-            .map(|row| row.get(0));
-        if stored.as_deref() != advance.expected {
-            return Err(AresConflict::Cursor.into());
-        }
-    }
     // Serialize snapshots of one study so the replace below sees a stable set.
     tx.execute(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
         &[&format!("ares:{}", batch.study_id)],
     )?;
+    let advance = &batch.cursor;
+    let stored: Option<(String, String, String, String, i64)> = tx
+        .query_opt(
+            "SELECT study_id, machine_id, source, cursor, revision FROM ares_cursors
+             WHERE study_id=$1 OR (machine_id=$2 AND source=$3) LIMIT 1",
+            &[&batch.study_id, &batch.machine_id, &advance.source],
+        )?
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)));
+    match stored {
+        Some((study, machine, source, _, _))
+            if study != batch.study_id
+                || machine != batch.machine_id
+                || source != advance.source =>
+        {
+            return Err(AresConflict::Ownership.into());
+        }
+        Some((_, _, _, cursor, revision))
+            if Some(cursor.as_str()) == advance.expected && revision == advance.revision => {}
+        None if advance.expected.is_none() && advance.revision == 0 => {}
+        _ => return Err(AresConflict::Cursor.into()),
+    }
+    let revision = advance
+        .revision
+        .checked_add(1)
+        .ok_or(AresConflict::Cursor)?;
+    let written = tx.execute(
+        "INSERT INTO ares_cursors (machine_id, source, study_id, cursor, revision, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT(machine_id, source) DO UPDATE SET cursor=excluded.cursor,
+         revision=excluded.revision, updated_at=excluded.updated_at
+         WHERE ares_cursors.study_id=excluded.study_id",
+        &[
+            &batch.machine_id,
+            &advance.source,
+            &batch.study_id,
+            &advance.next,
+            &revision,
+            &now,
+        ],
+    )?;
+    if written != 1 {
+        return Err(AresConflict::Ownership.into());
+    }
     let previous = rows(tx, batch.study_id)?;
     let mut prior: HashMap<(String, String), (String, i64, String)> = tx
         .query(
@@ -77,23 +109,6 @@ pub(super) fn ingest(
         )?;
         report.removed += 1;
     }
-    if let Some(advance) = &batch.cursor {
-        let written = tx.execute(
-            "INSERT INTO ares_cursors VALUES ($1,$2,$3,$4)
-             ON CONFLICT(machine_id, source) DO UPDATE SET cursor=excluded.cursor,
-             updated_at=excluded.updated_at WHERE ares_cursors.cursor IS NOT DISTINCT FROM $5",
-            &[
-                &batch.machine_id,
-                &advance.source,
-                &advance.next,
-                &now,
-                &advance.expected,
-            ],
-        )?;
-        if written != 1 {
-            return Err(AresConflict::Cursor.into());
-        }
-    }
     let stale = lineage_edges(
         batch.study_id,
         previous
@@ -122,13 +137,13 @@ pub(super) fn cursor(
     db: &mut impl GenericClient,
     machine_id: &str,
     source: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, i64)>> {
     Ok(db
         .query_opt(
-            "SELECT cursor FROM ares_cursors WHERE machine_id=$1 AND source=$2",
+            "SELECT cursor, revision FROM ares_cursors WHERE machine_id=$1 AND source=$2",
             &[&machine_id, &source],
         )?
-        .map(|row| row.get(0)))
+        .map(|row| (row.get(0), row.get(1))))
 }
 
 pub(super) fn rows(db: &mut impl GenericClient, study_id: &str) -> Result<Vec<AresStoredRow>> {

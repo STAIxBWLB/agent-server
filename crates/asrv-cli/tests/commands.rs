@@ -2208,7 +2208,7 @@ done
     // A fake asrv server that stores the cursor it is told to advance, with the fence.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let stored: Arc<Mutex<Option<String>>> = Arc::default();
+    let stored: Arc<Mutex<(Option<String>, i64)>> = Arc::default();
     let server_cursor = Arc::clone(&stored);
     let (uploads, received) = mpsc::channel::<Value>();
     std::thread::spawn(move || {
@@ -2237,13 +2237,16 @@ done
             let mut bytes = vec![0; length];
             request.read_exact(&mut bytes).unwrap();
             let reply = if target.starts_with("/v1/ingest/ares/cursor") {
-                json!({"cursor":*server_cursor.lock().unwrap()})
+                let current = server_cursor.lock().unwrap();
+                json!({"cursor":current.0,"revision":current.1})
             } else {
                 let input: Value = serde_json::from_slice(&bytes).unwrap();
                 if let Some(cursor) = input.get("cursor") {
                     let mut current = server_cursor.lock().unwrap();
-                    assert_eq!(cursor["expected"].as_str(), current.as_deref());
-                    *current = Some(cursor["next"].as_str().unwrap().to_owned());
+                    assert_eq!(cursor["expected"].as_str(), current.0.as_deref());
+                    assert_eq!(cursor["revision"], current.1);
+                    current.0 = Some(cursor["next"].as_str().unwrap().to_owned());
+                    current.1 += 1;
                 }
                 let uploaded = input["rows"].as_array().unwrap().len();
                 uploads.send(input).unwrap();
@@ -2283,7 +2286,7 @@ done
         let text = upload.to_string();
         assert!(!text.contains("question") && !text.contains("Does caching help"));
         assert!(!text.contains(&*study.path().to_string_lossy()));
-        assert_eq!(stored.lock().unwrap().as_deref(), Some(cursor.as_str()));
+        assert_eq!(stored.lock().unwrap().0.as_deref(), Some(cursor.as_str()));
     }
 
     // An unchanged study sends nothing.
@@ -2311,7 +2314,7 @@ done
         assert!(String::from_utf8_lossy(&output.stderr).contains("ares stream gap"));
         assert!(received.try_recv().is_err());
         assert_eq!(
-            stored.lock().unwrap().as_deref(),
+            stored.lock().unwrap().0.as_deref(),
             Some(next(second).as_str())
         );
     }
@@ -2330,6 +2333,20 @@ done
     let rows = upload["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|row| row["private"] == true));
+
+    assert_eq!(upload["cursor"]["revision"], 2);
+    assert_eq!(stored.lock().unwrap().1, 3);
+
+    // A malformed trailer cursor is rejected before posting a snapshot.
+    let malformed = second.replace(&next(second), "synthetic invalid cursor");
+    fs::write(fake.path().join("stream-start"), malformed).unwrap();
+    let output = push(&["--ares-refresh"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid cursor"));
+    assert!(!stderr.contains("synthetic invalid cursor"));
+    assert!(received.try_recv().is_err());
+    assert_eq!(stored.lock().unwrap().1, 3);
 
     // Only the pinned release is accepted, and only the read-only stream is run.
     fs::write(fake.path().join("manifest"), r#"{"version":"0.9.0"}"#).unwrap();

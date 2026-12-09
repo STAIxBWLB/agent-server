@@ -781,7 +781,7 @@ impl StorageBackend for SqliteStorageBackend {
         ares::ingest(&mut *self.lock()?, batch, now)
     }
 
-    fn ares_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {
+    fn ares_cursor(&self, machine_id: &str, source: &str) -> Result<Option<(String, i64)>> {
         ares::cursor(&*self.lock()?, machine_id, source)
     }
 

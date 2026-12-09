@@ -148,6 +148,15 @@ fn parse_stream(bytes: &[u8]) -> Result<Stream, Failure> {
             missing_trailer: true,
         }));
     };
+    if trailer
+        .next_cursor
+        .as_deref()
+        .is_some_and(|cursor| !asrv_storage::valid_ares_cursor(cursor))
+    {
+        return Err(source_error(
+            "the ares stream trailer contains an invalid cursor",
+        ));
+    }
     if trailer.unchanged {
         return Ok(Stream::Unchanged);
     }
@@ -206,19 +215,20 @@ pub(super) async fn push(
         return Err(source_error("ares must report version 0.10.0"));
     }
     let mut push = AresPush::default();
-    let cursor = match client {
+    let state = match client {
         Some(client) => {
             let mut url = client.url("/v1/ingest/ares/cursor")?;
             url.query_pairs_mut()
                 .append_pair("machineId", machine)
                 .append_pair("source", &source);
             match client.get::<AresCursorState>(url).await {
-                Ok(state) => state.cursor,
+                Ok(state) => state,
                 Err(error) => return Ok((push, Err(error))),
             }
         }
-        None => None,
+        None => AresCursorState::default(),
     };
+    let cursor = state.cursor;
     let dir_arg = dir
         .to_str()
         .ok_or_else(|| source_error("the study directory path is not valid UTF-8"))?;
@@ -282,6 +292,7 @@ pub(super) async fn push(
             cursor: Some(AresCursor {
                 expected: cursor.clone(),
                 next: next_cursor.clone(),
+                revision: state.revision,
             }),
         };
         let body = serde_json::to_vec(&bundle)

@@ -67,7 +67,7 @@ fn bundle(stream: &str, expected: Option<&str>) -> serde_json::Value {
         row.as_object_mut().unwrap().remove("question");
     }
     json!({"machineId":"fixture","studyId":STUDY,"source":SOURCE,"rows":rows,
-        "cursor":{"expected":expected,"next":trailer["nextCursor"]}})
+        "cursor":{"expected":expected,"next":trailer["nextCursor"],"revision":i64::from(expected.is_some())}})
 }
 
 async fn claim_refs(app: &Router, token: &str, claim: &str) -> (StatusCode, Vec<String>) {
@@ -113,6 +113,20 @@ async fn ares_snapshots_replace_rows_and_edges_and_fence_the_cursor() {
     let cursor_path = format!("/v1/ingest/ares/cursor?machineId=fixture&source={SOURCE}");
     let (_, state) = call(&app, &token, "GET", &cursor_path, None).await;
     assert_eq!(state["cursor"], json!(next));
+    assert_eq!(state["revision"], 1);
+    for field in ["expected", "next"] {
+        let mut malformed = bundle(SECOND, Some(&next));
+        malformed["cursor"][field] = json!("synthetic invalid cursor");
+        let (status, body) = call(&app, &token, "POST", "/v1/ingest/ares", Some(malformed)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_ares_cursor");
+        assert!(!body.to_string().contains("synthetic invalid cursor"));
+    }
+    let mut foreign = bundle(SECOND, None);
+    foreign["source"] = json!(format!("ares-dir:{}", "a".repeat(64)));
+    let (status, body) = call(&app, &token, "POST", "/v1/ingest/ares", Some(foreign)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "ares_ownership_conflict");
     let (status, refs) = claim_refs(&app, &token, "cache-helps").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(

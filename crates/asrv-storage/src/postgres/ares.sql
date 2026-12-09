@@ -12,7 +12,9 @@ CREATE TABLE IF NOT EXISTS ares_links (
 CREATE TABLE IF NOT EXISTS ares_cursors (
     machine_id TEXT NOT NULL,
     source TEXT NOT NULL,
+    study_id TEXT NOT NULL UNIQUE,
     cursor TEXT NOT NULL,
+    revision BIGINT NOT NULL CHECK (revision > 0),
     updated_at BIGINT NOT NULL,
     PRIMARY KEY (machine_id, source)
 );

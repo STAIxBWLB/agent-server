@@ -20,6 +20,7 @@ pub struct AresCursorAdvance<'a> {
     pub source: &'a str,
     pub expected: Option<&'a str>,
     pub next: &'a str,
+    pub revision: i64,
 }
 
 pub struct AresSnapshot<'a> {
@@ -27,7 +28,7 @@ pub struct AresSnapshot<'a> {
     /// The raw study.json UUID.
     pub study_id: &'a str,
     pub rows: &'a [AresRow<'a>],
-    pub cursor: Option<AresCursorAdvance<'a>>,
+    pub cursor: AresCursorAdvance<'a>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -41,11 +42,15 @@ pub struct AresReport {
 pub enum AresConflict {
     /// The stored cursor is not the one this collector started from.
     Cursor,
+    Ownership,
 }
 
 impl std::fmt::Display for AresConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the stored ares cursor moved since this stream started")
+        f.write_str(match self {
+            Self::Cursor => "the stored ares snapshot changed since this stream started",
+            Self::Ownership => "the study or source is bound to a different collector",
+        })
     }
 }
 
@@ -59,6 +64,19 @@ pub fn valid_study_id(value: &str) -> bool {
             8 | 13 | 18 | 23 => *b == b'-',
             _ => b.is_ascii_digit() || (b'a'..=b'f').contains(b),
         })
+}
+
+pub fn valid_ares_cursor(value: &str) -> bool {
+    let Some((count, hash)) = value.strip_prefix("v1:").and_then(|v| v.split_once(':')) else {
+        return false;
+    };
+    !count.is_empty()
+        && count.bytes().all(|b| b.is_ascii_digit())
+        && count.parse::<u64>().is_ok()
+        && hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub(crate) fn validate(batch: &AresSnapshot<'_>) -> crate::Result<()> {
@@ -81,12 +99,9 @@ pub(crate) fn validate(batch: &AresSnapshot<'_>) -> crate::Result<()> {
             ) && text(r.row_key)
                 && sha(r.content_sha256)
         })
-        && batch.cursor.as_ref().is_none_or(|c| {
-            !c.source.is_empty()
-                && !c.next.is_empty()
-                && c.next.len() <= 4096
-                && c.expected.is_none_or(|e| !e.is_empty())
-        });
+        && !batch.cursor.source.is_empty()
+        && valid_ares_cursor(batch.cursor.next)
+        && batch.cursor.expected.is_none_or(valid_ares_cursor);
     if ok {
         Ok(())
     } else {
