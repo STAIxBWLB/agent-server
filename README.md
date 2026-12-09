@@ -2,7 +2,7 @@
 
 Optional container-first central archive, hybrid vector recall, asynchronous enrichment, and cross-project insight server for the agent tool family (`ahub`, `amem`, `vmem`, `acon`, `ares`, `adec`, `arev`), built as a Rust workspace whose core indexing crate (`crates/asrv-index`) can support local shared indexing.
 
-Status: `0.3.0` ships screened amem and vmem ingest, hybrid search with CJK lexical matching, lineage, reviewed vmem export, server-side amem hygiene proposals, MCP and Agent Console integration, controls for indexed data, credentials and backups, one owning machine per vault, and an optional PostgreSQL backend with verified migration from SQLite. The plan of record and delivery phases live in issue #1.
+Status: `0.4.0` ships screened amem and vmem ingest, agent-review, agent-decide and agent-research collectors, capture session distillation, hybrid search with CJK lexical matching, lineage, reviewed amem and vmem export, server-side amem hygiene proposals, MCP and Agent Console integration, a separable background worker with dead-letter and usage APIs, controls for indexed data, credentials and backups, one owning machine per vault and per study, and an optional PostgreSQL backend with verified migration from SQLite. The plan of record and delivery phases live in issue #1.
 
 ## Install and release
 
@@ -179,7 +179,7 @@ Start only `asrv-pg` and check health, status and representative queries. Preser
 - `asrv proposals ack` records the result of reviewing or applying a proposal. `asrv proposals ack --stale-all --target vmem --scope VAULT` acknowledges stale proposals in one vault. Use `--target amem --scope PROJECT` for a project. Pending proposals exclude stale or 30-day-old drafts. A link target edit preserves the proposal while the source revision and target existence still match. Applied and rejected proposals suppress the same kind and payload in their scope across source revisions.
 - `asrv proposals export` exports pending amem or vmem proposals for local review.
 - `asrv proposals list` lists a page of model-derived proposals.
-- `asrv push` screens and uploads curated amem entries, agent-review records, agent-decide shadow rows and changed vmem notes.
+- `asrv push` screens and uploads curated amem entries, finished capture sessions, agent-review records, agent-decide shadow rows, agent-research study snapshots and changed vmem notes.
 - `asrv rescreen` re-screens stored rows and activates the current server policy.
 - `asrv mcp` serves MCP over stdio.
 - `asrv manifest` prints the JSON tool manifest.

@@ -1,5 +1,5 @@
 x-asrv: &asrv
-  image: ${ASRV_IMAGE:-ghcr.io/staixbwlb/agent-server:0.3.0}
+  image: ${ASRV_IMAGE:-ghcr.io/staixbwlb/agent-server:0.4.0}
   build: .
   user: "${ASRV_UID:-1000}:${ASRV_GID:-1000}"
   command: [serve, --host, 0.0.0.0, --data-dir, /data, --token-file, /run/secrets/asrv_token]
