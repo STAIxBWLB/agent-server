@@ -23,6 +23,8 @@ mod setup;
 #[cfg(feature = "postgres")]
 #[path = "cmd/storage_migrate.rs"]
 mod storage_migrate;
+#[path = "cmd/study.rs"]
+mod study;
 #[path = "cmd/vault.rs"]
 mod vault;
 #[path = "cmd/vmem_sync.rs"]
@@ -129,6 +131,7 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
         Command::Search(command) => search::run(cli, command).await,
         #[cfg(feature = "postgres")]
         Command::Storage { command } => storage_migrate::run(cli, command).await,
+        Command::Study { command } => study::run(cli, command).await,
         Command::Vault { command } => vault::run(cli, command).await,
         Command::VmemSync(command) => vmem_sync::run(command).await,
         Command::Index { command, data_dir } => index_admin::run(cli, command, data_dir).await,

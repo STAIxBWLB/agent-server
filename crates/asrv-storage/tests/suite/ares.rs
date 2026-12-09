@@ -178,4 +178,48 @@ pub fn ares_snapshots_replace_the_study_and_fence_the_cursor(factory: Factory) {
         .ingest_ares(&snapshot(&second[1..], Some(CURSOR_B), CURSOR_B, 2), 13)
         .unwrap_err();
     assert!(failure.downcast_ref::<asrv_storage::IndexError>().is_some());
+    let transfer = storage.take_over_study(STUDY, "m2", 20).unwrap();
+    assert_eq!(transfer.previous_machine_id, "m1");
+    assert_eq!(transfer.machine_id, "m2");
+    assert_eq!(transfer.changed_at, 20);
+    assert_eq!(storage.ares_cursor("m1", SOURCE).unwrap(), None);
+    assert_eq!(storage.ares_pending_revision(STUDY, "m1").unwrap(), None);
+    assert_eq!(storage.ares_pending_revision(STUDY, "m2").unwrap(), Some(4));
+    assert_eq!(storage.ares_rows(STUDY).unwrap(), rows);
+    assert_eq!(read_lineage(), lineage);
+
+    for (machine, revision, expected) in [
+        ("m1", 3, AresConflict::Ownership),
+        ("m3", 4, AresConflict::Ownership),
+        ("m2", 0, AresConflict::Cursor),
+    ] {
+        let mut upload = snapshot(&first, None, CURSOR_A, revision);
+        upload.machine_id = machine;
+        assert_eq!(
+            storage.ingest_ares(&upload, 21).unwrap_err().downcast_ref(),
+            Some(&expected)
+        );
+        assert_eq!(storage.ares_rows(STUDY).unwrap(), rows);
+    }
+
+    let mut upload = snapshot(&first, None, CURSOR_A, 4);
+    upload.machine_id = "m2";
+    upload.cursor.source = "new-source";
+    storage.ingest_ares(&upload, 22).unwrap();
+    assert_eq!(
+        storage.ares_cursor("m2", "new-source").unwrap(),
+        Some((CURSOR_A.into(), 5))
+    );
+    assert_eq!(storage.ares_pending_revision(STUDY, "m2").unwrap(), None);
+    assert!(
+        storage
+            .ares_rows(STUDY)
+            .unwrap()
+            .iter()
+            .all(|r| r.machine_id == "m2")
+    );
+    assert_eq!(
+        storage.ingest_ares(&upload, 23).unwrap_err().downcast_ref(),
+        Some(&AresConflict::Cursor)
+    );
 }

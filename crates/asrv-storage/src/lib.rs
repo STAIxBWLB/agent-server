@@ -28,7 +28,7 @@ pub use adec::{
 };
 pub use ares::{
     AresConflict, AresCursorAdvance, AresReport, AresRow, AresSnapshot, AresStoredRow,
-    valid_ares_cursor, valid_study_id,
+    StudyTakeover, StudyUnclaimed, valid_ares_cursor, valid_study_id,
 };
 pub use arev::{ArevConflict, ArevCursorAdvance, ArevIngest, ArevResolution, ArevReview};
 pub use asrv_index::{
@@ -373,6 +373,8 @@ pub trait StorageBackend: Send + Sync {
     /// are deleted. Fails with `AresConflict` on a moved cursor.
     fn ingest_ares(&self, batch: &AresSnapshot<'_>, now: i64) -> Result<AresReport>;
     /// The upstream cursor last stored for `(machine_id, source)`.
+    fn take_over_study(&self, study_id: &str, machine_id: &str, now: i64) -> Result<StudyTakeover>;
+    fn ares_pending_revision(&self, study_id: &str, machine_id: &str) -> Result<Option<i64>>;
     fn ares_cursor(&self, machine_id: &str, source: &str) -> Result<Option<(String, i64)>>;
     /// The stored rows of one study, ordered by type and key.
     fn ares_rows(&self, study_id: &str) -> Result<Vec<AresStoredRow>>;

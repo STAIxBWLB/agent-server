@@ -2238,7 +2238,20 @@ done
             request.read_exact(&mut bytes).unwrap();
             let reply = if target.starts_with("/v1/ingest/ares/cursor") {
                 let current = server_cursor.lock().unwrap();
-                json!({"cursor":current.0,"revision":current.1})
+                let revision = if current.0.is_none() && !target.contains("studyId=") {
+                    0
+                } else {
+                    current.1
+                };
+                json!({"cursor":current.0,"revision":revision})
+            } else if target == "/v1/studies/takeover" {
+                let input: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    input,
+                    json!({"studyId":"fd755a3f-7f3a-4617-bf88-4cef7affdec6","machineId":"fixture"})
+                );
+                *server_cursor.lock().unwrap() = (None, 4);
+                json!({"studyId":input["studyId"],"previousMachineId":"former","machineId":"fixture","changedAt":10})
             } else {
                 let input: Value = serde_json::from_slice(&bytes).unwrap();
                 if let Some(cursor) = input.get("cursor") {
@@ -2360,6 +2373,33 @@ done
     assert!(!stderr.contains("synthetic invalid cursor"));
     assert!(received.try_recv().is_err());
     assert_eq!(stored.lock().unwrap().1, 3);
+
+    let transfer = Command::new(env!("CARGO_BIN_EXE_asrv"))
+        .env_clear()
+        .env("ASRV_HOME", data.path())
+        .args([
+            "study",
+            "takeover",
+            "--study",
+            "fd755a3f-7f3a-4617-bf88-4cef7affdec6",
+            "--machine",
+            "fixture",
+            "--endpoint",
+            &endpoint,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(transfer.status.success(), "{:?}", transfer.stderr);
+    let audit: Value = serde_json::from_slice(&transfer.stdout).unwrap();
+    assert_eq!(audit["previousMachineId"], "former");
+    fs::write(fake.path().join("stream-start"), full).unwrap();
+    let output = push(&[]);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let upload = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(upload["cursor"]["expected"], Value::Null);
+    assert_eq!(upload["cursor"]["revision"], 4);
+    assert_eq!(upload["rows"].as_array().unwrap().len(), 4);
 
     // Only the pinned release is accepted, and only the read-only stream is run.
     fs::write(fake.path().join("manifest"), r#"{"version":"0.9.0"}"#).unwrap();

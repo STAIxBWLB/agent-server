@@ -126,6 +126,7 @@ pub struct AresCounts {
 pub(crate) struct AresCursorQuery {
     machine_id: String,
     source: String,
+    study_id: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -370,7 +371,7 @@ pub(crate) async fn ingest_ares(
                 StatusCode::CONFLICT,
                 "ares_ownership_conflict",
                 "the study belongs to a different collector or the source is bound to another study",
-                "Push from the owning collector. For ownership transfer, use asrv study takeover when available.",
+                "Push from the owning collector. Ask the owner to run asrv study takeover --study UUID --machine NEW to transfer ownership.",
             ),
             None if failure.downcast_ref::<asrv_index::IndexError>().is_some() => {
                 error(StatusCode::BAD_REQUEST, "invalid_ares_bundle")
@@ -386,23 +387,113 @@ pub(crate) async fn ares_cursor(
     Extension(identity): Extension<Authenticated>,
     Query(query): Query<AresCursorQuery>,
 ) -> Response {
-    if !valid_id(&query.machine_id) || !valid_ares_source(&query.source) {
+    if !valid_id(&query.machine_id)
+        || !valid_ares_source(&query.source)
+        || query
+            .study_id
+            .as_deref()
+            .is_some_and(|id| !valid_study_id(id))
+    {
         return error(StatusCode::BAD_REQUEST, "invalid_cursor_scope");
     }
     if !identity.can_write_machine(&query.machine_id) {
         return machine_forbidden();
     }
-    let response = tokio::task::spawn_blocking(move || {
-        state.storage.ares_cursor(&query.machine_id, &query.source)
+    let response = tokio::task::spawn_blocking(move || -> asrv_storage::Result<_> {
+        if let Some(study_id) = query.study_id {
+            // This lookup only describes a pending transfer for the named study.
+            let revision = state
+                .storage
+                .ares_pending_revision(&study_id, &query.machine_id)?;
+            return Ok(AresCursorState {
+                cursor: None,
+                revision: revision.unwrap_or(0),
+            });
+        }
+        Ok(
+            match state
+                .storage
+                .ares_cursor(&query.machine_id, &query.source)?
+            {
+                Some((cursor, revision)) => AresCursorState {
+                    cursor: Some(cursor),
+                    revision,
+                },
+                None => AresCursorState::default(),
+            },
+        )
     })
     .await;
     match response {
-        Ok(Ok(Some((cursor, revision)))) => Json(AresCursorState {
-            cursor: Some(cursor),
-            revision,
-        })
-        .into_response(),
-        Ok(Ok(None)) => Json(AresCursorState::default()).into_response(),
-        _ => error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
+        Ok(Ok(state)) => Json(state).into_response(),
+        Ok(Err(_)) | Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StudyTakeoverRequest {
+    pub study_id: String,
+    pub machine_id: String,
+}
+
+pub(crate) async fn take_over_study(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Authenticated>,
+    request: Result<Json<StudyTakeoverRequest>, JsonRejection>,
+) -> Response {
+    use crate::vault::json_error;
+
+    if identity != Authenticated::Owner {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Study takeover requires an owner bearer credential.",
+            "Supply the owner bearer token to asrv study takeover.",
+        );
+    }
+    let request = match request {
+        Ok(Json(request)) if valid_study_id(&request.study_id) && valid_id(&request.machine_id) => {
+            request
+        }
+        _ => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_study_takeover",
+                "A valid study UUID and machine ID are required.",
+                "Supply the study UUID to --study and the destination machine ID to --machine.",
+            );
+        }
+    };
+    let unavailable = || {
+        json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "Study ownership could not be changed.",
+            "Check server storage health and retry the takeover.",
+        )
+    };
+    let Ok(policy) = state.write_screen_policy().await else {
+        return unavailable();
+    };
+    if !super::screen_envelope(&[&request.study_id, &request.machine_id], &policy) {
+        return super::envelope_refusal();
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let _policy = policy;
+        state
+            .storage
+            .take_over_study(&request.study_id, &request.machine_id, unix_seconds()?)
+    })
+    .await;
+    match result {
+        Ok(Ok(audit)) => Json(audit).into_response(),
+        Ok(Err(error)) if error.is::<asrv_storage::StudyUnclaimed>() => json_error(
+            StatusCode::NOT_FOUND,
+            "study_unclaimed",
+            "The study has no ownership record.",
+            "Push a full snapshot from the intended machine to establish ownership.",
+        ),
+        _ => unavailable(),
     }
 }

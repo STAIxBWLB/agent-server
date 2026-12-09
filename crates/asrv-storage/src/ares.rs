@@ -165,3 +165,23 @@ pub(crate) fn lineage_edges<'a>(
     })
     .collect()
 }
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudyTakeover {
+    pub study_id: String,
+    pub previous_machine_id: String,
+    pub machine_id: String,
+    pub changed_at: i64,
+}
+
+#[derive(Debug)]
+pub struct StudyUnclaimed;
+
+impl std::fmt::Display for StudyUnclaimed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the study has no ownership record")
+    }
+}
+
+impl std::error::Error for StudyUnclaimed {}

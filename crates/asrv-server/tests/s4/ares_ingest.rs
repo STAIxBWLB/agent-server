@@ -275,3 +275,76 @@ async fn ares_refuses_screened_envelope_before_writing() {
         assert!(storage.ares_rows(STUDY).unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn study_takeover_requires_owner_and_fences_the_previous_collector() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, owner, storage) = app(dir.path());
+    let key = |machine| {
+        crate::rotate_token(dir.path(), machine, Some(machine), None)
+            .unwrap()
+            .token
+            .unwrap()
+    };
+    let former = key("fixture");
+    let next = key("destination");
+    let request = json!({"studyId": STUDY, "machineId": "destination"});
+    let takeover = "/v1/studies/takeover";
+    let ingest = "/v1/ingest/ares";
+
+    assert_eq!(
+        call(&app, &former, "POST", ingest, Some(bundle(FULL, None)))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, refusal) = call(&app, &former, "POST", takeover, Some(request.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(refusal["error"], "owner_required");
+    assert!(storage.ares_cursor("fixture", SOURCE).unwrap().is_some());
+
+    let (status, audit) = call(&app, &owner, "POST", takeover, Some(request)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(audit["previousMachineId"], "fixture");
+    assert_eq!(audit["machineId"], "destination");
+    assert!(audit["changedAt"].as_i64().unwrap() > 0);
+    assert!(storage.ares_cursor("fixture", SOURCE).unwrap().is_none());
+    assert_eq!(
+        call(&app, &former, "POST", ingest, Some(bundle(FULL, None)))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+
+    let query =
+        format!("/v1/ingest/ares/cursor?machineId=destination&source={SOURCE}&studyId={STUDY}");
+    assert_eq!(
+        call(&app, &former, "GET", &query, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, pending) = call(&app, &next, "GET", &query, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pending, json!({"cursor": null, "revision": 2}));
+    let mut replacement = bundle(SECOND, None);
+    replacement["machineId"] = json!("destination");
+    replacement["cursor"]["revision"] = pending["revision"].clone();
+    assert_eq!(
+        call(&app, &next, "POST", ingest, Some(replacement)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        storage
+            .ares_cursor("destination", SOURCE)
+            .unwrap()
+            .unwrap()
+            .1,
+        3
+    );
+    assert!(
+        storage
+            .ares_rows(STUDY)
+            .unwrap()
+            .iter()
+            .all(|row| row.machine_id == "destination")
+    );
+}

@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    AresConflict, AresReport, AresSnapshot, AresStoredRow, Result,
+    AresConflict, AresReport, AresSnapshot, AresStoredRow, Result, StudyTakeover, StudyUnclaimed,
     ares::{flag, lineage_edges, validate},
 };
 
@@ -25,6 +25,21 @@ CREATE TABLE ares_cursors (
     revision INTEGER NOT NULL CHECK (revision > 0),
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (machine_id, source)
+) STRICT;
+";
+
+pub(super) const TAKEOVER_SCHEMA: &str = "CREATE TABLE ares_pending_owners (
+    study_id TEXT PRIMARY KEY NOT NULL,
+    machine_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0)
+) STRICT;
+CREATE TABLE ares_takeovers (
+    study_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    previous_machine_id TEXT NOT NULL,
+    machine_id TEXT NOT NULL,
+    changed_at INTEGER NOT NULL,
+    PRIMARY KEY (study_id, revision)
 ) STRICT;
 ";
 
@@ -52,6 +67,13 @@ pub(super) fn ingest(
             },
         )
         .optional()?;
+    let pending = pending_owner(&tx, batch.study_id)?;
+    if pending
+        .as_ref()
+        .is_some_and(|(machine, _)| machine != batch.machine_id)
+    {
+        return Err(AresConflict::Ownership.into());
+    }
     match stored {
         Some((study, machine, source, _, _))
             if study != batch.study_id
@@ -62,7 +84,8 @@ pub(super) fn ingest(
         }
         Some((_, _, _, cursor, revision))
             if Some(cursor.as_str()) == advance.expected && revision == advance.revision => {}
-        None if advance.expected.is_none() && advance.revision == 0 => {}
+        None if advance.expected.is_none()
+            && advance.revision == pending.as_ref().map_or(0, |(_, revision)| *revision) => {}
         _ => return Err(AresConflict::Cursor.into()),
     }
     let revision = advance
@@ -86,6 +109,12 @@ pub(super) fn ingest(
     )?;
     if written != 1 {
         return Err(AresConflict::Ownership.into());
+    }
+    if pending.is_some() {
+        tx.execute(
+            "DELETE FROM ares_pending_owners WHERE study_id=?1",
+            [batch.study_id],
+        )?;
     }
     let previous = rows(&tx, batch.study_id)?;
     let mut prior = std::collections::HashMap::new();
@@ -200,4 +229,62 @@ pub(super) fn rows(db: &Connection, study_id: &str) -> Result<Vec<AresStoredRow>
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn takeover(
+    db: &mut Connection,
+    study_id: &str,
+    machine_id: &str,
+    now: i64,
+) -> Result<StudyTakeover> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let bound: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT machine_id, revision FROM ares_cursors WHERE study_id=?1",
+            [study_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (previous_machine_id, revision) = match bound {
+        Some(owner) => owner,
+        None => pending_owner(&tx, study_id)?.ok_or(StudyUnclaimed)?,
+    };
+    let revision = revision.checked_add(1).ok_or(AresConflict::Cursor)?;
+    tx.execute(
+        "DELETE FROM ares_cursors WHERE study_id=?1",
+        params![study_id],
+    )?;
+    tx.execute("INSERT INTO ares_pending_owners VALUES (?1,?2,?3)
+         ON CONFLICT(study_id) DO UPDATE SET machine_id=excluded.machine_id, revision=excluded.revision", params![study_id, machine_id, revision])?;
+    tx.execute(
+        "INSERT INTO ares_takeovers VALUES (?1,?2,?3,?4,?5)",
+        params![study_id, revision, previous_machine_id, machine_id, now],
+    )?;
+    tx.commit()?;
+    Ok(StudyTakeover {
+        study_id: study_id.into(),
+        previous_machine_id,
+        machine_id: machine_id.into(),
+        changed_at: now,
+    })
+}
+
+pub(super) fn pending_revision(
+    db: &Connection,
+    study_id: &str,
+    machine_id: &str,
+) -> Result<Option<i64>> {
+    Ok(pending_owner(db, study_id)?
+        .filter(|(owner, _)| owner == machine_id)
+        .map(|(_, revision)| revision))
+}
+
+fn pending_owner(db: &Connection, study_id: &str) -> Result<Option<(String, i64)>> {
+    Ok(db
+        .query_row(
+            "SELECT machine_id, revision FROM ares_pending_owners WHERE study_id=?1",
+            [study_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
 }

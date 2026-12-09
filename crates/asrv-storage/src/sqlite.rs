@@ -88,6 +88,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     adec::SCHEMA,
     include_str!("sqlite/capture_proposals.sql"),
     ares::SCHEMA,
+    ares::TAKEOVER_SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -804,6 +805,19 @@ impl StorageBackend for SqliteStorageBackend {
 
     fn ingest_ares(&self, batch: &crate::AresSnapshot<'_>, now: i64) -> Result<crate::AresReport> {
         ares::ingest(&mut *self.lock()?, batch, now)
+    }
+
+    fn take_over_study(
+        &self,
+        study_id: &str,
+        machine_id: &str,
+        now: i64,
+    ) -> Result<crate::StudyTakeover> {
+        ares::takeover(&mut *self.lock()?, study_id, machine_id, now)
+    }
+
+    fn ares_pending_revision(&self, study_id: &str, machine_id: &str) -> Result<Option<i64>> {
+        ares::pending_revision(&*self.lock()?, study_id, machine_id)
     }
 
     fn ares_cursor(&self, machine_id: &str, source: &str) -> Result<Option<(String, i64)>> {

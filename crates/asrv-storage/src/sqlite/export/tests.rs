@@ -515,8 +515,8 @@ fn migrates_schema_13_without_inventing_a_ledger_timestamp() {
 }
 
 #[test]
-fn projects_capture_at_schema_19_and_ares_at_schema_20() {
-    for schema in [19, 20] {
+fn projects_capture_ares_and_takeover_at_their_schema_versions() {
+    for schema in [19, 20, 21] {
         let data = tempfile::tempdir().unwrap();
         let path = data.path().join("server.db");
         asrv_index::open_with_migrations(&path, &crate::sqlite::MIGRATIONS[..schema]).unwrap();
@@ -528,7 +528,10 @@ fn projects_capture_at_schema_19_and_ares_at_schema_20() {
                 assert!(includes(table), "schema {schema}: missing {table}");
             }
             for table in ["ares_links", "ares_cursors"] {
-                assert_eq!(includes(table), schema == 20, "schema {schema}: {table}");
+                assert_eq!(includes(table), schema >= 20, "schema {schema}: {table}");
+            }
+            for table in ["ares_pending_owners", "ares_takeovers"] {
+                assert_eq!(includes(table), schema >= 21, "schema {schema}: {table}");
             }
             Ok(())
         })

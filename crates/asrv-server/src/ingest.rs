@@ -32,10 +32,10 @@ pub use adec::{
 pub(crate) use adec::{adec_cursor, ingest_adec};
 pub use ares::{
     ARES_STREAM_SCHEMA, AresAttemptRow, AresBundle, AresClaimRow, AresCounts, AresCursor,
-    AresCursorState, AresEdgeRow, AresReferenceRow, AresStreamRow, AresStudyRow, screen_ares,
-    valid_ares_source,
+    AresCursorState, AresEdgeRow, AresReferenceRow, AresStreamRow, AresStudyRow,
+    StudyTakeoverRequest, screen_ares, valid_ares_source,
 };
-pub(crate) use ares::{ares_cursor, ingest_ares};
+pub(crate) use ares::{ares_cursor, ingest_ares, take_over_study};
 pub use arev::{
     AREV_EXPORT_SCHEMA, ArevBundle, ArevCursor, ArevCursorState, ArevFinding, ArevRecordRow,
     ArevResolveRow, ArevReviewer, ArevRow, arev_edges, arev_source, screen_arev,
