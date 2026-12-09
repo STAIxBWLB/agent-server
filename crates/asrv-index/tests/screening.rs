@@ -3,7 +3,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 const MANIFEST: &[u8] = include_bytes!("fixtures/screening-v1/manifest.json");
-const MANIFEST_SHA: &str = "849a9a4bde667ff0311f0ac55c0d969b39b23e843bfae7842742d304c26f170c";
+const MANIFEST_SHA: &str = "68c3effe3182f8872c169c32f356275fc6a5248d15f418a4c18e826a1439ca47";
 const FIXTURES: [(&str, &[u8]); 3] = [
     (
         "secrets.json",
@@ -159,14 +159,16 @@ fn published_deny_paths_match_public_policy_expectations() {
         Deny,             // 25
         Accept,           // 26
         Deny,             // 27
-        DenyAfterFolding, // 28
-        InvalidPolicy,    // 29
-        Accept,           // 30
-        DenyAfterFolding, // 31
-        DenyAfterFolding, // 32
+        Accept,           // 28
+        Deny,             // 29
+        DenyAfterFolding, // 30
+        InvalidPolicy,    // 31
+        Accept,           // 32
         DenyAfterFolding, // 33
+        DenyAfterFolding, // 34
+        DenyAfterFolding, // 35
     ];
-    assert_eq!(cases.len(), 33);
+    assert_eq!(cases.len(), 35);
     assert_eq!(cases.len(), expected.len());
     for (offset, (case, verdict)) in cases.iter().zip(expected).enumerate() {
         let index = offset + 1;
