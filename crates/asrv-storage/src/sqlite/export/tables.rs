@@ -108,6 +108,8 @@ pub(crate) const PROJECTIONS: &[Projection] = &[
     table!("adec_cursors","machine_id,source,cursor,updated_at","SELECT machine_id,source,cursor,updated_at FROM adec_cursors"),
     table!("ares_links","study_id,row_type,row_key,machine_id,private,content_sha256,row,ingested_at",
         "SELECT study_id,row_type,row_key,machine_id,private,content_sha256,row,ingested_at FROM ares_links"),
+    table!("ares_pending_owners","study_id,machine_id,revision","SELECT study_id,machine_id,revision FROM ares_pending_owners"),
+    table!("ares_takeovers","study_id,revision,previous_machine_id,machine_id,changed_at","SELECT study_id,revision,previous_machine_id,machine_id,changed_at FROM ares_takeovers"),
     table!("ares_cursors","machine_id,source,study_id,cursor,revision,updated_at","SELECT machine_id,source,study_id,cursor,revision,updated_at FROM ares_cursors"),
 ];
 
@@ -144,6 +146,8 @@ pub(super) const SOURCE_TABLES: &[&str] = &[
     "adec_shadow_rows",
     "adec_cursors",
     "ares_links",
+    "ares_pending_owners",
+    "ares_takeovers",
     "ares_cursors",
     "index_sequence",
     "sqlite_sequence",

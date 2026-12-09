@@ -45,6 +45,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("postgres/adec.sql"),
     include_str!("postgres/capture_proposals.sql"),
     include_str!("postgres/ares.sql"),
+    include_str!("postgres/ares_takeover.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -724,6 +725,14 @@ impl StorageBackend for PostgresStorageBackend {
 
     fn ingest_ares(&self, batch: &crate::AresSnapshot<'_>, now: i64) -> Result<crate::AresReport> {
         self.write(|tx| ares::ingest(tx, batch, now))
+    }
+
+    fn take_over_study(&self, study_id: &str, machine_id: &str, now: i64) -> Result<StudyTakeover> {
+        self.write(|tx| ares::takeover(tx, study_id, machine_id, now))
+    }
+
+    fn ares_pending_revision(&self, study_id: &str, machine_id: &str) -> Result<Option<i64>> {
+        ares::pending_revision(&mut *self.client()?, study_id, machine_id)
     }
 
     fn ares_cursor(&self, machine_id: &str, source: &str) -> Result<Option<(String, i64)>> {

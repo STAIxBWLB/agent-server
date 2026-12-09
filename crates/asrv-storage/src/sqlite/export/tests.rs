@@ -262,30 +262,39 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
             110,
         )
         .unwrap();
-    storage
-        .ingest_ares(
-            &crate::AresSnapshot {
-                machine_id: "fixture",
-                study_id: "fd755a3f-7f3a-4617-bf88-4cef7affdec6",
-                rows: &[crate::AresRow {
-                    row_type: "study",
-                    row_key: "fd755a3f-7f3a-4617-bf88-4cef7affdec6",
-                    private: false,
-                    content_sha256: HASH,
-                    row: "{}",
-                }],
-                cursor: crate::AresCursorAdvance {
-                    source: "ares-dir:fixture",
-                    expected: None,
-                    next: concat!(
-                        "v1:1:",
-                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                    ),
-                    revision: 0,
+    let transferred_study = "33333333-3333-4333-8333-333333333333";
+    for (study_id, source) in [
+        ("fd755a3f-7f3a-4617-bf88-4cef7affdec6", "ares-dir:fixture"),
+        (transferred_study, "ares-dir:transfer"),
+    ] {
+        storage
+            .ingest_ares(
+                &crate::AresSnapshot {
+                    machine_id: "fixture",
+                    study_id,
+                    rows: &[crate::AresRow {
+                        row_type: "study",
+                        row_key: study_id,
+                        private: false,
+                        content_sha256: HASH,
+                        row: "{}",
+                    }],
+                    cursor: crate::AresCursorAdvance {
+                        source,
+                        expected: None,
+                        next: concat!(
+                            "v1:1:",
+                            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        ),
+                        revision: 0,
+                    },
                 },
-            },
-            111,
-        )
+                111,
+            )
+            .unwrap();
+    }
+    storage
+        .take_over_study(transferred_study, "other", 112)
         .unwrap();
     storage
 }
@@ -515,8 +524,8 @@ fn migrates_schema_13_without_inventing_a_ledger_timestamp() {
 }
 
 #[test]
-fn projects_capture_at_schema_19_and_ares_at_schema_20() {
-    for schema in [19, 20] {
+fn projects_capture_ares_and_takeover_at_their_schema_versions() {
+    for schema in [19, 20, 21] {
         let data = tempfile::tempdir().unwrap();
         let path = data.path().join("server.db");
         asrv_index::open_with_migrations(&path, &crate::sqlite::MIGRATIONS[..schema]).unwrap();
@@ -528,7 +537,10 @@ fn projects_capture_at_schema_19_and_ares_at_schema_20() {
                 assert!(includes(table), "schema {schema}: missing {table}");
             }
             for table in ["ares_links", "ares_cursors"] {
-                assert_eq!(includes(table), schema == 20, "schema {schema}: {table}");
+                assert_eq!(includes(table), schema >= 20, "schema {schema}: {table}");
+            }
+            for table in ["ares_pending_owners", "ares_takeovers"] {
+                assert_eq!(includes(table), schema >= 21, "schema {schema}: {table}");
             }
             Ok(())
         })

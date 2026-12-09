@@ -270,24 +270,61 @@ pub(super) async fn push(
     if let Some(cursor) = cursor.as_deref().filter(|_| !refresh) {
         args.extend(["--cursor", cursor]);
     }
-    let (study_id, rows, next_cursor) = match parse_stream(&read_command(&args, MAX_STREAM_BYTES)?)?
-    {
-        Stream::Unchanged => {
-            push.unchanged = true;
-            return Ok((push, Ok(())));
-        }
-        Stream::Gap(gap) => {
-            push.gap = Some(gap);
-            return Ok((push, Ok(())));
-        }
-        Stream::Snapshot {
-            study_id,
-            rows,
-            next_cursor,
-        } => (study_id, rows, next_cursor),
-    };
+    let (study_id, mut rows, mut next_cursor) =
+        match parse_stream(&read_command(&args, MAX_STREAM_BYTES)?)? {
+            Stream::Unchanged => {
+                push.unchanged = true;
+                return Ok((push, Ok(())));
+            }
+            Stream::Gap(gap) => {
+                push.gap = Some(gap);
+                return Ok((push, Ok(())));
+            }
+            Stream::Snapshot {
+                study_id,
+                rows,
+                next_cursor,
+            } => (study_id, rows, next_cursor),
+        };
     if !screen_envelope(&[&study_id], policy) {
         return Err(envelope_failure());
+    }
+    let mut revision = state.revision;
+    if let Some(client) = client
+        && cursor.is_none()
+    {
+        let mut url = client.url("/v1/ingest/ares/cursor")?;
+        url.query_pairs_mut()
+            .append_pair("machineId", machine)
+            .append_pair("source", &source)
+            .append_pair("studyId", &study_id);
+        let pending = match client.get::<AresCursorState>(url).await {
+            Ok(state) => state,
+            Err(error) => return Ok((push, Err(error))),
+        };
+        if pending.revision > 0 {
+            revision = pending.revision;
+            // Read the full snapshot after discovering the transfer revision.
+            match parse_stream(&read_command(&args, MAX_STREAM_BYTES)?)? {
+                Stream::Snapshot {
+                    study_id: current,
+                    rows: fresh,
+                    next_cursor: next,
+                } if current == study_id => {
+                    rows = fresh;
+                    next_cursor = next;
+                }
+                Stream::Gap(gap) => {
+                    push.gap = Some(gap);
+                    return Ok((push, Ok(())));
+                }
+                _ => {
+                    return Err(source_error(
+                        "the study changed while reading the full snapshot",
+                    ));
+                }
+            }
+        }
     }
     push.candidates = rows.len();
     if rows.len() > MAX_INGEST_ITEMS {
@@ -322,7 +359,7 @@ pub(super) async fn push(
             cursor: Some(AresCursor {
                 expected: cursor.clone(),
                 next: next_cursor.clone(),
-                revision: state.revision,
+                revision,
             }),
         };
         let body = serde_json::to_vec(&bundle)

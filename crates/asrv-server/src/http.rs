@@ -378,6 +378,10 @@ fn router(state: AppState) -> Router {
             post(crate::ingest::ingest_ares)
                 .layer(DefaultBodyLimit::max(crate::ingest::MAX_INGEST_BYTES)),
         )
+        .route(
+            "/v1/studies/takeover",
+            post(crate::ingest::take_over_study).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/v1/ingest/ares/cursor", get(crate::ingest::ares_cursor))
         .route("/v1/jobs", get(crate::jobs_routes::list))
         .route("/v1/jobs/{id}/retry", post(crate::jobs_routes::retry))

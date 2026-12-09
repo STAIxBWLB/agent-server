@@ -101,6 +101,11 @@ pub enum Command {
     },
     /// Push screened amem entries and vmem snapshots.
     Push(crate::push::PushCommand),
+    /// Administer ares study ownership.
+    Study {
+        #[command(subcommand)]
+        command: crate::study::StudyCommand,
+    },
     /// Administer vmem vault ownership.
     Vault {
         #[command(subcommand)]

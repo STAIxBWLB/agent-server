@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use ::postgres::{GenericClient, Transaction};
 
 use crate::{
-    AresConflict, AresReport, AresSnapshot, AresStoredRow, Result,
+    AresConflict, AresReport, AresSnapshot, AresStoredRow, Result, StudyTakeover, StudyUnclaimed,
     ares::{flag, lineage_edges, validate},
 };
 
@@ -13,11 +13,7 @@ pub(super) fn ingest(
     now: i64,
 ) -> Result<AresReport> {
     validate(batch)?;
-    // Serialize snapshots of one study so the replace below sees a stable set.
-    tx.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        &[&format!("ares:{}", batch.study_id)],
-    )?;
+    lock_study(tx, batch.study_id)?;
     let advance = &batch.cursor;
     let stored: Option<(String, String, String, String, i64)> = tx
         .query_opt(
@@ -26,6 +22,13 @@ pub(super) fn ingest(
             &[&batch.study_id, &batch.machine_id, &advance.source],
         )?
         .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)));
+    let pending = pending_owner(tx, batch.study_id)?;
+    if pending
+        .as_ref()
+        .is_some_and(|(machine, _)| machine != batch.machine_id)
+    {
+        return Err(AresConflict::Ownership.into());
+    }
     match stored {
         Some((study, machine, source, _, _))
             if study != batch.study_id
@@ -36,7 +39,8 @@ pub(super) fn ingest(
         }
         Some((_, _, _, cursor, revision))
             if Some(cursor.as_str()) == advance.expected && revision == advance.revision => {}
-        None if advance.expected.is_none() && advance.revision == 0 => {}
+        None if advance.expected.is_none()
+            && advance.revision == pending.as_ref().map_or(0, |(_, revision)| *revision) => {}
         _ => return Err(AresConflict::Cursor.into()),
     }
     let revision = advance
@@ -60,6 +64,12 @@ pub(super) fn ingest(
     )?;
     if written != 1 {
         return Err(AresConflict::Ownership.into());
+    }
+    if pending.is_some() {
+        tx.execute(
+            "DELETE FROM ares_pending_owners WHERE study_id=$1",
+            &[&batch.study_id],
+        )?;
     }
     let previous = rows(tx, batch.study_id)?;
     let mut prior: HashMap<(String, String), (String, i64, String)> = tx
@@ -162,4 +172,72 @@ pub(super) fn rows(db: &mut impl GenericClient, study_id: &str) -> Result<Vec<Ar
             row: row.get(4),
         })
         .collect())
+}
+
+fn lock_study(tx: &mut Transaction<'_>, study_id: &str) -> Result<()> {
+    // Serialize snapshots of one study so the replace below sees a stable set.
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&format!("ares:{}", study_id)],
+    )?;
+    Ok(())
+}
+
+pub(super) fn takeover(
+    tx: &mut Transaction<'_>,
+    study_id: &str,
+    machine_id: &str,
+    now: i64,
+) -> Result<StudyTakeover> {
+    lock_study(tx, study_id)?;
+    let bound: Option<(String, i64)> = tx
+        .query_opt(
+            "SELECT machine_id, revision FROM ares_cursors WHERE study_id=$1",
+            &[&study_id],
+        )?
+        .map(|row| (row.get(0), row.get(1)));
+    let (previous_machine_id, revision) = match bound {
+        Some(owner) => owner,
+        None => pending_owner(tx, study_id)?.ok_or(StudyUnclaimed)?,
+    };
+    let revision = revision.checked_add(1).ok_or(AresConflict::Cursor)?;
+    tx.execute("DELETE FROM ares_cursors WHERE study_id=$1", &[&study_id])?;
+    tx.execute("INSERT INTO ares_pending_owners VALUES ($1,$2,$3)
+         ON CONFLICT(study_id) DO UPDATE SET machine_id=excluded.machine_id, revision=excluded.revision", &[&study_id, &machine_id, &revision])?;
+    tx.execute(
+        "INSERT INTO ares_takeovers VALUES ($1,$2,$3,$4,$5)",
+        &[
+            &study_id,
+            &revision,
+            &previous_machine_id,
+            &machine_id,
+            &now,
+        ],
+    )?;
+
+    Ok(StudyTakeover {
+        study_id: study_id.into(),
+        previous_machine_id,
+        machine_id: machine_id.into(),
+        changed_at: now,
+    })
+}
+
+pub(super) fn pending_revision(
+    db: &mut impl GenericClient,
+    study_id: &str,
+    machine_id: &str,
+) -> Result<Option<i64>> {
+    Ok(pending_owner(db, study_id)?
+        .filter(|(owner, _)| owner == machine_id)
+        .map(|(_, revision)| revision))
+}
+
+fn pending_owner(db: &mut impl GenericClient, study_id: &str) -> Result<Option<(String, i64)>> {
+    Ok(db
+        .query_opt(
+            "SELECT machine_id, revision FROM ares_pending_owners WHERE study_id=$1",
+            &[&study_id],
+        )?
+        .map(|row| (row.get(0), row.get(1))))
 }
