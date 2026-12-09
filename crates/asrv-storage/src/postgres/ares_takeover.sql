@@ -1,9 +1,9 @@
-CREATE TABLE ares_pending_owners (
+CREATE TABLE IF NOT EXISTS ares_pending_owners (
     study_id TEXT PRIMARY KEY NOT NULL,
     machine_id TEXT NOT NULL,
     revision BIGINT NOT NULL CHECK (revision > 0)
 );
-CREATE TABLE ares_takeovers (
+CREATE TABLE IF NOT EXISTS ares_takeovers (
     study_id TEXT NOT NULL,
     revision BIGINT NOT NULL CHECK (revision > 0),
     previous_machine_id TEXT NOT NULL,
