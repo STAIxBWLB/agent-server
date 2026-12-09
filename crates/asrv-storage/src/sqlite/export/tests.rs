@@ -468,20 +468,39 @@ fn source_update_rolls_back_target_copy() {
 
 #[test]
 fn migrates_schema_13_without_inventing_a_ledger_timestamp() {
+    let data = tempfile::tempdir().unwrap();
+    let source = data.path().join("server.db");
+    let fixture =
+        asrv_index::open_with_migrations(&source, &crate::sqlite::MIGRATIONS[..13]).unwrap();
+    fixture
+        .execute_batch(
+            "INSERT INTO jobs (id,dedupe_key,kind,state,available_at,max_attempts)
+             VALUES (1,'usage','fixture','completed',106,1);
+             INSERT INTO llm_usage_log
+                 (job_id,task_class,provider,model,prompt_tokens,completion_tokens,latency_ms,status)
+             VALUES (1,'distill_session','fixture','model-1',3,4,5,'generated');",
+        )
+        .unwrap();
+    drop(fixture);
+    export::with_snapshot(&source, |snapshot| {
+        let mut usage_rows = 0;
+        for projection in snapshot.projections() {
+            snapshot.read_rows(&projection, |cells| {
+                if projection.table.name == "llm_usage" {
+                    usage_rows += 1;
+                    assert!(matches!(cells.last(), Some(Cell::Null)));
+                }
+                Ok(())
+            })?;
+        }
+        assert_eq!(usage_rows, 1);
+        Ok(())
+    })
+    .unwrap();
+
     let Ok(url) = std::env::var("ASRV_TEST_PG_URL") else {
         return;
     };
-    let data = tempfile::tempdir().unwrap();
-    drop(seed(&data));
-    let source = data.path().join("server.db");
-    Connection::open(&source)
-        .unwrap()
-        .execute_batch(
-            "DROP INDEX llm_usage_provider_time;
-         ALTER TABLE llm_usage_log DROP COLUMN recorded_at;
-         PRAGMA user_version=13",
-        )
-        .unwrap();
     let schema = temp_schema(&data);
     let report = migrate_impl(&source, &url, None, &schema, MigrationMode::Confirm, || {}).unwrap();
     assert_eq!(report.source_schema, 13);
