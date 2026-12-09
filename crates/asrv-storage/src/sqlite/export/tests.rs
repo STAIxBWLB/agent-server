@@ -263,6 +263,31 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
         )
         .unwrap();
     storage
+        .ingest_ares(
+            &crate::AresSnapshot {
+                machine_id: "fixture",
+                study_id: "fd755a3f-7f3a-4617-bf88-4cef7affdec6",
+                rows: &[crate::AresRow {
+                    row_type: "study",
+                    row_key: "fd755a3f-7f3a-4617-bf88-4cef7affdec6",
+                    private: false,
+                    content_sha256: HASH,
+                    row: "{}",
+                }],
+                cursor: crate::AresCursorAdvance {
+                    source: "ares-dir:fixture",
+                    expected: None,
+                    next: concat!(
+                        "v1:1:",
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    ),
+                    revision: 0,
+                },
+            },
+            111,
+        )
+        .unwrap();
+    storage
 }
 
 fn item_for_machine<'a>(key: &'a ItemKey, machine_id: &'a str) -> IndexItem<'a> {
@@ -443,20 +468,39 @@ fn source_update_rolls_back_target_copy() {
 
 #[test]
 fn migrates_schema_13_without_inventing_a_ledger_timestamp() {
+    let data = tempfile::tempdir().unwrap();
+    let source = data.path().join("server.db");
+    let fixture =
+        asrv_index::open_with_migrations(&source, &crate::sqlite::MIGRATIONS[..13]).unwrap();
+    fixture
+        .execute_batch(
+            "INSERT INTO jobs (id,dedupe_key,kind,state,available_at,max_attempts)
+             VALUES (1,'usage','fixture','completed',106,1);
+             INSERT INTO llm_usage_log
+                 (job_id,task_class,provider,model,prompt_tokens,completion_tokens,latency_ms,status)
+             VALUES (1,'distill_session','fixture','model-1',3,4,5,'generated');",
+        )
+        .unwrap();
+    drop(fixture);
+    export::with_snapshot(&source, |snapshot| {
+        let mut usage_rows = 0;
+        for projection in snapshot.projections() {
+            snapshot.read_rows(&projection, |cells| {
+                if projection.table.name == "llm_usage" {
+                    usage_rows += 1;
+                    assert!(matches!(cells.last(), Some(Cell::Null)));
+                }
+                Ok(())
+            })?;
+        }
+        assert_eq!(usage_rows, 1);
+        Ok(())
+    })
+    .unwrap();
+
     let Ok(url) = std::env::var("ASRV_TEST_PG_URL") else {
         return;
     };
-    let data = tempfile::tempdir().unwrap();
-    drop(seed(&data));
-    let source = data.path().join("server.db");
-    Connection::open(&source)
-        .unwrap()
-        .execute_batch(
-            "DROP INDEX llm_usage_provider_time;
-         ALTER TABLE llm_usage_log DROP COLUMN recorded_at;
-         PRAGMA user_version=13",
-        )
-        .unwrap();
     let schema = temp_schema(&data);
     let report = migrate_impl(&source, &url, None, &schema, MigrationMode::Confirm, || {}).unwrap();
     assert_eq!(report.source_schema, 13);
@@ -472,4 +516,43 @@ fn migrates_schema_13_without_inventing_a_ledger_timestamp() {
     let original =
         Connection::open_with_flags(&source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     assert_eq!(asrv_index::schema_version(&original).unwrap(), 13);
+}
+
+#[test]
+fn projects_capture_at_schema_19_and_ares_at_schema_20() {
+    for schema in [19, 20] {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("server.db");
+        asrv_index::open_with_migrations(&path, &crate::sqlite::MIGRATIONS[..schema]).unwrap();
+
+        export::with_snapshot(&path, |snapshot| {
+            let projections = snapshot.projections();
+            let includes = |name| projections.iter().any(|p| p.table.name == name);
+            for table in ["distill_jobs", "capture_sources"] {
+                assert!(includes(table), "schema {schema}: missing {table}");
+            }
+            for table in ["ares_links", "ares_cursors"] {
+                assert_eq!(includes(table), schema == 20, "schema {schema}: {table}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn rejects_unreleased_ares_schema_19_on_open_and_export() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("server.db");
+    let mut migrations = crate::sqlite::MIGRATIONS[..18].to_vec();
+    migrations.push(crate::sqlite::ares::SCHEMA);
+    asrv_index::open_with_migrations(&path, &migrations).unwrap();
+
+    assert!(SqliteStorageBackend::open(data.path()).is_err());
+    assert!(matches!(
+        export::with_snapshot(&path, |_| Ok(())),
+        Err(MigrationError::UnknownTable)
+    ));
+    let source = Connection::open(&path).unwrap();
+    assert_eq!(asrv_index::schema_version(&source).unwrap(), 19);
 }

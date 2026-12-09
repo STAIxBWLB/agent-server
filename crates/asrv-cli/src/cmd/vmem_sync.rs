@@ -83,8 +83,10 @@ fn intake_page(vault: &str, page: DeltaResponse) -> Result<Value, Failure> {
             return Err(invalid());
         }
         let vector: Vec<_> = bytes
-            .chunks_exact(4)
-            .map(|chunk| f32::from_le_bytes(chunk.try_into().expect("four bytes")))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
             .collect();
         if !vector.iter().all(|entry| entry.is_finite()) || vector.iter().all(|entry| *entry == 0.0)
         {

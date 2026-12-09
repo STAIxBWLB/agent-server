@@ -85,12 +85,18 @@ END;
 ";
 
 pub(super) fn upsert(db: &mut Connection, edge: &LineageEdge) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    upsert_in(&tx, edge)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn upsert_in(tx: &Connection, edge: &LineageEdge) -> Result<()> {
     for node in [&edge.from, &edge.to] {
         if !node.valid() {
             return Err("invalid lineage endpoint".into());
         }
     }
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for node in [&edge.from, &edge.to] {
         tx.execute(
             "INSERT OR IGNORE INTO lineage_nodes(ref, scope) VALUES (?1, ?2)",
@@ -108,7 +114,6 @@ pub(super) fn upsert(db: &mut Connection, edge: &LineageEdge) -> Result<()> {
             edge.to.scope.key()
         ],
     )?;
-    tx.commit()?;
     Ok(())
 }
 

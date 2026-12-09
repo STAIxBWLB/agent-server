@@ -5,6 +5,8 @@ mod capture;
 
 #[path = "push/amem.rs"]
 pub(super) mod amem;
+#[path = "push/ares.rs"]
+mod ares;
 #[path = "push/arev.rs"]
 mod arev;
 
@@ -38,7 +40,7 @@ pub struct PushCommand {
     #[arg(
         long,
         value_name = "ID:DIR",
-        required_unless_present_any = ["amem_home", "arev", "adec"],
+        required_unless_present_any = ["amem_home", "arev", "adec", "ares"],
         requires = "machine_id"
     )]
     vmem_vault: Vec<String>,
@@ -47,7 +49,7 @@ pub struct PushCommand {
     #[arg(long, value_name = "KEY", requires = "amem_home")]
     amem_project: Option<String>,
     /// Push only one opted-in finished session from the current amem project.
-    #[arg(long, value_name = "HASH", requires_all = ["amem_home", "amem_project"], conflicts_with_all = ["amem_reconcile", "vmem_vault", "arev", "adec"])]
+    #[arg(long, value_name = "HASH", requires_all = ["amem_home", "amem_project"], conflicts_with_all = ["amem_reconcile", "vmem_vault", "arev", "adec", "ares"])]
     capture_session: Option<String>,
     /// Withdraw entries absent from this machine's complete amem project export.
     #[arg(long, requires_all = ["amem_home", "amem_project", "machine_id"])]
@@ -62,6 +64,17 @@ pub struct PushCommand {
     adec: bool,
     #[arg(long, value_name = "ID", requires = "adec")]
     adec_project: Option<String>,
+    /// Push one agent-research study read through `ares study stream DIR --format jsonl --read-only` (v0.10.0).
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "machine_id",
+        conflicts_with = "capture_session"
+    )]
+    ares: Option<std::path::PathBuf>,
+    /// Refresh the full ares snapshot after editing study stream settings.
+    #[arg(long, requires = "ares")]
+    ares_refresh: bool,
     #[arg(long)]
     dry_run: bool,
     #[arg(long)]
@@ -337,6 +350,35 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
             Err(error) => return Err(push_failure(error)),
         }
     }
+    let mut ares_push = None;
+    if let Some(dir) = cmd.ares.as_deref().filter(|_| !deferred) {
+        let machine = cmd
+            .machine_id
+            .as_deref()
+            .expect("clap requires a machine ID");
+        let (push, result) = ares::push(
+            client.as_ref(),
+            machine,
+            dir,
+            cmd.ares_refresh,
+            &policy,
+            &mut counts,
+        )
+        .await?;
+        candidates += push.candidates;
+        if let Some(gap) = &push.gap {
+            eprintln!(
+                "ares stream gap: incomplete={}, missingTrailer={}; nothing was sent and the cursor was kept, so the next push reads the study again.",
+                gap.incomplete, gap.missing_trailer
+            );
+        }
+        ares_push = Some(push);
+        match result {
+            Ok(()) => {}
+            Err(ApiError::Unreachable) if cmd.fail_open => deferred = true,
+            Err(error) => return Err(push_failure(error)),
+        }
+    }
     let mut vault_ids = std::collections::HashSet::new();
     for spec in &cmd.vmem_vault {
         if deferred {
@@ -394,6 +436,12 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
         result["adecCursorAdvanced"] = serde_json::json!(push.cursor_advanced);
         result["adecGap"] = serde_json::to_value(&push.gap).expect("gap is JSON");
     }
+    if let Some(push) = &ares_push {
+        result["aresRemoved"] = serde_json::json!(push.removed);
+        result["aresUnchanged"] = serde_json::json!(push.unchanged);
+        result["aresCursorAdvanced"] = serde_json::json!(push.cursor_advanced);
+        result["aresGap"] = serde_json::to_value(&push.gap).expect("gap is JSON");
+    }
     let mut fields = vec![
         ("Candidates", candidates.to_string()),
         ("Uploaded", counts.uploaded.to_string()),
@@ -432,6 +480,21 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
                 (true, false) => "advanced".into(),
                 (false, true) => "unchanged (export skipped lines)".into(),
                 (false, false) => "unchanged".into(),
+            },
+        ));
+    }
+    if let Some(push) = &ares_push {
+        fields.push(("Removed ares rows", push.removed.to_string()));
+        fields.push((
+            "Ares cursor",
+            if push.gap.is_some() {
+                "kept (stream gap)".into()
+            } else if push.unchanged {
+                "unchanged (study unchanged)".into()
+            } else if push.cursor_advanced {
+                "advanced".into()
+            } else {
+                "unchanged".into()
             },
         ));
     }

@@ -1,0 +1,4 @@
+{"type":"study","studyId":"fd755a3f-7f3a-4617-bf88-4cef7affdec6","mode":"survey","question":"Does caching help?","schema":"agent-research.study-stream/v1","private":false}
+{"type":"claim","claimId":"cache-costs","claimSha256":"956e88465297fe2e75a406b91bff6f287b242182430bbcd3cad709a205cad7c0","status":"planned","schema":"agent-research.study-stream/v1","private":false}
+{"type":"edge","from":"cache-costs","to":"ref:ev:site-visit","kind":"claim-reference","schema":"agent-research.study-stream/v1","private":false}
+{"type":"trailer","schema":"agent-research.study-stream/v1","exported":3,"nextCursor":"v1:4:09b07edbe811b64ebaa77ba3d89928cba1451fe21274bd112aad4553a2778ab1","incomplete":false}

@@ -1,6 +1,7 @@
 //! Storage contract shared by the server and CLI.
 
 mod adec;
+mod ares;
 mod arev;
 mod capture;
 pub use capture::*;
@@ -24,6 +25,10 @@ pub use asrv_index::lineage::{LineageEdge, LineageGraph, LineageNode, LineageSco
 
 pub use adec::{
     AdecConflict, AdecCursorAdvance, AdecIngest, AdecOutcome, AdecProposal, AdecShadow,
+};
+pub use ares::{
+    AresConflict, AresCursorAdvance, AresReport, AresRow, AresSnapshot, AresStoredRow,
+    valid_ares_cursor, valid_study_id,
 };
 pub use arev::{ArevConflict, ArevCursorAdvance, ArevIngest, ArevResolution, ArevReview};
 pub use asrv_index::{
@@ -362,6 +367,15 @@ pub trait StorageBackend: Send + Sync {
     fn adec_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>>;
     /// The stored content-free view of one shadow.
     fn adec_shadow(&self, machine_id: &str, shadow_id: &str) -> Result<Option<AdecShadow>>;
+
+    /// Replace every stored row of one ares study with a complete snapshot and, when
+    /// given, move the upstream cursor in the same write. Rows absent from the snapshot
+    /// are deleted. Fails with `AresConflict` on a moved cursor.
+    fn ingest_ares(&self, batch: &AresSnapshot<'_>, now: i64) -> Result<AresReport>;
+    /// The upstream cursor last stored for `(machine_id, source)`.
+    fn ares_cursor(&self, machine_id: &str, source: &str) -> Result<Option<(String, i64)>>;
+    /// The stored rows of one study, ordered by type and key.
+    fn ares_rows(&self, study_id: &str) -> Result<Vec<AresStoredRow>>;
 }
 
 #[cfg(test)]
