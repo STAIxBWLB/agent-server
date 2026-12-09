@@ -187,6 +187,7 @@ pub fn screen_identifier(identifier: &str, policy: &ScreenPolicy) -> bool {
     }
     let folded = fold(identifier);
     !personal_data(&folded, &policy.pii_patterns)
+        && !contains_denied_literal(&folded, &policy.normalized_deny_paths)
         && !contains_denied_literal(&normalize_path(&folded), &policy.normalized_deny_paths)
 }
 

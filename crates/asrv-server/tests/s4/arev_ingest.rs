@@ -239,3 +239,21 @@ async fn arev_screens_envelope_identifiers_without_path_heuristics() {
         }
     }
 }
+
+#[tokio::test]
+async fn arev_refuses_deny_literals_removed_by_path_normalization() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = asrv_index::ScreenPolicy::new(&["secret"], &[]).unwrap();
+    let (app, token) = app_with_policy(dir.path(), policy);
+    for project in ["acme-secret/../demo", "secret /../y"] {
+        let (mut rows, _) = rows();
+        for row in &mut rows {
+            row["projectId"] = json!(project);
+        }
+        let input = json!({"machineId":"fixture","projectId":project,"rows":rows});
+        let (status, reply) = call(&app, &token, "POST", "/v1/ingest/arev", Some(input)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply["error"], "ingest_envelope_screened");
+        assert!(!reply.to_string().contains(project));
+    }
+}
