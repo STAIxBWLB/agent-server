@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.4.0
+
+- Push agent-review records with `asrv push --arev` (agent-review v0.20.1), agent-decide shadow rows with `--adec` (agent-decide v0.3.1) and agent-research study snapshots with `--ares` (agent-research v0.10.0). Each collector reads only the tool's read-only export, sends typed content-free rows, records lineage edges and moves its per-machine cursor only after a complete export. `asrv study takeover` transfers a study to another machine with the owner token.
+- Distill an opted-in finished amem capture session into up to five source-bound proposals with `asrv push --capture-session` (agent-mem v0.52.0 or v0.53.0) behind the on-prem provider fence. Export amem hygiene and distillation proposals for `amem review import` with `asrv proposals export --target amem` (agent-mem v0.53.0); PII and unknown-tier drafts stay out of the batch.
+- Screen collector attribution (project, machine, session and study identifiers) against configured deny and PII literals and the built-in secret and PII rules before any row is stored or a cursor moves. The CLI refuses locally first, and refusals name the cause without echoing the identifier. The `.agenthub/suite/secrets` path segment is denied, and the vendored screening-v1 fixtures follow agent-mem v0.57.0.
+- Run background jobs in a separate process with `asrv worker` (Compose `worker` profile); it finishes the current job on SIGTERM. Retryable enrichment and hygiene failures stop after 30 attempts per revision and recipe. LLM providers accept `timeoutSeconds` and `maxTokens`, and an optional `batchProvider` with a monthly token cap serves standard-tier inputs when the primary fails.
+- List and retry dead-lettered jobs with `GET /v1/jobs` and `POST /v1/jobs/{id}/retry` (`asrv jobs list` and `asrv jobs retry`), check namespace coverage with `asrv index status`, and summarize LLM usage with `GET /v1/usage/summary`. Server and worker logs on stderr are now content-free JSON lines; update log parsers that read the previous free-text lines.
+- Applied and rejected proposals suppress the same kind and payload in their scope. Stale drafts and drafts older than 30 days leave the pending queue, and `asrv proposals ack --stale-all` acknowledges them in bulk.
+- `asrv storage migrate` accepts SQLite schemas 13 through 21 and refuses a PostgreSQL target with rows in any asrv table.
+- SQLite migrations 14 to 21 and PostgreSQL migrations 6 to 13 run on first start. 0.3.0 refuses the upgraded schema with upgrade guidance, so back up the data directory before upgrading.
+
 ## 0.3.0
 
 - Store data in PostgreSQL 17 with pgvector as an alternative to SQLite. Select it with `storage.driver` and `storage.url` (or `ASRV_STORAGE_URL` and an optional password file), with certificate- and hostname-verified TLS for remote servers. Server images include the PostgreSQL driver and Compose adds a `pg` profile; CLI release archives keep the default SQLite build.
