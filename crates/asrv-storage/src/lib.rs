@@ -3,6 +3,9 @@
 mod adec;
 mod ares;
 mod arev;
+mod capture;
+pub use capture::*;
+
 mod embedding;
 mod hygiene;
 mod index_maintenance;
@@ -185,6 +188,14 @@ pub trait StorageBackend: Send + Sync {
     fn llm_usage_for_job(&self, job_id: i64) -> Result<Vec<LlmUsage>>;
     fn llm_tokens_for_month(&self, provider: &str, now: i64) -> Result<u64>;
 
+    fn ingest_capture(&self, session: &CaptureSession, now: i64) -> Result<bool>;
+    fn distill_input(&self, lease: &JobLease, now: i64) -> Result<Option<CaptureSession>>;
+    fn finish_distill(
+        &self,
+        lease: &JobLease,
+        proposals: &[NewProposal],
+        now: i64,
+    ) -> Result<JobFinish>;
     fn insert_proposal(&self, proposal: &NewProposal) -> Result<i64>;
     fn list_proposals(&self, query: &ProposalQuery) -> Result<ProposalPage>;
     fn ack_proposal(&self, id: i64, ack: &ProposalAck) -> Result<Proposal>;
@@ -311,6 +322,16 @@ pub trait StorageBackend: Send + Sync {
         lease_for: Duration,
         allow_vmem: bool,
         allow_hygiene: bool,
+    ) -> Result<Option<JobLease>> {
+        self.lease_enrichment_job(now, lease_for, allow_vmem, allow_hygiene, false)
+    }
+    fn lease_enrichment_job(
+        &self,
+        now: i64,
+        lease_for: Duration,
+        allow_vmem: bool,
+        allow_hygiene: bool,
+        allow_distill: bool,
     ) -> Result<Option<JobLease>>;
     /// Clamp enrichment and hygiene retry budgets persisted by older versions to the total
     /// attempt ceiling. Run once at server start; returns the number of rows changed.

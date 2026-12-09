@@ -35,7 +35,12 @@ static SECRETS: LazyLock<RegexSet> = LazyLock::new(|| {
     .expect("built-in secret expressions are valid")
 });
 
-const DENY_SEGMENTS: &[&str] = &[".maru/secrets", ".agenthub/state", ".agenthub/archive"];
+const DENY_SEGMENTS: &[&str] = &[
+    ".maru/secrets",
+    ".agenthub/state",
+    ".agenthub/archive",
+    ".agenthub/suite/secrets",
+];
 static DENY_NAMES: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         r"^\.env",
@@ -175,6 +180,14 @@ pub fn screen_item<'a>(item: ScreenItem<'a>, policy: &ScreenPolicy) -> ScreenOut
     ScreenOutcome::Accepted(item)
 }
 
+/// Detect PII in any field independently of the single screening drop verdict.
+pub fn contains_pii(item: &ScreenItem<'_>, policy: &ScreenPolicy) -> bool {
+    item.text
+        .iter()
+        .chain(item.paths)
+        .any(|field| personal_data(&fold(field), &policy.pii_patterns))
+}
+
 fn looks_secret(text: &str) -> bool {
     SECRETS.is_match(text)
         || (text.contains(['"', '\'']) && SECRETS.is_match(&text.replace(['"', '\''], "")))
@@ -272,6 +285,18 @@ mod tests {
         path: String,
         extra: Vec<String>,
         denied: bool,
+    }
+
+    #[test]
+    fn suite_secrets_deny_segment_matches_directory_boundary() {
+        assert!(is_denied_path(
+            "repo/nested/.agenthub/suite/secrets/fixture.txt",
+            &[],
+        ));
+        assert!(!is_denied_path(
+            "repo/nested/.agenthub/suite/secrets-old/fixture.txt",
+            &[],
+        ));
     }
 
     #[test]

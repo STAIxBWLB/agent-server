@@ -148,6 +148,12 @@ fn parse_stream(bytes: &[u8]) -> Result<Stream, Failure> {
             missing_trailer: true,
         }));
     };
+    if trailer.incomplete {
+        return Ok(Stream::Gap(AresGap {
+            incomplete: true,
+            missing_trailer: false,
+        }));
+    }
     if trailer
         .next_cursor
         .as_deref()
@@ -161,7 +167,7 @@ fn parse_stream(bytes: &[u8]) -> Result<Stream, Failure> {
         return Ok(Stream::Unchanged);
     }
     let next_cursor = match trailer.next_cursor {
-        Some(cursor) if !trailer.incomplete && !cursor.is_empty() => cursor,
+        Some(cursor) => cursor,
         _ => {
             return Ok(Stream::Gap(AresGap {
                 incomplete: true,

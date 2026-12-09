@@ -324,6 +324,12 @@ fn router(state: AppState) -> Router {
                 .layer(axum::Extension(tool_dispatch)),
         )
         .route(
+            "/v1/ingest/amem/capture",
+            post(crate::ingest::capture::ingest).layer(DefaultBodyLimit::max(
+                asrv_storage::MAX_CAPTURE_BYTES + 1024,
+            )),
+        )
+        .route(
             "/v1/ingest/amem",
             post(crate::ingest::ingest_amem)
                 .layer(DefaultBodyLimit::max(crate::ingest::MAX_INGEST_BYTES)),
@@ -646,6 +652,15 @@ async fn work_loop(
         hygiene_status.write().await.update(status);
         let allow_hygiene = hygiene.is_some();
         let allow_vmem = enricher.is_some();
+        let distill_dir = data_dir.clone();
+        let distiller = tokio::task::spawn_blocking(move || {
+            crate::enrichment::distill_session::Distiller::load(&distill_dir)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
+        let allow_distill = distiller.is_some();
         let _policy_guard = policy.read().await;
         let Ok(_dispatch_guard) = dispatch_lock(data_dir.clone(), true).await else {
             if !dispatch_lock_failed {
@@ -664,11 +679,12 @@ async fn work_loop(
         dispatch_lock_failed = false;
         let Ok(Some(job)) = tokio::task::spawn_blocking(move || {
             read_storage
-                .lease_configured_job(
+                .lease_enrichment_job(
                     crate::unix_seconds().ok()?,
                     JOB_LEASE,
                     allow_vmem,
                     allow_hygiene,
+                    allow_distill,
                 )
                 .ok()
                 .flatten()
@@ -677,11 +693,18 @@ async fn work_loop(
         else {
             continue;
         };
-        let slow = slow_lease(
-            &job.kind,
-            enricher.as_ref().map(|worker| worker.job_lease()),
-            hygiene.as_ref().map(|worker| worker.job_lease()),
-        );
+        let slow = if job.kind == asrv_storage::DISTILL_SESSION {
+            distiller
+                .as_ref()
+                .map(|worker| worker.job_lease())
+                .filter(|duration| *duration > JOB_LEASE)
+        } else {
+            slow_lease(
+                &job.kind,
+                enricher.as_ref().map(|worker| worker.job_lease()),
+                hygiene.as_ref().map(|worker| worker.job_lease()),
+            )
+        };
         let outcome = dispatch_leased(&storage, &job, slow, || async {
             if job.kind == EMBED_BATCH {
                 crate::embed_worker::run_embed_batch(
@@ -705,6 +728,12 @@ async fn work_loop(
                 let worker = hygiene.expect("hygiene leases require a loaded provider");
                 let result = worker.run(&storage, job.clone()).await;
                 result.map_err(enrichment_failure)
+            } else if job.kind == asrv_storage::DISTILL_SESSION {
+                let worker = distiller.expect("distill leases require a loaded provider");
+                worker
+                    .run(&storage, job.clone())
+                    .await
+                    .map_err(enrichment_failure)
             } else {
                 Err((JobErrorClass::UnsupportedKind, None))
             }
@@ -1651,6 +1680,9 @@ mod tests {
 #[path = "../tests/s2/routes.rs"]
 mod s2_tests;
 
+#[cfg(test)]
+#[path = "../tests/s3/capture.rs"]
+mod capture_tests;
 #[cfg(test)]
 #[path = "../tests/s3/proposals.rs"]
 mod proposal_tests;

@@ -972,3 +972,64 @@ pub fn proposal_lifecycle_preserves_rejection_and_link_binding(factory: Factory)
         0
     );
 }
+
+pub fn distill_completion_retains_capture_provenance(factory: Factory) {
+    use asrv_storage::{
+        CaptureRow, CaptureSession, JobFinish, ProposalKind, ProposalPrivacyTier, ProposalStatus,
+        ProposalTarget,
+    };
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let id = "a".repeat(64);
+    let sha = "b".repeat(64);
+    let input = CaptureSession {
+        machine_id: "fixture".into(),
+        project: "fixture".into(),
+        session: "1234567890abcdef".into(),
+        rows: vec![CaptureRow {
+            id: id.clone(),
+            sha256: sha.clone(),
+            privacy_tier: ProposalPrivacyTier::Private,
+            text: "Temporary capture fixture.".into(),
+            paths: vec![],
+        }],
+    };
+    assert!(storage.ingest_capture(&input, 100).unwrap());
+    assert!(!storage.ingest_capture(&input, 100).unwrap());
+    let lease = storage
+        .lease_enrichment_job(101, Duration::from_secs(60), false, false, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        storage.distill_input(&lease, 102).unwrap().unwrap().rows[0].sha256,
+        sha
+    );
+    let mut draft = summary_draft(&sha);
+    draft.target = ProposalTarget::Amem;
+    draft.scope = input.project.clone();
+    draft.kind = ProposalKind::Decision;
+    draft.privacy_tier = Some(ProposalPrivacyTier::Private);
+    draft.entry_id = Some(id.clone());
+    draft.expected_sha = None;
+    draft.source_refs[0].kind = ProposalTarget::Amem;
+    draft.source_refs[0].id = id;
+    let mut wrong = draft.clone();
+    wrong.source_refs[0].sha256 = "c".repeat(64);
+    assert!(storage.finish_distill(&lease, &[wrong], 103).is_err());
+    assert_eq!(
+        storage.finish_distill(&lease, &[draft], 104).unwrap(),
+        JobFinish::Completed
+    );
+    assert!(storage.distill_input(&lease, 105).unwrap().is_none());
+    let page = storage
+        .list_proposals(&asrv_storage::ProposalQuery {
+            target: ProposalTarget::Amem,
+            scope: input.project,
+            status: ProposalStatus::Pending,
+            after_id: 0,
+            limit: 5,
+        })
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].draft.source_refs[0].sha256, sha);
+}

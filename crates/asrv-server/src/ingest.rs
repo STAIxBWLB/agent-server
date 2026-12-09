@@ -1,3 +1,5 @@
+pub mod capture;
+
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 

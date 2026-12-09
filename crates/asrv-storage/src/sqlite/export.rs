@@ -54,8 +54,9 @@ fn source_preflight(source: &Connection) -> MigrationResult<(u32, SkippedStages,
         .map_err(|_| MigrationError::Source)?
     {
         let name = row.map_err(|_| MigrationError::Source)?;
-        if !tables::SOURCE_TABLES.contains(&name.as_str())
-            && !matches!(name.as_str(), "sqlite_schema" | "adec_shadows")
+        if (schema < 20 && matches!(name.as_str(), "ares_links" | "ares_cursors"))
+            || (!tables::SOURCE_TABLES.contains(&name.as_str())
+                && !matches!(name.as_str(), "sqlite_schema" | "adec_shadows"))
         {
             return Err(MigrationError::UnknownTable);
         }
@@ -154,7 +155,11 @@ impl Snapshot<'_> {
             // Schemas before 16 have no arev tables; their targets stay empty.
             .filter(|projection| self.schema >= 16 || !projection.table.name.starts_with("arev_"))
             .filter(|projection| self.schema >= 18 || !projection.table.name.starts_with("adec_"))
-            .filter(|projection| self.schema >= 19 || !projection.table.name.starts_with("ares_"))
+            .filter(|projection| {
+                self.schema >= 19
+                    || !matches!(projection.table.name, "distill_jobs" | "capture_sources")
+            })
+            .filter(|projection| self.schema >= 20 || !projection.table.name.starts_with("ares_"))
             .map(|mut projection| {
                 if self.schema == 13 && projection.table.name == "llm_usage" {
                     projection.query = "SELECT id,job_id,task_class,provider,model,prompt_tokens,

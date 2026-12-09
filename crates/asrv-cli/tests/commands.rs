@@ -2298,9 +2298,21 @@ done
 
     // An incomplete stream or a missing trailer sends nothing and keeps the cursor.
     let truncated: String = second.lines().take(3).map(|l| format!("{l}\n")).collect();
+    let incomplete = second.replace("\"incomplete\":false", "\"incomplete\":true");
     for (stream, gap) in [
         (
-            second.replace("\"incomplete\":false", "\"incomplete\":true"),
+            incomplete.clone(),
+            json!({"incomplete":true,"missingTrailer":false}),
+        ),
+        (
+            incomplete.replace(
+                "\"incomplete\":true",
+                "\"incomplete\":true,\"unchanged\":true",
+            ),
+            json!({"incomplete":true,"missingTrailer":false}),
+        ),
+        (
+            incomplete.replace(&next(second), "malformed"),
             json!({"incomplete":true,"missingTrailer":false}),
         ),
         (truncated, json!({"incomplete":true,"missingTrailer":true})),
@@ -2310,6 +2322,7 @@ done
         assert!(output.status.success(), "{:?}", output.stderr);
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["aresGap"], gap);
+        assert_eq!(report["aresUnchanged"], false);
         assert_eq!(report["aresCursorAdvanced"], false);
         assert!(String::from_utf8_lossy(&output.stderr).contains("ares stream gap"));
         assert!(received.try_recv().is_err());
@@ -2543,4 +2556,34 @@ done
             .all(|line| line == "manifest --json"
                 || line.starts_with("shadow export --format jsonl"))
     );
+}
+
+#[test]
+fn capture_session_and_ares_are_mutually_exclusive() {
+    for flags in [
+        ["--capture-session", "fixture", "--ares", "study"],
+        ["--ares", "study", "--capture-session", "fixture"],
+    ] {
+        let home = tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_asrv"))
+            .env_clear()
+            .env("ASRV_HOME", home.path())
+            .args([
+                "push",
+                "--amem-home",
+                "fixture",
+                "--amem-project",
+                "fixture",
+                "--machine-id",
+                "fixture",
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("cannot be used with"), "{stderr}");
+        assert!(stderr.contains("--capture-session"), "{stderr}");
+        assert!(stderr.contains("--ares"), "{stderr}");
+    }
 }

@@ -104,6 +104,7 @@ macro_rules! advanced_cases {
             proposal_lifecycle_preserves_rejection_and_link_binding,
             rescreen_and_delete_remove_current_rows,
             hygiene_requires_times_and_preserves_pair_provenance,
+            distill_completion_retains_capture_provenance,
             usage_round_trips_operational_metadata,
             inserts_proposal_with_binding_and_scope,
             lineage_filters_scopes_and_deletes_edges,
