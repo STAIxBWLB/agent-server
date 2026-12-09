@@ -35,7 +35,12 @@ static SECRETS: LazyLock<RegexSet> = LazyLock::new(|| {
     .expect("built-in secret expressions are valid")
 });
 
-const DENY_SEGMENTS: &[&str] = &[".maru/secrets", ".agenthub/state", ".agenthub/archive"];
+const DENY_SEGMENTS: &[&str] = &[
+    ".maru/secrets",
+    ".agenthub/state",
+    ".agenthub/archive",
+    ".agenthub/suite/secrets",
+];
 static DENY_NAMES: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         r"^\.env",
@@ -272,6 +277,18 @@ mod tests {
         path: String,
         extra: Vec<String>,
         denied: bool,
+    }
+
+    #[test]
+    fn suite_secrets_deny_segment_matches_directory_boundary() {
+        assert!(is_denied_path(
+            "repo/nested/.agenthub/suite/secrets/fixture.txt",
+            &[],
+        ));
+        assert!(!is_denied_path(
+            "repo/nested/.agenthub/suite/secrets-old/fixture.txt",
+            &[],
+        ));
     }
 
     #[test]
