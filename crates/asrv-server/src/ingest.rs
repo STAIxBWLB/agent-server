@@ -3,7 +3,9 @@ pub mod capture;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use asrv_index::{DropCounts, IndexError, ScreenItem, ScreenOutcome, ScreenPolicy, screen_item};
+use asrv_index::{
+    DropCounts, IndexError, ScreenItem, ScreenOutcome, ScreenPolicy, screen_identifier, screen_item,
+};
 use asrv_storage::{
     IndexItem, IngestRevisionConflict, ItemKey, ItemScope, PrivacyTier, VmemIngest,
 };
@@ -235,24 +237,14 @@ pub fn screen_snapshot(snapshot: &VmemSnapshot, policy: &ScreenPolicy) -> Result
     }
 }
 
-/// Screen bundle attribution as text under the same policy as ingest content.
+/// Screen the identifiers carried by an ingest envelope.
 pub fn screen_envelope(values: &[&str], policy: &ScreenPolicy) -> bool {
-    matches!(
-        screen_item(
-            ScreenItem {
-                text: values,
-                paths: &[]
-            },
-            policy
-        ),
-        ScreenOutcome::Accepted(_)
-    )
+    values.iter().all(|value| screen_identifier(value, policy))
 }
 
 pub const ENVELOPE_SCREENED: &str = "ingest_envelope_screened";
 pub const ENVELOPE_CAUSE: &str = "envelope attribution matched the screening policy";
-pub const ENVELOPE_NEXT: &str =
-    "Rename the attribution key or adjust the screening policy before retrying.";
+pub const ENVELOPE_NEXT: &str = "Rename the attribution key or adjust the screening policy if a configured literal matched. Retry with a key free of secrets and personal data.";
 
 fn envelope_refusal() -> Response {
     (

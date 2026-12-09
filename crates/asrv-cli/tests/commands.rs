@@ -2711,3 +2711,189 @@ esac
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn collector_identifiers_allow_path_like_suffixes_and_refuse_sensitive_values() {
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, ErrorKind, Read, Write},
+        net::TcpListener,
+        os::unix::fs::PermissionsExt,
+        sync::mpsc,
+        time::Duration,
+    };
+
+    let root = tempdir().unwrap();
+    let export = root.path().join("export");
+    for (command, version) in [
+        ("amem", "amem 0.52.0"),
+        ("arev", "0.20.1"),
+        (
+            "adec",
+            r#"{"name":"@staix/agent-decide","version":"0.3.1"}"#,
+        ),
+    ] {
+        let program = root.path().join(command);
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n--version|manifest) printf '%s\\n' '{version}' ;;\n*) /bin/cat '{}' ;;\nesac\n",
+                export.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(program, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_asrv"))
+            .env_clear()
+            .env("PATH", root.path())
+            .env("ASRV_HOME", root.path())
+            .args(["push", "--endpoint", &endpoint, "--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    listener.set_nonblocking(true).unwrap();
+    for identifier in ["sk-xxxxxxxxxxxxxxxxxxxxxxxx", "person@example.test"] {
+        let output = run(&[
+            "--arev",
+            "--arev-project",
+            identifier,
+            "--machine-id",
+            "fixture",
+        ]);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("envelope attribution matched the screening policy"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(identifier));
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+    listener.set_nonblocking(false).unwrap();
+
+    let (send, received) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            let target = line.split_whitespace().nth(1).unwrap().to_owned();
+            let mut length = 0;
+            loop {
+                line.clear();
+                if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; length];
+            request.read_exact(&mut bytes).unwrap();
+            let reply = if target.contains("/cursor?") {
+                json!({"cursor":null})
+            } else {
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                let count = body["rows"].as_array().unwrap().len();
+                if send.send((target, body)).is_err() {
+                    break;
+                }
+                json!({"uploaded":count,"deduped":0,"droppedSecret":0,"droppedDenyPath":0,
+                    "droppedPii":0,"queuedEmbeddings":0})
+            };
+            let body = reply.to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+
+    for project in ["github.com/acme/credentials", "github.com/acme/demo.key"] {
+        let capture = include_str!("fixtures/agent-mem-v0.52.0-capture.jsonl");
+        let capture = capture
+            .lines()
+            .map(|line| {
+                let mut row: Value = serde_json::from_str(line).unwrap();
+                if row["type"] == "capture" {
+                    row["project"] = json!(project);
+                    let mut authored = row.as_object().unwrap().clone();
+                    for key in ["schema", "type", "rowId", "contentHash"] {
+                        authored.remove(key);
+                    }
+                    row["contentHash"] = json!(asrv_server::ingest::amem_hash(&authored, true));
+                }
+                format!("{row}\n")
+            })
+            .collect::<String>();
+        let arev = include_str!("fixtures/arev-v0.20.1-page.jsonl")
+            .replace("github.com/example/demo", project);
+        let adec = include_str!("fixtures/adec-v0.3.1-first.jsonl");
+        let home = root.path().to_str().unwrap();
+        for (args, fixture, route, field, count) in [
+            (
+                vec![
+                    "--amem-home",
+                    home,
+                    "--amem-project",
+                    project,
+                    "--capture-session",
+                    "1234567890abcdef",
+                ],
+                capture.as_str(),
+                "/v1/ingest/amem/capture",
+                "project",
+                2,
+            ),
+            (
+                vec![
+                    "--arev",
+                    "--arev-project",
+                    project,
+                    "--machine-id",
+                    "fixture",
+                ],
+                arev.as_str(),
+                "/v1/ingest/arev",
+                "projectId",
+                3,
+            ),
+            (
+                vec![
+                    "--adec",
+                    "--adec-project",
+                    project,
+                    "--machine-id",
+                    "fixture",
+                ],
+                adec,
+                "/v1/ingest/adec",
+                "projectId",
+                2,
+            ),
+        ] {
+            fs::write(&export, fixture).unwrap();
+            let output = run(&args);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let (target, body) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(target, route);
+            assert_eq!(body[field], project);
+            assert_eq!(body["rows"].as_array().unwrap().len(), count);
+        }
+    }
+}
