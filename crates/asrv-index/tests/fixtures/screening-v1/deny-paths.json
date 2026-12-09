@@ -30,6 +30,16 @@
     "denied": false
   },
   {
+    "path": "repo/nested/.agenthub/suite/secrets/fixture.txt",
+    "extra": [],
+    "denied": true
+  },
+  {
+    "path": "repo/nested/.agenthub/suite/secrets-old/fixture.txt",
+    "extra": [],
+    "denied": false
+  },
+  {
     "path": "repo/nested/.env.local",
     "extra": [],
     "denied": true

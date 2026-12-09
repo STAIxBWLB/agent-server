@@ -322,7 +322,7 @@ mod tests {
             "../tests/fixtures/screening-v1/deny-paths.json"
         ))
         .unwrap();
-        assert_eq!(cases.len(), 33);
+        assert_eq!(cases.len(), 35);
         for (index, case) in cases.iter().enumerate() {
             assert_eq!(
                 is_denied_path(&case.path, &case.extra),
