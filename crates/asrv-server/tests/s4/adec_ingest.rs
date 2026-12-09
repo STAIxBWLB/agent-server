@@ -193,3 +193,17 @@ async fn adec_refuses_screened_envelope_before_writing() {
         );
     }
 }
+
+#[tokio::test]
+async fn adec_accepts_project_identifiers_with_path_like_suffixes() {
+    for project in ["github.com/acme/credentials", "github.com/acme/demo.key"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, token, _) = app_with_policy(dir.path(), asrv_index::ScreenPolicy::default());
+        let (rows, trailer) = page(FIRST);
+        let bundle = json!({"machineId":"fixture","projectId":project,"rows":rows,
+            "cursor":{"expected":null,"next":trailer["nextCursor"]}});
+        let (status, reply) = call(&app, &token, "POST", "/v1/ingest/adec", Some(bundle)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["uploaded"], 2);
+    }
+}

@@ -81,4 +81,26 @@ async fn capture_ingest_authenticates_and_queues_exactly_once() {
         assert_eq!(receipt["uploaded"], expected);
     }
     assert_eq!(storage.stats().unwrap().jobs.queued, 1);
+
+    for project in ["github.com/acme/credentials", "github.com/acme/demo.key"] {
+        let mut payload = payload.clone();
+        payload["project"] = json!(project);
+        for row in payload["rows"].as_array_mut().unwrap() {
+            row["project"] = json!(project);
+            let mut authored = row.as_object().unwrap().clone();
+            for key in ["schema", "type", "rowId", "contentHash"] {
+                authored.remove(key);
+            }
+            let hash = crate::ingest::amem_hash(&authored, true);
+            row["rowId"] = json!(hash);
+            row["contentHash"] = json!(hash);
+        }
+        let response = send(owner.clone(), payload).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(receipt["uploaded"], 2);
+    }
 }

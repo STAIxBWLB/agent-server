@@ -207,3 +207,35 @@ async fn arev_refuses_screened_envelope_before_writing() {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
+
+#[tokio::test]
+async fn arev_screens_envelope_identifiers_without_path_heuristics() {
+    for (project, expected) in [
+        ("github.com/acme/credentials", StatusCode::OK),
+        ("github.com/acme/demo.key", StatusCode::OK),
+        (
+            "github.com/acme/sk-xxxxxxxxxxxxxxxxxxxxxxxx",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "github.com/acme/person@example.test",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, token) = app_with_policy(dir.path(), asrv_index::ScreenPolicy::default());
+        let (mut rows, _) = rows();
+        for row in &mut rows {
+            row["projectId"] = json!(project);
+        }
+        let bundle = json!({"machineId":"fixture","projectId":project,"rows":rows});
+        let (status, reply) = call(&app, &token, "POST", "/v1/ingest/arev", Some(bundle)).await;
+        assert_eq!(status, expected);
+        if status == StatusCode::OK {
+            assert_eq!(reply["uploaded"], 3);
+        } else {
+            assert_eq!(reply["error"], "ingest_envelope_screened");
+            assert!(!reply.to_string().contains(project));
+        }
+    }
+}

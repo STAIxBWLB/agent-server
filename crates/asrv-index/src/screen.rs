@@ -180,6 +180,16 @@ pub fn screen_item<'a>(item: ScreenItem<'a>, policy: &ScreenPolicy) -> ScreenOut
     ScreenOutcome::Accepted(item)
 }
 
+/// Allow an attribution identifier if it contains no secret, PII, or configured deny literal.
+pub fn screen_identifier(identifier: &str, policy: &ScreenPolicy) -> bool {
+    if looks_secret(identifier) {
+        return false;
+    }
+    let folded = fold(identifier);
+    !personal_data(&folded, &policy.pii_patterns)
+        && !contains_denied_literal(&normalize_path(&folded), &policy.normalized_deny_paths)
+}
+
 /// Detect PII in any field independently of the single screening drop verdict.
 pub fn contains_pii(item: &ScreenItem<'_>, policy: &ScreenPolicy) -> bool {
     item.text
@@ -226,9 +236,13 @@ fn is_denied_path(path: &str, extra: &[String]) -> bool {
             .rsplit('/')
             .next()
             .is_some_and(|name| DENY_NAMES.is_match(name))
-        || extra
-            .iter()
-            .any(|entry| !entry.is_empty() && path.contains(entry))
+        || contains_denied_literal(path, extra)
+}
+
+fn contains_denied_literal(path: &str, extra: &[String]) -> bool {
+    extra
+        .iter()
+        .any(|entry| !entry.is_empty() && path.contains(entry))
 }
 
 fn normalize_path(path: &str) -> String {

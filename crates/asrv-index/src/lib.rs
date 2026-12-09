@@ -28,7 +28,7 @@ mod screen;
 
 pub use screen::{
     DropCounts, ScreenItem, ScreenOutcome, ScreenPolicy, ScreenPolicyError, contains_pii,
-    screen_item,
+    screen_identifier, screen_item,
 };
 
 pub mod lineage;
