@@ -22,7 +22,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{IngestCounts, MAX_INGEST_ITEMS, error, machine_forbidden, valid_id};
+use super::{IngestCounts, MAX_INGEST_ITEMS, error, machine_forbidden, valid_id, valid_sha};
 use crate::{auth::Authenticated, http::AppState, unix_seconds};
 
 pub const ARES_STREAM_SCHEMA: &str = "agent-research.study-stream/v1";
@@ -202,7 +202,8 @@ fn row_valid(row: &AresStreamRow, study_id: &str) -> bool {
                 "claim-evidence" | "claim-attempt" | "claim-reference"
             ),
             AresStreamRow::Claim(r) => {
-                matches!(r.status.as_str(), "planned" | "evidenced" | "unresolved")
+                valid_sha(&r.claim_sha256)
+                    && matches!(r.status.as_str(), "planned" | "evidenced" | "unresolved")
             }
             _ => true,
         }

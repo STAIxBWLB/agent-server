@@ -224,3 +224,29 @@ async fn ares_ingest_refuses_text_bad_scopes_and_other_studies() {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
+
+#[tokio::test]
+async fn ares_ingest_refuses_invalid_claim_hashes_without_storing_the_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token, storage) = app(dir.path());
+    for hash in [
+        "synthetic claim prose".to_owned(),
+        "a".repeat(63),
+        "A".repeat(64),
+    ] {
+        let mut input = bundle(FULL, None);
+        let claim = input["rows"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["type"] == "claim")
+            .unwrap();
+        claim["claimSha256"] = json!(hash);
+        let (status, body) = call(&app, &token, "POST", "/v1/ingest/ares", Some(input)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_ares_bundle");
+        assert!(!body.to_string().contains(&hash));
+        assert!(storage.ares_rows(STUDY).unwrap().is_empty());
+        assert_eq!(storage.ares_cursor("fixture", SOURCE).unwrap(), None);
+    }
+}
