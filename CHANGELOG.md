@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- The default port moves from 8790 to 8796 for `asrv serve`, the client endpoint, the Console plugin, the image and Compose, because the Agent Console's local service uses 8790. Deployments that relied on the default keep it with `--port 8790` or `ASRV_PORT=8790`, and their clients set `ASRV_ENDPOINT`. Tunnels pointed at the container port move to 8796.
+- The default port moves from 8790 to 8796 for `asrv serve`, the client endpoint, the Console plugin, the image and Compose, because the Agent Console's local service uses 8790. Compose deployments keep their published host port with `ASRV_PORT=8790`; the container itself listens on 8796, so tunnels and clients on the Compose network move to `asrv:8796` (the image healthcheck probes 8796, so do not override `serve --port` inside the image). A directly run `asrv serve` keeps the old listener with `--port 8790`, and its clients set `ASRV_ENDPOINT` or pass `--endpoint`.
 
 ## 0.4.0
 
