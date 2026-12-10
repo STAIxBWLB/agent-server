@@ -28,7 +28,7 @@ RUN apt-get update \
     && install -d -m 0700 -o asrv -g asrv /data
 USER 1000:1000
 ENV ASRV_HOME=/data
-EXPOSE 8790
+EXPOSE 8796
 HEALTHCHECK CMD ["/usr/local/bin/asrv", "health"]
 ENTRYPOINT ["/usr/local/bin/asrv"]
 CMD ["serve"]

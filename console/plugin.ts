@@ -263,7 +263,7 @@ export default {
     const file = process.env.ASRV_TOKEN_FILE;
     const token = file ? (await readFile(file, "utf8").catch(() => "")).trim() : "";
     return openProvider({
-      endpoint: process.env.ASRV_ENDPOINT ?? "http://127.0.0.1:8790",
+      endpoint: process.env.ASRV_ENDPOINT ?? "http://127.0.0.1:8796",
       token,
       project: process.env.ASRV_CONSOLE_AMEM_PROJECT,
       vault: process.env.ASRV_CONSOLE_VMEM_VAULT,

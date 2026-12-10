@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The default port moves from 8790 to 8796 for `asrv serve`, the client endpoint, the Console plugin, the image and Compose, because the Agent Console's local service uses 8790. Deployments that relied on the default keep it with `--port 8790` or `ASRV_PORT=8790`, and their clients set `ASRV_ENDPOINT`. Tunnels pointed at the container port move to 8796.
+
 ## 0.4.0
 
 - Push agent-review records with `asrv push --arev` (agent-review v0.20.1), agent-decide shadow rows with `--adec` (agent-decide v0.3.1) and agent-research study snapshots with `--ares` (agent-research v0.10.0). Each collector reads only the tool's read-only export, sends typed content-free rows, records lineage edges and moves its per-machine cursor only after a complete export. `asrv study takeover` transfers a study to another machine with the owner token.

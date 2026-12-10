@@ -17,7 +17,7 @@ use crate::{Failure, probe::endpoint_url};
 
 #[derive(Args)]
 pub struct ConnectionArgs {
-    #[arg(long, env = "ASRV_ENDPOINT", default_value = "http://127.0.0.1:8790")]
+    #[arg(long, env = "ASRV_ENDPOINT", default_value = "http://127.0.0.1:8796")]
     pub endpoint: String,
     #[arg(long, env = "ASRV_TOKEN_FILE")]
     pub token_file: Option<PathBuf>,
