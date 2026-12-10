@@ -44,7 +44,7 @@ pub enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: IpAddr,
-        #[arg(long, default_value_t = 8790)]
+        #[arg(long, default_value_t = 8796)]
         port: u16,
         #[arg(long, env = "ASRV_HOME", default_value = "./data")]
         data_dir: PathBuf,
@@ -78,14 +78,14 @@ pub enum Command {
     },
     /// Probe the public health endpoint.
     Health {
-        #[arg(long, default_value = "http://127.0.0.1:8790")]
+        #[arg(long, env = "ASRV_ENDPOINT", default_value = "http://127.0.0.1:8796")]
         endpoint: String,
         #[command(flatten)]
         access: crate::api_client::AccessArgs,
     },
     /// Probe the authenticated status endpoint.
     Status {
-        #[arg(long, default_value = "http://127.0.0.1:8790")]
+        #[arg(long, env = "ASRV_ENDPOINT", default_value = "http://127.0.0.1:8796")]
         endpoint: String,
         #[arg(long, env = "ASRV_TOKEN_FILE")]
         token_file: Option<PathBuf>,

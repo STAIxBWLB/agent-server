@@ -21,7 +21,7 @@ services:
   asrv:
     <<: *asrv
     ports:
-      - "${ASRV_PUBLISH_HOST:-127.0.0.1}:${ASRV_PORT:-8790}:8790"
+      - "${ASRV_PUBLISH_HOST:-127.0.0.1}:${ASRV_PORT:-8796}:8796"
   asrv-worker:
     <<: *asrv
     profiles: [worker]
@@ -41,7 +41,7 @@ services:
     group_add:
       - "${ASRV_PG_GID:-999}"
     ports:
-      - "${ASRV_PUBLISH_HOST:-127.0.0.1}:${ASRV_PORT:-8790}:8790"
+      - "${ASRV_PUBLISH_HOST:-127.0.0.1}:${ASRV_PORT:-8796}:8796"
     environment:
       - ASRV_ACCESS_TEAM
       - ASRV_ACCESS_AUD

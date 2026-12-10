@@ -138,7 +138,7 @@ For an on-prem container deployment, prepare the data directory, owner token and
 docker compose --env-file .env.example --profile pg up -d --build asrv-pg
 ```
 
-The profile sets `ASRV_STORAGE_DRIVER=postgres`, supplies the connection URL and mounts the password as a Compose secret. PostgreSQL listens on the internal Compose network with a dedicated volume and no published port. The internal `asrv-postgres` service uses the mounted secret over that isolated network with TLS disabled. To combine with a tunnel, use `--profile pg --profile tunnel up -d --build asrv-pg` and point the tunnel at `asrv-pg:8790` from the Compose network. Configure Access if needed. The asrv port is published on loopback by default. Target `asrv-pg` explicitly so the default asrv service does not compete for the same port and data directory.
+The profile sets `ASRV_STORAGE_DRIVER=postgres`, supplies the connection URL and mounts the password as a Compose secret. PostgreSQL listens on the internal Compose network with a dedicated volume and no published port. The internal `asrv-postgres` service uses the mounted secret over that isolated network with TLS disabled. To combine with a tunnel, use `--profile pg --profile tunnel up -d --build asrv-pg` and point the tunnel at `asrv-pg:8796` from the Compose network. Configure Access if needed. The asrv port is published on loopback by default. Target `asrv-pg` explicitly so the default asrv service does not compete for the same port and data directory.
 
 Use `pg_dump` and the PostgreSQL restore tooling for database backups. `asrv backup` requires SQLite. Index rebuild and switch use the same storage driver and connection settings as `asrv serve`. Start `asrv serve` once to initialize or upgrade the database before administering its index. Keep the data directory's auth registry and configuration in the deployment backup as well.
 
@@ -162,7 +162,7 @@ Start only `asrv-pg` and check health, status and representative queries. Preser
 
 ## CLI reference
 
-- `asrv serve` starts the API and worker on `127.0.0.1:8790` by default. Use `--no-worker` for an API-only process.
+- `asrv serve` starts the API and worker on `127.0.0.1:8796` by default. Use `--no-worker` for an API-only process.
 - `asrv worker` processes background jobs without an HTTP listener. Use `--data-dir DIR` to select the data directory. SIGTERM finishes the current job and stops the worker.
 - `asrv token create` initializes the owner principal. Use `--out FILE` to write the raw token to a new file with mode `0600`.
 - `asrv token rotate` adds a successor bearer key.
