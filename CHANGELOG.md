@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- An invalid structured LLM reply (`enrichment_response`) no longer dead-letters a vmem enrichment or amem hygiene job on the first attempt. The job retries with the existing backoff within its attempt budget and, if every attempt fails, dead-letters with reason `retry_exhausted`, so `asrv jobs list` shows `retry_exhausted (enrichment_response)` and `GET /v1/status` counts it under `jobs.deadLetterReasons`. `jobs.retryExhausted` still counts only jobs that reached the 30-attempt ceiling. Input, configuration, credential and response-model mismatch failures stay terminal.
+
 ## 0.4.1
 
 - The default port moves from 8790 to 8796 for `asrv serve`, the client endpoint, the Console plugin, the image and Compose, because the Agent Console's local service uses 8790. `asrv health` and `asrv status` now read `ASRV_ENDPOINT` like the other client commands. Compose deployments keep their published host port with `ASRV_PORT=8790`; the container itself listens on 8796, so tunnels and clients on the Compose network move to `asrv:8796`. A server that keeps the old listener with `serve --port 8790`, the image included, also sets `ASRV_ENDPOINT=http://127.0.0.1:8790` so its clients and the image healthcheck reach it.

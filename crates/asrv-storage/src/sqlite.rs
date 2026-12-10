@@ -838,7 +838,6 @@ impl JobErrorClass {
                 | Self::EmbeddingResponse
                 | Self::ProviderModelMismatch
                 | Self::EnrichmentInput
-                | Self::EnrichmentResponse
                 | Self::EnrichmentConfig
                 | Self::EnrichmentAuth
         )

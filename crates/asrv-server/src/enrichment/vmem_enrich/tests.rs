@@ -260,12 +260,6 @@ async fn deterministic_enrichment_errors_dead_letter_once_per_revision() {
         &"x".repeat(128 * 1024 + 1),
         PrivacyTier::Standard,
     );
-    fixture.seed(
-        "vault",
-        "invalid",
-        "A note for output validation.",
-        PrivacyTier::Standard,
-    );
     let worker = fixture.config(true, "1");
     worker.queue(fixture.storage.as_ref()).unwrap();
 
@@ -280,11 +274,6 @@ async fn deterministic_enrichment_errors_dead_letter_once_per_revision() {
             "oversized",
             JobErrorClass::EnrichmentInput,
             LlmUsageStatus::InvalidInput,
-        ),
-        (
-            "invalid",
-            JobErrorClass::EnrichmentResponse,
-            LlmUsageStatus::InvalidOutput,
         ),
     ] {
         let lease = fixture.next().unwrap();
@@ -319,7 +308,7 @@ async fn deterministic_enrichment_errors_dead_letter_once_per_revision() {
         );
         expected.push((lease.id, class, 1));
     }
-    assert_eq!(fixture.requests.load(Ordering::Relaxed), 2);
+    assert_eq!(fixture.requests.load(Ordering::Relaxed), 1);
     assert!(fixture.pending().is_empty());
     let dead = fixture.storage.list_dead_letter_jobs(10).unwrap();
     assert_eq!(
@@ -705,4 +694,85 @@ async fn permanently_timing_out_provider_stops_at_the_total_attempt_ceiling() {
     assert_eq!(attempts, asrv_storage::MAX_TOTAL_ATTEMPTS);
     assert_eq!(fixture.storage.list_dead_letter_jobs(10).unwrap().len(), 1);
     assert_eq!(fixture.storage.stats().unwrap().jobs.retry_exhausted, 1);
+}
+
+/// Drives the single queued job through every attempt its budget allows; `reply` picks each
+/// attempt's provider output. Returns the attempts that ran.
+async fn run_attempts(
+    fixture: &Fixture,
+    worker: &VmemEnricher,
+    reply: impl Fn(u32) -> Value,
+) -> u32 {
+    let mut clock = now().unwrap();
+    let mut ran = 0;
+    while let Some(lease) = fixture
+        .storage
+        .lease_next_job(clock, Duration::from_secs(45))
+        .unwrap()
+    {
+        ran += 1;
+        assert_eq!(lease.attempt, ran);
+        *fixture.outputs.lock().unwrap() = reply(lease.attempt);
+        if let Err(error) = worker.run(&fixture.storage, lease.clone()).await {
+            assert_eq!(error.job_class(), JobErrorClass::EnrichmentResponse);
+            assert!(
+                fixture
+                    .storage
+                    .fail_job(&lease, clock, error.job_class())
+                    .unwrap()
+            );
+        }
+        // Past fail_job's backoff, short of the dead-letter cooldown.
+        clock += 1 << 8;
+    }
+    ran
+}
+
+// An infer_link artifact with a field name GeneratedArtifact rejects.
+fn misnamed_link() -> Value {
+    json!([artifact(
+        json!({"kind":"infer_link","targetNoteStem":"target","rationale":"r"})
+    )])
+}
+
+#[tokio::test]
+async fn invalid_replies_retry_within_the_attempt_budget_until_one_validates() {
+    let fixture = Fixture::new().await;
+    fixture.seed("vault", "source", "A note.", PrivacyTier::Standard);
+    let worker = fixture.config(true, "1");
+    worker.queue(fixture.storage.as_ref()).unwrap();
+    let ran = run_attempts(&fixture, &worker, |attempt| match attempt {
+        1 | 2 => misnamed_link(),
+        _ => json!([artifact(json!({"kind":"summary","text":"A short note."}))]),
+    })
+    .await;
+    assert_eq!(ran, 3);
+    assert!(
+        fixture
+            .storage
+            .list_dead_letter_jobs(10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fixture.pending().len(), 1);
+}
+
+#[tokio::test]
+async fn persistently_invalid_replies_dead_letter_as_retry_exhausted() {
+    let fixture = Fixture::new().await;
+    fixture.seed("vault", "source", "A note.", PrivacyTier::Standard);
+    let worker = fixture.config(true, "1");
+    worker.queue(fixture.storage.as_ref()).unwrap();
+    let ran = run_attempts(&fixture, &worker, |_| misnamed_link()).await;
+    let [dead] = fixture
+        .storage
+        .list_dead_letter_jobs(10)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(ran, dead.attempts);
+    assert_eq!(dead.attempts, 3, "initial max_attempts");
+    assert_eq!(dead.error, JobErrorClass::EnrichmentResponse);
+    assert_eq!(dead.reason(), asrv_storage::RETRY_EXHAUSTED);
+    assert!(fixture.pending().is_empty());
 }
