@@ -427,3 +427,52 @@ async fn token_limit_and_timeout_settings_reach_the_request() {
     assert!(matches!(error, ProviderError::Request), "{error:?}");
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
+
+#[test]
+fn structured_prompt_names_every_artifact_field() {
+    use asrv_providers::{GeneratedArtifact, structured_prompt};
+    let table: &[(LlmTaskClass, &[&str], &[&str])] = &[
+        (
+            LlmTaskClass::DistillSession,
+            &["decision", "finding", "contract", "fail"],
+            &["text"],
+        ),
+        (
+            LlmTaskClass::AmemHygiene,
+            &["consolidate", "supersedes", "contradicts"],
+            &["text"],
+        ),
+        (LlmTaskClass::VmemEnrich, &["summary"], &["text"]),
+        (
+            LlmTaskClass::VmemEnrich,
+            &["infer_link"],
+            &["target", "rationale"],
+        ),
+        (
+            LlmTaskClass::VmemEnrich,
+            &["assertion"],
+            &["subject", "relation", "value", "validFrom", "evidenceQuote"],
+        ),
+    ];
+    for (task, kinds, fields) in table {
+        let prompt = structured_prompt(*task);
+        // Only the task clause counts: the shared preamble also says "text".
+        let clause = prompt.split_once("add no other fields. ").unwrap().1;
+        let words: Vec<&str> = clause
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .collect();
+        for kind in *kinds {
+            let mut artifact = json!({ "kind": kind });
+            for field in *fields {
+                artifact[*field] = json!("x");
+            }
+            // The table must match the wire schema exactly (deny_unknown_fields, required fields).
+            serde_json::from_value::<GeneratedArtifact>(artifact)
+                .unwrap_or_else(|e| panic!("{kind} table drifted from GeneratedArtifact: {e}"));
+            for name in std::iter::once(kind).chain(fields.iter()) {
+                assert!(words.contains(name), "{task:?} clause does not name {name}");
+            }
+        }
+    }
+    assert!(structured_prompt(LlmTaskClass::VmemEnrich).contains("infer_link with target"));
+}

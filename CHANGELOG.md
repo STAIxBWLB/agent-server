@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The structured LLM prompt now names every artifact field (for example `infer_link` with `target` and `rationale`), so on-prem models stop inventing field names that strict validation rejects as `enrichment_response`. The prompt hash is part of each enrichment recipe, so after upgrading every vmem note is enqueued once more under the new recipe, which also retries notes left dead-lettered by the old prompt, and amem hygiene pairs are queued again as the hygiene scan passes them. Expect one full round of vmem enrichment and hygiene LLM usage.
+
 ## 0.4.1
 
 - The default port moves from 8790 to 8796 for `asrv serve`, the client endpoint, the Console plugin, the image and Compose, because the Agent Console's local service uses 8790. `asrv health` and `asrv status` now read `ASRV_ENDPOINT` like the other client commands. Compose deployments keep their published host port with `ASRV_PORT=8790`; the container itself listens on 8796, so tunnels and clients on the Compose network move to `asrv:8796`. A server that keeps the old listener with `serve --port 8790`, the image included, also sets `ASRV_ENDPOINT=http://127.0.0.1:8790` so its clients and the image healthcheck reach it.
