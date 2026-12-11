@@ -32,6 +32,8 @@ const READ_JOB: &str =
 mod adec;
 #[path = "suite/advanced.rs"]
 mod advanced;
+#[path = "suite/ahub.rs"]
+mod ahub;
 #[path = "suite/ares.rs"]
 mod ares;
 #[path = "suite/arev.rs"]
@@ -175,6 +177,16 @@ mod sqlite_backend {
         );
     }
 
+    mod ahub {
+        use super::sqlite;
+        backend_tests!(
+            ahub,
+            sqlite,
+            true,
+            ahub_events_dedupe_and_cursor_advances_only_from_its_expected_value
+        );
+    }
+
     mod adec {
         use super::sqlite;
         backend_tests!(
@@ -283,6 +295,16 @@ mod postgres_backend {
             postgres,
             enabled(),
             arev_rows_dedupe_and_cursor_advances_only_from_its_expected_value
+        );
+    }
+
+    mod ahub {
+        use super::{enabled, postgres};
+        backend_tests!(
+            ahub,
+            postgres,
+            enabled(),
+            ahub_events_dedupe_and_cursor_advances_only_from_its_expected_value
         );
     }
 

@@ -1,5 +1,7 @@
 #[path = "push/adec.rs"]
 mod adec;
+#[path = "push/ahub.rs"]
+mod ahub;
 #[path = "push/capture.rs"]
 mod capture;
 
@@ -40,7 +42,7 @@ pub struct PushCommand {
     #[arg(
         long,
         value_name = "ID:DIR",
-        required_unless_present_any = ["amem_home", "arev", "adec", "ares"],
+        required_unless_present_any = ["amem_home", "arev", "adec", "ares", "ahub"],
         requires = "machine_id"
     )]
     vmem_vault: Vec<String>,
@@ -49,7 +51,7 @@ pub struct PushCommand {
     #[arg(long, value_name = "KEY", requires = "amem_home")]
     amem_project: Option<String>,
     /// Push only one opted-in finished session from the current amem project.
-    #[arg(long, value_name = "HASH", requires_all = ["amem_home", "amem_project"], conflicts_with_all = ["amem_reconcile", "vmem_vault", "arev", "adec", "ares"])]
+    #[arg(long, value_name = "HASH", requires_all = ["amem_home", "amem_project"], conflicts_with_all = ["amem_reconcile", "vmem_vault", "arev", "adec", "ares", "ahub"])]
     capture_session: Option<String>,
     /// Withdraw entries absent from this machine's complete amem project export.
     #[arg(long, requires_all = ["amem_home", "amem_project", "machine_id"])]
@@ -75,6 +77,14 @@ pub struct PushCommand {
     /// Refresh the full ares snapshot after editing study stream settings.
     #[arg(long, requires = "ares")]
     ares_refresh: bool,
+    /// Push agent-hub event rows of the project at DIR read through `ahub export --format jsonl --read-only` (v0.58.0+).
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "machine_id",
+        conflicts_with = "capture_session"
+    )]
+    ahub: Option<std::path::PathBuf>,
     #[arg(long)]
     dry_run: bool,
     #[arg(long)]
@@ -268,7 +278,11 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
     };
     let attribution = [
         cmd.machine_id.as_deref().filter(|_| {
-            cmd.capture_session.is_some() || cmd.arev || cmd.adec || cmd.ares.is_some()
+            cmd.capture_session.is_some()
+                || cmd.arev
+                || cmd.adec
+                || cmd.ares.is_some()
+                || cmd.ahub.is_some()
         }),
         cmd.amem_project
             .as_deref()
@@ -412,6 +426,35 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
             Err(error) => return Err(push_failure(error)),
         }
     }
+    let mut ahub_push = None;
+    if let Some(dir) = cmd.ahub.as_deref().filter(|_| !deferred) {
+        let machine = cmd
+            .machine_id
+            .as_deref()
+            .expect("clap requires a machine ID");
+        let (push, result) =
+            ahub::push(client.as_ref(), machine, dir, &policy, &mut counts).await?;
+        candidates += push.candidates;
+        if let Some(gap) = &push.gap {
+            if gap.kept {
+                eprintln!(
+                    "ahub export gap: reason={}; the export could not be read completely, so the cursor was kept and the next push reads this range again.",
+                    gap.reason
+                );
+            } else {
+                eprintln!(
+                    "ahub export gap: reason={}; agent-hub no longer holds those events, so the cursor moved past them.",
+                    gap.reason
+                );
+            }
+        }
+        ahub_push = Some(push);
+        match result {
+            Ok(()) => {}
+            Err(ApiError::Unreachable) if cmd.fail_open => deferred = true,
+            Err(error) => return Err(push_failure(error)),
+        }
+    }
     let mut vault_ids = std::collections::HashSet::new();
     for spec in &cmd.vmem_vault {
         if deferred {
@@ -475,6 +518,12 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
         result["aresCursorAdvanced"] = serde_json::json!(push.cursor_advanced);
         result["aresGap"] = serde_json::to_value(&push.gap).expect("gap is JSON");
     }
+    if let Some(push) = &ahub_push {
+        result["ahubProjectId"] = serde_json::json!(push.project_id);
+        result["ahubPages"] = serde_json::json!(push.pages);
+        result["ahubCursorAdvanced"] = serde_json::json!(push.cursor_advanced);
+        result["ahubGap"] = serde_json::to_value(&push.gap).expect("gap is JSON");
+    }
     let mut fields = vec![
         ("Candidates", candidates.to_string()),
         ("Uploaded", counts.uploaded.to_string()),
@@ -528,6 +577,17 @@ pub async fn run(cli: &Cli, cmd: &PushCommand) -> Result<(), Failure> {
                 "advanced".into()
             } else {
                 "unchanged".into()
+            },
+        ));
+    }
+    if let Some(push) = &ahub_push {
+        fields.push((
+            "Ahub cursor",
+            match (&push.gap, push.cursor_advanced) {
+                (Some(gap), _) if gap.kept => "kept (export gap)".into(),
+                (Some(_), _) => "advanced (past a lost range)".into(),
+                (None, true) => "advanced".into(),
+                (None, false) => "unchanged".into(),
             },
         ));
     }

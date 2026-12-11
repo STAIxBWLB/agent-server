@@ -1,0 +1,5 @@
+{"schema":"agent-hub.events-export/v1","projectId":"local:0123456789abcdef","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":0,"at":"2026-12-11T04:37:56.446Z","kind":"task","taskId":7,"pii":false,"private":false}
+{"schema":"agent-hub.events-export/v1","projectId":"local:0123456789abcdef","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":176,"at":"2026-12-11T04:37:56.446Z","kind":"turn_end","turnId":"t-1","usage":{"tokens":3400},"pii":false,"private":false}
+{"schema":"agent-hub.events-export/v1","projectId":"local:0123456789abcdef","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":286,"at":"2026-12-11T04:37:56.446Z","kind":"usage","usage":{"inputTokens":10,"outputTokens":5,"totalTokens":15},"pii":false,"private":false}
+{"schema":"agent-hub.events-export/v1","projectId":"local:0123456789abcdef","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":435,"at":"2026-12-11T04:37:56.446Z","kind":"pii_screen","pii":true,"private":false}
+{"type":"trailer","schema":"agent-hub.events-export/v1","exported":4,"nextCursor":"eyJlcG9jaCI6IjU5ZTQ5NjM4ZGZjNzdmNjNkZmZmZGQwNWNiZGQxMTE5Iiwib2Zmc2V0Ijo1MzZ9","complete":true}

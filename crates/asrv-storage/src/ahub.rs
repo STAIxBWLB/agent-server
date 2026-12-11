@@ -1,0 +1,92 @@
+//! Hub event rows read from `ahub export --format jsonl --read-only`
+//! (agent-hub.events-export/v1).
+//!
+//! Rows are content-free projections of the hub event log: kind, time, task and turn
+//! identifiers, token counters and the `pii`/`private` flags. Each row keeps the
+//! exporting machine, the hub project, the event-log epoch (the stream identity) and a
+//! content hash of the canonical export row.
+
+/// One event row, keyed by `(project, epoch, offset)`.
+pub struct AhubEvent<'a> {
+    pub epoch: &'a str,
+    pub offset: u64,
+    pub at: &'a str,
+    pub kind: &'a str,
+    pub task_id: Option<u64>,
+    pub turn_id: Option<&'a str>,
+    pub pii: bool,
+    pub private: bool,
+    pub content_sha256: &'a str,
+    /// The canonical export row as JSON.
+    pub row: &'a str,
+}
+
+/// Move the stored upstream cursor from `expected` to `next` in the same write.
+pub struct AhubCursorAdvance<'a> {
+    pub expected: Option<&'a str>,
+    pub next: &'a str,
+}
+
+pub struct AhubIngest<'a> {
+    pub machine_id: &'a str,
+    pub project_id: &'a str,
+    /// Cursor source, `ahub:<project>`.
+    pub source: &'a str,
+    pub events: &'a [AhubEvent<'a>],
+    pub cursor: Option<AhubCursorAdvance<'a>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AhubConflict {
+    /// A row with the same key already has a different content hash.
+    Row,
+    /// The stored cursor is not the one this collector started from.
+    Cursor,
+}
+
+impl std::fmt::Display for AhubConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Row => "an ahub event with the same key has different content",
+            Self::Cursor => "the stored ahub cursor moved since this export started",
+        })
+    }
+}
+
+impl std::error::Error for AhubConflict {}
+
+pub(crate) fn validate(batch: &AhubIngest<'_>) -> crate::Result<()> {
+    let text = |value: &str| {
+        !value.trim().is_empty()
+            && value.encode_utf16().count() <= 400
+            && !value.chars().any(char::is_control)
+    };
+    let hex = |value: &str, len: usize| {
+        value.len() == len
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let ok = text(batch.machine_id)
+        && text(batch.project_id)
+        && batch.source == format!("ahub:{}", batch.project_id)
+        && batch.events.iter().all(|e| {
+            hex(e.epoch, 32)
+                && e.offset <= i64::MAX as u64
+                && text(e.at)
+                && text(e.kind)
+                && e.turn_id.is_none_or(text)
+                && e.task_id.is_none_or(|id| id > 0 && id <= i64::MAX as u64)
+                && hex(e.content_sha256, 64)
+        })
+        && batch.cursor.as_ref().is_none_or(|c| {
+            !c.next.is_empty()
+                && c.next.len() <= 64 * 1024
+                && c.expected.is_none_or(|e| !e.is_empty())
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(asrv_index::IndexError::Invalid("invalid ahub ingest batch").into())
+    }
+}

@@ -2897,3 +2897,300 @@ fn collector_identifiers_allow_path_like_suffixes_and_refuse_sensitive_values() 
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn ahub_push_reads_the_export_in_the_project_and_moves_the_cursor_only_past_lost_ranges() {
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        os::unix::fs::PermissionsExt,
+        sync::{Arc, Mutex, mpsc},
+        time::Duration,
+    };
+
+    let data = tempdir().unwrap();
+    let fake = tempdir().unwrap();
+    let bin = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let executable = bin.path().join("ahub");
+    // A fake agent-hub: it logs its working directory and arguments, and prints the
+    // canned export page for the cursor it was given, with that page's exit code.
+    fs::write(
+        &executable,
+        format!(
+            r#"#!/bin/sh
+printf '%s|%s\n' "$PWD" "$*" >> '{dir}/args'
+if [ "$*" = '--version' ]; then
+    /bin/cat '{dir}/version'
+    exit 0
+fi
+cursor=start
+previous=
+for argument in "$@"; do
+    [ "$previous" = --cursor ] && cursor="$argument"
+    previous="$argument"
+done
+/bin/cat "{dir}/export-$cursor"
+code=0
+[ -f "{dir}/code-$cursor" ] && code=$(/bin/cat "{dir}/code-$cursor")
+exit $code
+"#,
+            dir = fake.path().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(fake.path().join("version"), "0.58.0\n").unwrap();
+    let page = include_str!("fixtures/ahub-v0.58.0-page.jsonl");
+    let rotated = include_str!("fixtures/ahub-v0.58.0-rotated.jsonl");
+    let waiting = include_str!("fixtures/ahub-v0.58.0-no-identity.jsonl");
+    let next = |export: &str| {
+        serde_json::from_str::<Value>(export.lines().last().unwrap()).unwrap()["nextCursor"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    fs::write(fake.path().join("export-start"), page).unwrap();
+    fs::write(fake.path().join(format!("export-{}", next(page))), rotated).unwrap();
+    fs::write(
+        fake.path().join(format!("export-{}", next(rotated))),
+        waiting,
+    )
+    .unwrap();
+    fs::write(fake.path().join(format!("code-{}", next(rotated))), "75").unwrap();
+
+    // A fake asrv server that stores the cursor it is told to advance, with the fence.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let stored: Arc<Mutex<Option<String>>> = Arc::default();
+    let server_cursor = Arc::clone(&stored);
+    let (uploads, received) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            let target = line.split(' ').nth(1).unwrap().to_owned();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                request.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; length];
+            request.read_exact(&mut bytes).unwrap();
+            let reply = if target.starts_with("/v1/ingest/ahub/cursor") {
+                assert!(
+                    target.contains("projectId=local%3A0123456789abcdef"),
+                    "{target}"
+                );
+                json!({"cursor":*server_cursor.lock().unwrap()})
+            } else {
+                let input: Value = serde_json::from_slice(&bytes).unwrap();
+                if let Some(cursor) = input.get("cursor") {
+                    let mut current = server_cursor.lock().unwrap();
+                    assert_eq!(cursor["expected"].as_str(), current.as_deref());
+                    *current = Some(cursor["next"].as_str().unwrap().to_owned());
+                }
+                let uploaded = input["rows"].as_array().unwrap().len();
+                uploads.send(input).unwrap();
+                json!({"uploaded":uploaded,"deduped":0,"droppedSecret":0,
+                    "droppedDenyPath":0,"droppedPii":0,"queuedEmbeddings":0})
+            };
+            let body = reply.to_string();
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    let push = || {
+        Command::new(env!("CARGO_BIN_EXE_asrv"))
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("ASRV_HOME", data.path())
+            .args(["push", "--ahub"])
+            .arg(project.path())
+            .args(["--machine-id", "fixture", "--endpoint", &endpoint, "--json"])
+            .output()
+            .unwrap()
+    };
+
+    // The first page names the project; its rows carry machine, project, epoch and hash.
+    let output = push();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ahubProjectId"], "local:0123456789abcdef");
+    assert_eq!(report["ahubCursorAdvanced"], true);
+    assert_eq!(report["ahubGap"], Value::Null);
+    let upload = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(upload["machineId"], "fixture");
+    assert_eq!(upload["rows"].as_array().unwrap().len(), 4);
+    assert_eq!(upload["rows"][0]["epoch"].as_str().unwrap().len(), 32);
+    assert_eq!(stored.lock().unwrap().as_deref(), Some(next(page).as_str()));
+
+    // A rotated range is gone upstream: rows after it are sent and the cursor moves past.
+    let output = push();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ahubGap"], json!({"reason":"rotated","kept":false}));
+    assert_eq!(report["ahubCursorAdvanced"], true);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ahub export gap"));
+    let upload = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(upload["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        stored.lock().unwrap().as_deref(),
+        Some(next(rotated).as_str())
+    );
+
+    // A log without identity yet (exit 75) sends nothing and keeps the cursor.
+    let output = push();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["ahubGap"],
+        json!({"reason":"no-identity","kept":true})
+    );
+    assert_eq!(report["ahubCursorAdvanced"], false);
+    assert!(received.try_iter().next().is_none());
+    assert_eq!(
+        stored.lock().unwrap().as_deref(),
+        Some(next(rotated).as_str())
+    );
+
+    // A refusal (person-only export asked from an agent session) fails the push.
+    fs::write(fake.path().join("export-start"), "").unwrap();
+    fs::write(fake.path().join("code-start"), "1").unwrap();
+    let refused = push();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("as the person"));
+
+    // Releases before the export are refused before any export runs.
+    fs::write(fake.path().join("version"), "0.57.0\n").unwrap();
+    let old = push();
+    assert!(!old.status.success());
+    assert!(String::from_utf8_lossy(&old.stderr).contains("0.58.0"));
+
+    // Every call ran in the project directory with the read-only export form, and the
+    // project directory was left untouched.
+    let dir = fs::canonicalize(project.path()).unwrap();
+    let args = fs::read_to_string(fake.path().join("args")).unwrap();
+    for line in args.lines() {
+        let (cwd, args) = line.split_once('|').unwrap();
+        assert_eq!(fs::canonicalize(cwd).unwrap(), dir);
+        assert!(args == "--version" || args.starts_with("export --format jsonl --read-only"));
+    }
+    assert_eq!(fs::read_dir(project.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn ahub_discovery_follows_the_cursor_past_a_row_free_unparsed_page() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data = tempdir().unwrap();
+    let fake = tempdir().unwrap();
+    let bin = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let executable = bin.path().join("ahub");
+    fs::write(
+        &executable,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{dir}/args'
+[ "$*" = '--version' ] && {{ echo 0.58.0; exit 0; }}
+cursor=start
+previous=
+for argument in "$@"; do
+    [ "$previous" = --cursor ] && cursor="$argument"
+    previous="$argument"
+done
+/bin/cat "{dir}/export-$cursor"
+"#,
+            dir = fake.path().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    // The log starts with a lost, unparsed range that fills the first page with no row.
+    let unparsed = include_str!("fixtures/ahub-v0.58.0-unparsed.jsonl");
+    let page = include_str!("fixtures/ahub-v0.58.0-page.jsonl");
+    let next =
+        serde_json::from_str::<Value>(unparsed.lines().last().unwrap()).unwrap()["nextCursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    fs::write(fake.path().join("export-start"), unparsed).unwrap();
+    fs::write(fake.path().join(format!("export-{next}")), page).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_asrv"))
+        .env_clear()
+        .env("PATH", bin.path())
+        .env("ASRV_HOME", data.path())
+        .args(["push", "--ahub"])
+        .arg(project.path())
+        .args(["--machine-id", "fixture", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ahubProjectId"], "local:0123456789abcdef");
+    assert_eq!(report["candidates"], 4);
+    let args = fs::read_to_string(fake.path().join("args")).unwrap();
+    assert!(args.contains(&format!("--cursor {next}")));
+    assert!(
+        args.lines().all(
+            |line| line == "--version" || line.starts_with("export --format jsonl --read-only")
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ahub_push_of_a_new_project_with_an_empty_log_succeeds_with_no_candidates() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data = tempdir().unwrap();
+    let fake = tempdir().unwrap();
+    let bin = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let executable = bin.path().join("ahub");
+    fs::write(
+        &executable,
+        format!(
+            "#!/bin/sh\n[ \"$*\" = '--version' ] && {{ echo 0.58.0; exit 0; }}\n/bin/cat '{}'\n",
+            fake.path().join("empty").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        fake.path().join("empty"),
+        include_str!("fixtures/ahub-v0.58.0-empty.jsonl"),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_asrv"))
+        .env_clear()
+        .env("PATH", bin.path())
+        .env("ASRV_HOME", data.path())
+        .args(["push", "--ahub"])
+        .arg(project.path())
+        .args(["--machine-id", "fixture", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["candidates"], 0);
+    assert_eq!(report["ahubGap"], Value::Null);
+    assert_eq!(report["ahubCursorAdvanced"], false);
+}

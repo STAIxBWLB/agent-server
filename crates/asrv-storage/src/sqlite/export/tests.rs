@@ -298,6 +298,32 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
         .unwrap();
     storage.mark_room_store(113).unwrap();
     storage
+        .ingest_ahub(
+            &crate::AhubIngest {
+                machine_id: "fixture",
+                project_id: "local:fixture",
+                source: "ahub:local:fixture",
+                events: &[crate::AhubEvent {
+                    epoch: "59e49638dfc77f63dfffdd05cbdd1119",
+                    offset: 0,
+                    at: "2026-12-11T00:00:00.000Z",
+                    kind: "task",
+                    task_id: Some(7),
+                    turn_id: None,
+                    pii: true,
+                    private: false,
+                    content_sha256: HASH,
+                    row: "{}",
+                }],
+                cursor: Some(crate::AhubCursorAdvance {
+                    expected: None,
+                    next: "cursor",
+                }),
+            },
+            114,
+        )
+        .unwrap();
+    storage
 }
 
 fn item_for_machine<'a>(key: &'a ItemKey, machine_id: &'a str) -> IndexItem<'a> {
@@ -528,7 +554,7 @@ fn migrates_schema_13_without_inventing_a_ledger_timestamp() {
 
 #[test]
 fn projects_capture_ares_and_takeover_at_their_schema_versions() {
-    for schema in [19, 20, 21] {
+    for schema in [19, 20, 21, 22, 23] {
         let data = tempfile::tempdir().unwrap();
         let path = data.path().join("server.db");
         asrv_index::open_with_migrations(&path, &crate::sqlite::MIGRATIONS[..schema]).unwrap();
@@ -544,6 +570,9 @@ fn projects_capture_ares_and_takeover_at_their_schema_versions() {
             }
             for table in ["ares_pending_owners", "ares_takeovers"] {
                 assert_eq!(includes(table), schema >= 21, "schema {schema}: {table}");
+            }
+            for table in ["ahub_events", "ahub_cursors"] {
+                assert_eq!(includes(table), schema >= 23, "schema {schema}: {table}");
             }
             Ok(())
         })
@@ -593,6 +622,10 @@ fn refuses_occupied_newer_target_families_for_schema_13() {
         (
             "adec_cursors",
             "INSERT INTO adec_cursors VALUES ('fixture','decision','cursor',1)",
+        ),
+        (
+            "ahub_cursors",
+            "INSERT INTO ahub_cursors VALUES ('fixture','ahub:local:fixture','cursor',1)",
         ),
         (
             "distill_jobs",

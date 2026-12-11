@@ -1,0 +1,247 @@
+//! `POST /v1/ingest/ahub`: content-free hub event rows from
+//! `ahub export --format jsonl --read-only` (agent-hub.events-export/v1, agent-hub v0.58.0).
+//!
+//! Rows are typed with unknown fields denied, so an export that starts carrying event
+//! text is refused instead of stored. Each row is attributed to the stamped machine,
+//! the exporting project, the event-log epoch and the content hash of its canonical
+//! form. The hub's own stores are only read through the export.
+
+use std::sync::Arc;
+
+use asrv_index::{ScreenItem, ScreenOutcome, ScreenPolicy, screen_item};
+use asrv_storage::{AhubConflict, AhubCursorAdvance, AhubEvent, AhubIngest};
+use axum::{
+    Extension, Json,
+    extract::{Query, State, rejection::JsonRejection},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{IngestCounts, MAX_INGEST_ITEMS, error, machine_forbidden, valid_id, valid_project_id};
+use crate::{auth::Authenticated, http::AppState, unix_seconds};
+
+pub const AHUB_EXPORT_SCHEMA: &str = "agent-hub.events-export/v1";
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AhubBundle {
+    pub machine_id: String,
+    pub project_id: String,
+    pub rows: Vec<AhubRow>,
+    /// Present only when the collector may move the stored cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<AhubCursor>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AhubCursor {
+    pub expected: Option<String>,
+    pub next: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AhubRow {
+    pub schema: String,
+    pub project_id: String,
+    pub epoch: String,
+    pub offset: u64,
+    pub at: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AhubUsage>,
+    pub pii: bool,
+    pub private: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AhubUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AhubCursorQuery {
+    machine_id: String,
+    project_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct AhubCursorState {
+    pub cursor: Option<String>,
+}
+
+pub fn ahub_source(project_id: &str) -> String {
+    format!("ahub:{project_id}")
+}
+
+/// Schema, project and stream identity of one exported row.
+pub fn ahub_row_valid(row: &AhubRow, project: &str) -> bool {
+    row.schema == AHUB_EXPORT_SCHEMA
+        && row.project_id == project
+        && row.epoch.len() == 32
+        && row
+            .epoch
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && row.offset <= i64::MAX as u64
+        && row.task_id.is_none_or(|id| id > 0 && id <= i64::MAX as u64)
+}
+
+pub fn screen_ahub(row: &AhubRow, policy: &ScreenPolicy) -> Result<(), asrv_index::DropCounts> {
+    let mut text: Vec<&str> = vec![&row.epoch, &row.at, &row.kind];
+    text.extend(row.turn_id.as_deref());
+    match screen_item(
+        ScreenItem {
+            text: &text,
+            paths: &[],
+        },
+        policy,
+    ) {
+        ScreenOutcome::Accepted(_) => Ok(()),
+        ScreenOutcome::Dropped(counts) => Err(counts),
+    }
+}
+
+fn content_hash(row: &AhubRow) -> (String, String) {
+    let json = serde_json::to_string(row).expect("typed rows serialize");
+    (format!("{:x}", Sha256::digest(json.as_bytes())), json)
+}
+
+pub(crate) async fn ingest_ahub(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Authenticated>,
+    input: Result<Json<AhubBundle>, JsonRejection>,
+) -> Response {
+    let Json(bundle) = match input {
+        Ok(bundle) => bundle,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return error(StatusCode::PAYLOAD_TOO_LARGE, "bundle_too_large");
+        }
+        Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_ahub_bundle"),
+    };
+    if !valid_id(&bundle.machine_id)
+        || !valid_project_id(&bundle.project_id)
+        || bundle.rows.len() > MAX_INGEST_ITEMS
+        || !bundle
+            .rows
+            .iter()
+            .all(|row| ahub_row_valid(row, &bundle.project_id))
+    {
+        return error(StatusCode::BAD_REQUEST, "invalid_ahub_bundle");
+    }
+    if !identity.can_write_machine(&bundle.machine_id) {
+        return machine_forbidden();
+    }
+    let Ok(policy) = state.write_screen_policy().await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable");
+    };
+    if !super::screen_envelope(&[&bundle.machine_id, &bundle.project_id], &policy) {
+        return super::envelope_refusal();
+    }
+    let response = tokio::task::spawn_blocking(move || {
+        let mut counts = IngestCounts::default();
+        let accepted: Vec<&AhubRow> = bundle
+            .rows
+            .iter()
+            .filter(|row| match screen_ahub(row, &policy) {
+                Ok(()) => true,
+                Err(dropped) => {
+                    counts.add_drop(dropped);
+                    false
+                }
+            })
+            .collect();
+        let hashed: Vec<(String, String)> = accepted.iter().map(|row| content_hash(row)).collect();
+        let events: Vec<AhubEvent<'_>> = accepted
+            .iter()
+            .zip(&hashed)
+            .map(|(row, (sha, json))| AhubEvent {
+                epoch: &row.epoch,
+                offset: row.offset,
+                at: &row.at,
+                kind: &row.kind,
+                task_id: row.task_id,
+                turn_id: row.turn_id.as_deref(),
+                pii: row.pii,
+                private: row.private,
+                content_sha256: sha,
+                row: json,
+            })
+            .collect();
+        let source = ahub_source(&bundle.project_id);
+        let report = state.storage.ingest_ahub(
+            &AhubIngest {
+                machine_id: &bundle.machine_id,
+                project_id: &bundle.project_id,
+                source: &source,
+                events: &events,
+                cursor: bundle.cursor.as_ref().map(|cursor| AhubCursorAdvance {
+                    expected: cursor.expected.as_deref(),
+                    next: &cursor.next,
+                }),
+            },
+            unix_seconds()?,
+        )?;
+        counts.uploaded = report.uploaded;
+        counts.deduped = report.deduped;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(counts)
+    })
+    .await;
+    match response {
+        Ok(Ok(counts)) => Json(counts).into_response(),
+        Ok(Err(failure)) => match failure.downcast_ref::<AhubConflict>() {
+            Some(AhubConflict::Cursor) => error(StatusCode::CONFLICT, "cursor_conflict"),
+            Some(AhubConflict::Row) => error(StatusCode::CONFLICT, "entry_conflict"),
+            None if failure.downcast_ref::<asrv_index::IndexError>().is_some() => {
+                error(StatusCode::BAD_REQUEST, "invalid_ahub_bundle")
+            }
+            None => error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
+        },
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
+    }
+}
+
+pub(crate) async fn ahub_cursor(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Authenticated>,
+    Query(query): Query<AhubCursorQuery>,
+) -> Response {
+    if !valid_id(&query.machine_id) || !valid_project_id(&query.project_id) {
+        return error(StatusCode::BAD_REQUEST, "invalid_cursor_scope");
+    }
+    if !identity.can_write_machine(&query.machine_id) {
+        return machine_forbidden();
+    }
+    let response = tokio::task::spawn_blocking(move || {
+        state
+            .storage
+            .ahub_cursor(&query.machine_id, &ahub_source(&query.project_id))
+    })
+    .await;
+    match response {
+        Ok(Ok(cursor)) => Json(AhubCursorState { cursor }).into_response(),
+        _ => error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
+    }
+}

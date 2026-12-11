@@ -13,6 +13,7 @@ use r2d2_postgres::PostgresConnectionManager;
 use crate::*;
 
 mod adec;
+mod ahub;
 mod ares;
 mod arev;
 mod capture;
@@ -50,6 +51,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         id INTEGER PRIMARY KEY CHECK (id = 1),
         created_at BIGINT NOT NULL
     );",
+    include_str!("postgres/ahub.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -728,6 +730,14 @@ impl StorageBackend for PostgresStorageBackend {
 
     fn arev_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {
         arev::cursor(&mut *self.client()?, machine_id, source)
+    }
+
+    fn ingest_ahub(&self, batch: &AhubIngest<'_>, now: i64) -> Result<IngestReport> {
+        self.write(|tx| ahub::ingest(tx, batch, now))
+    }
+
+    fn ahub_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {
+        ahub::cursor(&mut *self.client()?, machine_id, source)
     }
 
     fn ingest_adec(&self, batch: &AdecIngest<'_>, now: i64) -> Result<IngestReport> {

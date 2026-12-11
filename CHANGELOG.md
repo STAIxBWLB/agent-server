@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Push agent-hub event rows with `asrv push --ahub DIR` (agent-hub v0.58.0 or later). The collector reads only `ahub export --format jsonl --read-only` in the project directory, sends typed content-free rows (kind, time, task and turn IDs, token counters, `pii` and `private`) to `POST /v1/ingest/ahub` attributed to machine, project, event-log epoch and content hash, and moves its per-machine cursor after a complete page or past a range agent-hub no longer holds.
+- SQLite migration 23 and the matching PostgreSQL migration add the `ahub_events` and `ahub_cursors` tables, and `asrv storage migrate` accepts SQLite schemas 13 through 23. Back up the data directory before upgrading.
 - Relay agent-hub encrypted rooms (broker v1, agent-hub v0.55.0) at `/v1/rooms/<room>` on the asrv origin when `rooms.enabled` is set in `config.json`; the route returns 404 while disabled, the default. Hubs authenticate with the broker challenge and a signed roster instead of a bearer key, and Cloudflare Access still applies when configured. `rooms.publicUrl` must use `wss://` beyond loopback, and a public audience refuses to start without `rooms.owners`. Ciphertext, rosters and queues live in a separate `rooms.db` and never reach ingest, search or job tables. Back up `rooms.db` with the service stopped; a marker in server storage makes asrv refuse to start when it is missing, and `rooms.initialize` creates an empty store once.
 - SQLite migration 22 and the matching PostgreSQL migration add the room store marker on first start, and `asrv storage migrate` accepts SQLite schemas 13 through 22. Back up the data directory before upgrading.
 
