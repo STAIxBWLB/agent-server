@@ -258,6 +258,17 @@ async fn open_rooms(
     if marked && !settings.initialize && !data_dir.join("rooms.db").exists() {
         return Err(ServerError::RoomsStateMissing);
     }
+    if settings.initialize && data_dir.join("rooms.db").exists() {
+        // A left-over override would disable the guard on every later start.
+        log::emit(
+            log::Level::Warn,
+            "rooms.initialize_set",
+            &[(
+                "next",
+                "Remove rooms.initialize from config.json; rooms.db already exists.".into(),
+            )],
+        );
+    }
     let relay =
         RoomRelay::open(data_dir, settings, bound, ports).map_err(|_| ServerError::RoomsStore)?;
     if !marked {
@@ -283,7 +294,22 @@ struct RoomsRoute {
 fn rooms_router(relay: Arc<RoomRelay>, access: Option<Arc<AccessVerifier>>) -> Router {
     Router::new()
         .route("/v1/rooms/{room}", get(room_upgrade))
+        .route("/health", get(room_health))
+        // Bun's reference broker caps request bodies at 8 KiB.
+        .layer(DefaultBodyLimit::max(8192))
         .with_state(RoomsRoute { relay, access })
+}
+
+/// `GET /health` at the root audience, as the pinned broker serves it: hubs probe
+/// `rooms.publicUrl` + `health`. `/v1/health` keeps its own semantics.
+async fn room_health(parts: axum::http::request::Parts) -> Response {
+    if parts.headers.contains_key(header::ORIGIN) {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    if parts.uri.query().is_some() {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    Json(json!({"v": 1, "status": "ok"})).into_response()
 }
 
 async fn room_upgrade(

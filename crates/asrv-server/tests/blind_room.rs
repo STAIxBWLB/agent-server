@@ -719,6 +719,22 @@ async fn browser_origin_requests_refuse_before_roster_admission() {
         .unwrap();
     assert_eq!(response.status(), 403);
     assert_eq!(server.relay.stats().rooms, 0);
+    // The root audience serves the reference broker's health probe.
+    let root = reqwest::get(format!("{http}health")).await.unwrap();
+    assert_eq!(root.status(), 200);
+    assert_eq!(
+        root.json::<Value>().await.unwrap(),
+        json!({"v": 1, "status": "ok"})
+    );
+    let origin = reqwest::Client::new()
+        .get(format!("{http}health"))
+        .header("origin", "https://attacker.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(origin.status(), 403);
+    let query = reqwest::get(format!("{http}health?x=1")).await.unwrap();
+    assert_eq!(query.status(), 404);
     // GET /v1/health keeps its semantics with rooms enabled.
     let health = reqwest::get(format!("{http}v1/health")).await.unwrap();
     assert_eq!(health.status(), 200);
@@ -821,6 +837,8 @@ async fn route_is_absent_while_disabled_and_refuses_queries_bad_rooms_and_plain_
         .await
         .unwrap();
     assert_eq!(disabled.status(), 404);
+    let root_health = reqwest::get(format!("{http}health")).await.unwrap();
+    assert_eq!(root_health.status(), 404);
     assert!(!dir.path().join("rooms.db").exists());
     running.stop().await.unwrap();
 
