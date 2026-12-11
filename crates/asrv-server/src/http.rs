@@ -140,16 +140,6 @@ pub async fn start(config: ServerConfig, ports: RoomPorts) -> Result<Running, Se
         return Err(ServerError::AuthenticationRequired);
     }
 
-    // Durable room pins and queues must not silently restart from an empty rooms.db, for
-    // example after restoring a backup that omitted it.
-    if rooms_config
-        .as_ref()
-        .is_some_and(|settings| !settings.initialize)
-        && config.data_dir.join("server.db").exists()
-        && !config.data_dir.join("rooms.db").exists()
-    {
-        return Err(ServerError::RoomsStateMissing);
-    }
     let (storage, storage_driver) = open_worker_storage(config.data_dir.clone()).await?;
     let tcp = match TcpListener::bind(config.address).await {
         Ok(tcp) => tcp,
@@ -163,13 +153,15 @@ pub async fn start(config: ServerConfig, ports: RoomPorts) -> Result<Running, Se
     let port = bound.port();
     let rooms = match rooms_config {
         None => None,
-        Some(settings) => match RoomRelay::open(&config.data_dir, settings, bound, ports) {
-            Ok(relay) => Some(relay),
-            Err(_) => {
-                let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
-                return Err(ServerError::RoomsStore);
+        Some(settings) => {
+            match open_rooms(&storage, &config.data_dir, settings, bound, ports).await {
+                Ok(relay) => Some(relay),
+                Err(error) => {
+                    let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
+                    return Err(error);
+                }
             }
-        },
+        }
     };
     let listener = BoundedListener {
         tcp,
@@ -246,6 +238,38 @@ pub async fn start(config: ServerConfig, ports: RoomPorts) -> Result<Running, Se
         shutdown,
         task,
     })
+}
+
+/// Opens the relay store. A marker in server storage (either driver) records that this
+/// deployment created `rooms.db`, so a restore that omitted it refuses to start instead of
+/// silently forgetting owner and epoch pins. `rooms.initialize` overrides that once.
+async fn open_rooms(
+    storage: &Arc<dyn StorageBackend>,
+    data_dir: &std::path::Path,
+    settings: crate::broker::blind_room::RoomsSettings,
+    bound: SocketAddr,
+    ports: RoomPorts,
+) -> Result<Arc<RoomRelay>, ServerError> {
+    let marker = Arc::clone(storage);
+    let marked = tokio::task::spawn_blocking(move || marker.room_store_marked())
+        .await
+        .map_err(|_| ServerError::Storage)?
+        .map_err(|_| ServerError::Storage)?;
+    if marked && !settings.initialize && !data_dir.join("rooms.db").exists() {
+        return Err(ServerError::RoomsStateMissing);
+    }
+    let relay =
+        RoomRelay::open(data_dir, settings, bound, ports).map_err(|_| ServerError::RoomsStore)?;
+    if !marked {
+        let now = crate::unix_seconds()?;
+        let marker = Arc::clone(storage);
+        let written = tokio::task::spawn_blocking(move || marker.mark_room_store(now)).await;
+        if !matches!(written, Ok(Ok(()))) {
+            relay.stop();
+            return Err(ServerError::Storage);
+        }
+    }
+    Ok(relay)
 }
 
 #[derive(Clone)]
@@ -1158,6 +1182,59 @@ mod tests {
     use std::future::pending;
 
     use super::*;
+
+    /// PostgreSQL-style layout: server storage lives outside the data directory, so only the
+    /// storage marker can show that a missing rooms.db was lost rather than never created.
+    #[tokio::test]
+    async fn room_store_marker_guards_a_data_directory_without_server_db() {
+        let database = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StorageBackend> =
+            Arc::new(SqliteStorageBackend::open(database.path()).unwrap());
+        let settings = |rooms: serde_json::Value| {
+            serde_json::from_value::<RoomsConfig>(rooms)
+                .unwrap()
+                .validate("127.0.0.1:0".parse().unwrap())
+                .unwrap()
+                .unwrap()
+        };
+        let bound: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let relay = open_rooms(
+            &storage,
+            data.path(),
+            settings(json!({"enabled": true})),
+            bound,
+            RoomPorts::default(),
+        )
+        .await
+        .unwrap();
+        relay.stop();
+        assert!(storage.room_store_marked().unwrap());
+        assert!(!data.path().join("server.db").exists());
+        std::fs::remove_file(data.path().join("rooms.db")).unwrap();
+        let refused = open_rooms(
+            &storage,
+            data.path(),
+            settings(json!({"enabled": true})),
+            bound,
+            RoomPorts::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(refused, ServerError::RoomsStateMissing));
+        assert!(!data.path().join("rooms.db").exists());
+        let relay = open_rooms(
+            &storage,
+            data.path(),
+            settings(json!({"enabled": true, "initialize": true})),
+            bound,
+            RoomPorts::default(),
+        )
+        .await
+        .unwrap();
+        relay.stop();
+    }
 
     #[test]
     fn job_events_follow_the_committed_finish() {

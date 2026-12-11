@@ -46,6 +46,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("postgres/capture_proposals.sql"),
     include_str!("postgres/ares.sql"),
     include_str!("postgres/ares_takeover.sql"),
+    "CREATE TABLE IF NOT EXISTS room_store_marker (
+        id SMALLINT PRIMARY KEY CHECK (id = 1),
+        created_at BIGINT NOT NULL
+    );",
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -337,6 +341,21 @@ impl StorageBackend for PostgresStorageBackend {
                 .query_one("SELECT version FROM schema_version", &[])?
                 .get::<_, i32>(0),
         )?)
+    }
+
+    fn room_store_marked(&self) -> Result<bool> {
+        Ok(self
+            .client()?
+            .query_one("SELECT EXISTS(SELECT 1 FROM room_store_marker)", &[])?
+            .get(0))
+    }
+
+    fn mark_room_store(&self, now: i64) -> Result<()> {
+        self.client()?.execute(
+            "INSERT INTO room_store_marker (id, created_at) VALUES (1, $1) ON CONFLICT (id) DO NOTHING",
+            &[&now],
+        )?;
+        Ok(())
     }
 
     fn stats(&self) -> Result<Stats> {

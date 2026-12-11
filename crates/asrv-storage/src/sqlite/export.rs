@@ -56,6 +56,7 @@ fn source_preflight(source: &Connection) -> MigrationResult<(u32, SkippedStages,
         let name = row.map_err(|_| MigrationError::Source)?;
         if (schema < 20 && matches!(name.as_str(), "ares_links" | "ares_cursors"))
             || (schema < 21 && matches!(name.as_str(), "ares_pending_owners" | "ares_takeovers"))
+            || (schema < 22 && name == "room_store_marker")
             || (!tables::SOURCE_TABLES.contains(&name.as_str())
                 && !matches!(name.as_str(), "sqlite_schema" | "adec_shadows"))
         {
@@ -168,6 +169,7 @@ impl Snapshot<'_> {
                         "ares_pending_owners" | "ares_takeovers"
                     )
             })
+            .filter(|projection| self.schema >= 22 || projection.table.name != "room_store_marker")
             .map(|mut projection| {
                 if self.schema == 13 && projection.table.name == "llm_usage" {
                     projection.query = "SELECT id,job_id,task_class,provider,model,prompt_tokens,

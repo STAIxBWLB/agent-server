@@ -77,7 +77,7 @@ pub struct RoomsConfig {
     pub owners: Option<Vec<String>>,
     #[serde(default)]
     pub limits: RoomLimitsConfig,
-    /// Allows creating a missing `rooms.db` beside an existing `server.db`, once.
+    /// Allows creating an empty `rooms.db` once although server storage records an earlier one.
     #[serde(default)]
     pub initialize: bool,
 }

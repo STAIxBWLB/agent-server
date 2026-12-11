@@ -133,7 +133,7 @@ pub enum ServerError {
     )]
     RoomsStore,
     #[error(
-        "rooms.db is missing beside an existing server.db. Restore rooms.db from the same backup, or set rooms.initialize to true for one start to create an empty room store."
+        "rooms.db is missing, but server storage records that this deployment created it. Restore rooms.db from the same backup, or set rooms.initialize to true for one start to create an empty room store."
     )]
     RoomsStateMissing,
     #[error("Cannot load screening policy: {0}. Check denyPaths and piiPatterns in config.json.")]

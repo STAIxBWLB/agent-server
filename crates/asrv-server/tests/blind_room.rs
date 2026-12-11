@@ -725,11 +725,25 @@ async fn browser_origin_requests_refuse_before_roster_admission() {
 }
 
 /// A restore that omits rooms.db refuses to start instead of forgetting owner and epoch pins.
+/// The evidence is a marker in server storage; `http::tests` covers storage held outside the
+/// data directory, as with PostgreSQL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_missing_rooms_store_beside_existing_server_state_refuses_to_start() {
+async fn a_missing_rooms_store_with_a_storage_marker_refuses_to_start() {
     let dir = tempfile::tempdir().unwrap();
+    // Enabling rooms on existing server state without a marker creates the store.
+    let running = start(
+        server_config(dir.path(), "127.0.0.1:0"),
+        RoomPorts::default(),
+    )
+    .await
+    .unwrap();
+    running.stop().await.unwrap();
     let mut server = setup(dir.path(), Options::default()).await;
     server.stop().await;
+    let storage = SqliteStorageBackend::open(dir.path()).unwrap();
+    assert!(storage.room_store_marked().unwrap());
+    storage.close().unwrap();
+
     std::fs::remove_file(dir.path().join("rooms.db")).unwrap();
     let refused = start(
         server_config(dir.path(), "127.0.0.1:0"),
@@ -743,7 +757,8 @@ async fn a_missing_rooms_store_beside_existing_server_state_refuses_to_start() {
         asrv_server::ServerError::RoomsStateMissing
     ));
     assert!(!dir.path().join("rooms.db").exists());
-    // An explicit one-time initialize creates an empty store.
+
+    // An explicit one-time initialize creates an empty store; later starts need no flag.
     write_config(dir.path(), json!({"enabled": true, "initialize": true}));
     let running = start(
         server_config(dir.path(), "127.0.0.1:0"),

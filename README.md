@@ -107,7 +107,7 @@ The relay never sees plaintext or keys. It stores only ciphertext frames, public
 
 - `rooms.publicUrl`: the audience hubs sign, such as `wss://relay.example/`. It is required when asrv listens beyond loopback and must use `wss://`. On loopback it defaults to `ws://127.0.0.1:<port>/`.
 - `rooms.owners`: up to 64 owner signing fingerprints (lowercase hex SHA-256) allowed to create rooms. A non-loopback listener or a `wss://` audience refuses to start without it. Existing roster membership stays authoritative.
-- `rooms.initialize`: set to `true` for one start to create an empty `rooms.db` beside an existing `server.db`, then remove it. Without it, asrv refuses to start when `rooms.db` is missing next to existing server state, so a restore that omitted it cannot silently forget owner and epoch pins. A new data directory creates `rooms.db` without it.
+- `rooms.initialize`: set to `true` for one start to create an empty `rooms.db` after it was lost, then remove it. When asrv first creates `rooms.db`, it records a marker in server storage (SQLite or PostgreSQL). If that marker exists and `rooms.db` is missing, for example after a restore that omitted it, asrv refuses to start rather than silently forgetting owner and epoch pins.
 - `rooms.limits`: optional `rooms`, `queuedPerRoom`, `queuedGlobal`, `packetBytes`, `queuedBytesPerRoom` and `queueTtlMs`, each positive and at most the broker ceiling.
 
 A full queue refuses new frames with `queue_full` and never evicts an accepted frame. Ephemeral presence and codec features reach only hubs that opt in with the `x-agent-hub-ephemeral: 1` and `x-agent-hub-codecs: 1` upgrade headers. Room sockets stay open past the HTTP connection deadline and close after 60 seconds without traffic.
