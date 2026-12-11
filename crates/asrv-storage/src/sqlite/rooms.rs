@@ -1107,19 +1107,24 @@ impl RoomsStore {
             }
             let current_keys = member_key_map(&state_ref.current.members);
             let proof_keys = member_key_map(&roster.members);
-            let online = online_recipients.iter().collect::<HashSet<_>>();
+            let online = online_recipients
+                .iter()
+                .map(String::as_str)
+                .collect::<HashSet<_>>();
             let mut recipients = proof
                 .recipients
                 .iter()
                 .filter(|recipient| {
                     current_keys.contains_key(*recipient)
                         && current_keys.get(*recipient) == proof_keys.get(*recipient)
-                        && (!proof.ephemeral || online.contains(recipient))
                 })
                 .cloned()
                 .collect::<Vec<_>>();
             recipients.sort();
             recipients.dedup();
+            if recipients.is_empty() {
+                return store_fail(BrokerStoreCode::Untrusted);
+            }
             let retained: Option<String> = tx
                 .query_row(
                     "SELECT digest FROM queued_frames WHERE room=?1 AND sender=?2 AND seq=?3",
@@ -1174,6 +1179,7 @@ impl RoomsStore {
                             None,
                             Some(proof.codec_features),
                         )?;
+                        recipients.retain(|recipient| online.contains(recipient.as_str()));
                     }
                     let (total_count, total_bytes): (i64, i64) = tx
                         .query_row(
@@ -2553,6 +2559,65 @@ mod tests {
                 .unwrap_err()
                 .code,
             BrokerStoreCode::Untrusted
+        );
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn durable_frame_with_only_revoked_recipients_is_refused_before_sender_floor() {
+        let fixture = fixture();
+        let dir = tempdir().unwrap();
+        let now = Arc::new(AtomicI64::new(20_000));
+        let current = roster(&fixture, false);
+        let owner = fixture["owner"].as_str().unwrap();
+        let guest = fixture["guest"].as_str().unwrap().to_owned();
+        let store = open_with_time(dir.path(), BrokerLimits::default(), now).unwrap();
+        store.install(&current, owner).unwrap();
+
+        // Narrow this in-module proof to model the post-rotation member map after guest revocation.
+        let mut rotated = roster(&fixture, true);
+        rotated.members.retain(|member| member.fingerprint == owner);
+        store.install(&rotated, owner).unwrap();
+        let previous = frame(&fixture, &current, "previousSeq3");
+        let online = std::slice::from_ref(&guest);
+
+        for _ in 0..2 {
+            assert_eq!(
+                store.enqueue(&previous, owner, online).unwrap_err().code,
+                BrokerStoreCode::Untrusted
+            );
+        }
+        assert_eq!(store.stats().unwrap().queued_frames, 0);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn ephemeral_frame_may_filter_to_no_online_recipients() {
+        let fixture = fixture();
+        let dir = tempdir().unwrap();
+        let now = Arc::new(AtomicI64::new(20_000));
+        let current = roster(&fixture, false);
+        let owner = fixture["owner"].as_str().unwrap();
+        let store = open_with_time(dir.path(), BrokerLimits::default(), now).unwrap();
+        store.install(&current, owner).unwrap();
+
+        // This unit test toggles the private marker to exercise the online filter;
+        // verify_public_frame derives the production proof bit from its signed wire.
+        let mut ephemeral = frame(&fixture, &current, "seq1");
+        ephemeral.ephemeral = true;
+        let no_online_recipients = [];
+        assert!(
+            !store
+                .enqueue(&ephemeral, owner, &no_online_recipients)
+                .unwrap()
+                .duplicate
+        );
+        assert_eq!(store.stats().unwrap().queued_frames, 0);
+        assert!(
+            store
+                .enqueue(&ephemeral, owner, &no_online_recipients)
+                .unwrap()
+                .duplicate
         );
         store.close().unwrap();
     }
