@@ -462,9 +462,9 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         tokio::task::spawn_blocking(move || {
             let stats = storage.stats()?;
             let mut reasons = serde_json::Map::new();
-            for (class, count) in storage.dead_letter_classes()? {
+            for (class, exhausted, count) in storage.dead_letter_classes()? {
                 let entry = reasons
-                    .entry(class.dead_letter_reason())
+                    .entry(class.dead_letter_reason(exhausted))
                     .or_insert(json!(0));
                 *entry = json!(entry.as_u64().unwrap_or_default() + count);
             }

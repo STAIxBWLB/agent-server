@@ -129,26 +129,26 @@ pub(super) fn fail(
 }
 
 pub(super) fn dead(client: &mut Client, limit: u32) -> Result<Vec<DeadLetter>> {
-    client.query("SELECT id,kind,attempts,error_class FROM jobs WHERE state='dead_letter' ORDER BY id LIMIT $1",
+    client.query("SELECT id,kind,attempts,error_class,attempts>=max_attempts FROM jobs WHERE state='dead_letter' ORDER BY id LIMIT $1",
         &[&i64::from(limit)])?.into_iter().map(|row| {
         let error = JobErrorClass::from_storage(row.get::<_, &str>(3))
             .ok_or(IndexError::Corrupt("unknown job error class"))?;
-        Ok(DeadLetter {id:row.get(0),kind:row.get(1),attempts:u32::try_from(row.get::<_,i64>(2))?,error})
+        Ok(DeadLetter {id:row.get(0),kind:row.get(1),attempts:u32::try_from(row.get::<_,i64>(2))?,error,exhausted:row.get(4)})
     }).collect()
 }
 
-pub(super) fn dead_classes(client: &mut Client) -> Result<Vec<(JobErrorClass, u64)>> {
+pub(super) fn dead_classes(client: &mut Client) -> Result<Vec<(JobErrorClass, bool, u64)>> {
     client
         .query(
-            "SELECT error_class, count(*) FROM jobs WHERE state='dead_letter'
-             GROUP BY 1 ORDER BY 1",
+            "SELECT error_class, attempts>=max_attempts, count(*) FROM jobs WHERE state='dead_letter'
+             GROUP BY 1, 2 ORDER BY 1, 2",
             &[],
         )?
         .into_iter()
         .map(|row| {
             let class = JobErrorClass::from_storage(row.get::<_, &str>(0))
                 .ok_or(IndexError::Corrupt("unknown job error class"))?;
-            Ok((class, u64::try_from(row.get::<_, i64>(1))?))
+            Ok((class, row.get(1), u64::try_from(row.get::<_, i64>(2))?))
         })
         .collect()
 }

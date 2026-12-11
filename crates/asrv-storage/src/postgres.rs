@@ -687,7 +687,7 @@ impl StorageBackend for PostgresStorageBackend {
         jobs::dead(&mut *self.client()?, limit)
     }
 
-    fn dead_letter_classes(&self) -> Result<Vec<(JobErrorClass, u64)>> {
+    fn dead_letter_classes(&self) -> Result<Vec<(JobErrorClass, bool, u64)>> {
         jobs::dead_classes(&mut *self.client()?)
     }
 

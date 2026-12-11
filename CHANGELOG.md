@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- An invalid structured LLM reply (`enrichment_response`) no longer dead-letters a vmem enrichment or amem hygiene job on the first attempt. The job retries with the existing backoff within its attempt budget and, if every attempt fails, dead-letters with reason `retry_exhausted`, so `asrv jobs list` shows `retry_exhausted (enrichment_response)` and `GET /v1/status` counts it under `jobs.deadLetterReasons`. `jobs.retryExhausted` still counts only jobs that reached the 30-attempt ceiling. Input, configuration, credential and response-model mismatch failures stay terminal.
+- An invalid structured LLM reply (`enrichment_response`) no longer dead-letters a vmem enrichment or amem hygiene job on the first attempt. The job retries with the existing backoff within its attempt budget and, if every attempt fails, dead-letters with reason `retry_exhausted`, so `asrv jobs list` shows `retry_exhausted (enrichment_response)` and `GET /v1/status` counts it under `jobs.deadLetterReasons`. `jobs.retryExhausted` still counts only jobs that reached the 30-attempt ceiling. Input, configuration, credential and response-model mismatch failures stay terminal. Jobs that 0.4.1 or earlier dead-lettered on their first invalid reply keep the reason `enrichment_response`, because they did not spend their budget.
 
 ## 0.4.1
 
