@@ -296,6 +296,7 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
     storage
         .take_over_study(transferred_study, "other", 112)
         .unwrap();
+    storage.mark_room_store(113).unwrap();
     storage
 }
 
@@ -369,6 +370,8 @@ fn copies_canonical_rows_and_matches_read_apis() {
     }
 
     let postgres = PostgresStorageBackend::connect(&url, &schema).unwrap();
+    assert!(sqlite.room_store_marked().unwrap());
+    assert!(postgres.room_store_marked().unwrap());
     assert_eq!(
         sqlite.vmem_hashes("vault").unwrap(),
         postgres.vmem_hashes("vault").unwrap()
