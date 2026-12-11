@@ -47,7 +47,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("postgres/ares.sql"),
     include_str!("postgres/ares_takeover.sql"),
     "CREATE TABLE IF NOT EXISTS room_store_marker (
-        id SMALLINT PRIMARY KEY CHECK (id = 1),
+        id INTEGER PRIMARY KEY CHECK (id = 1),
         created_at BIGINT NOT NULL
     );",
 ];
