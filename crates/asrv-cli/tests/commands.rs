@@ -3300,3 +3300,43 @@ done
         Some(next(unparsed).as_str())
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn ahub_push_of_a_new_project_with_an_empty_log_succeeds_with_no_candidates() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data = tempdir().unwrap();
+    let fake = tempdir().unwrap();
+    let bin = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let executable = bin.path().join("ahub");
+    fs::write(
+        &executable,
+        format!(
+            "#!/bin/sh\n[ \"$*\" = '--version' ] && {{ echo 0.58.0; exit 0; }}\n/bin/cat '{}'\n",
+            fake.path().join("empty").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        fake.path().join("empty"),
+        include_str!("fixtures/ahub-v0.58.0-empty.jsonl"),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_asrv"))
+        .env_clear()
+        .env("PATH", bin.path())
+        .env("ASRV_HOME", data.path())
+        .args(["push", "--ahub"])
+        .arg(project.path())
+        .args(["--machine-id", "fixture", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["candidates"], 0);
+    assert_eq!(report["ahubGap"], Value::Null);
+    assert_eq!(report["ahubCursorAdvanced"], false);
+}

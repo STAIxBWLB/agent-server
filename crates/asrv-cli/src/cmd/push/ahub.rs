@@ -173,7 +173,10 @@ fn parse_page(output: &Output) -> Result<Page, Failure> {
         || !rows
             .iter()
             .all(|row| ahub_row_valid(row, project.as_deref().unwrap_or_default()))
-        || (trailer.complete && (trailer.reason.is_some() || trailer.next_cursor.is_none()))
+        // An empty or absent log has no epoch yet: complete, no row and no cursor.
+        || (trailer.complete
+            && (trailer.reason.is_some()
+                || (trailer.next_cursor.is_none() && trailer.exported > 0)))
         || (trailer.permanent_gap() && trailer.next_cursor.is_none())
     {
         return Err(invalid());
@@ -329,6 +332,14 @@ mod tests {
         include_str!("../../../tests/fixtures/ahub-v0.58.0-rotated.jsonl");
     const NO_IDENTITY_FIXTURE: &str =
         include_str!("../../../tests/fixtures/ahub-v0.58.0-no-identity.jsonl");
+    const EMPTY_FIXTURE: &str = include_str!("../../../tests/fixtures/ahub-v0.58.0-empty.jsonl");
+
+    #[test]
+    fn accepts_the_empty_log_page() {
+        let page = parse_page(&output(EMPTY_FIXTURE, 0)).ok().unwrap();
+        assert!(page.rows.is_empty() && page.trailer.complete);
+        assert_eq!(page.trailer.next_cursor, None);
+    }
 
     fn output(text: &str, code: i32) -> Output {
         Output {
