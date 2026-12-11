@@ -1,5 +1,6 @@
 //! Broker v1 wire contracts used by the room transport.
 
+pub mod blind_room;
 pub mod protocol;
 
 pub use protocol::{

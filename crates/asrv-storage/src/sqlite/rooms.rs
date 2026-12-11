@@ -842,7 +842,9 @@ impl RoomsStore {
         Self::open_with_clock(data_dir, limits, Arc::new(now_ms))
     }
 
-    fn open_with_clock(
+    /// Opens the store with an injected millisecond clock. The relay passes its own clock so
+    /// challenge, roster and queue deadlines share one time source.
+    pub fn open_with_clock(
         data_dir: &Path,
         limits: BrokerLimits,
         clock: Arc<dyn Fn() -> i64 + Send + Sync>,

@@ -10,8 +10,9 @@ time = { version = "0.3", features = ["formatting"] }
 asrv-index.workspace = true
 asrv-storage.workspace = true
 asrv-providers.workspace = true
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.3"
 hex = "0.4"
 jsonwebtoken = "9"
@@ -32,4 +33,5 @@ url = "2"
 postgres = ["asrv-storage/postgres"]
 
 [dev-dependencies]
+tokio-tungstenite = "0.29"
 tokio = { workspace = true, features = ["test-util"] }
