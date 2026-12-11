@@ -724,6 +724,34 @@ async fn browser_origin_requests_refuse_before_roster_admission() {
     assert_eq!(health.status(), 200);
 }
 
+/// Room sockets return their HTTP connection slot, so a full relay never starves the API.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_set_of_room_sockets_leaves_the_http_listener_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = setup(dir.path(), Options::default()).await;
+    let room = b64(&random(32));
+    let mut sockets = Vec::new();
+    for _ in 0..128 {
+        let mut socket = BrokerClient::connect(&server.url, &room, &[])
+            .await
+            .unwrap();
+        socket.take("challenge").await;
+        sockets.push(socket);
+    }
+    assert_eq!(server.relay.stats().connections, 128);
+    let http = server.url.replace("ws:", "http:");
+    let health = tokio::time::timeout(WAIT, reqwest::get(format!("{http}v1/health")))
+        .await
+        .expect("HTTP listener has free slots")
+        .unwrap();
+    assert_eq!(health.status(), 200);
+    let busy = reqwest::get(format!("{http}v1/rooms/{room}"))
+        .await
+        .unwrap();
+    assert_eq!(busy.status(), 503);
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn route_is_absent_while_disabled_and_refuses_queries_bad_rooms_and_plain_http() {
     let dir = tempfile::tempdir().unwrap();

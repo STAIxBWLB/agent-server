@@ -1037,7 +1037,7 @@ impl Listener for BoundedListener {
                         tcp,
                         deadline: Box::pin(sleep(self.lifetime)),
                         released: Arc::new(AtomicBool::new(false)),
-                        _permit: permit,
+                        permit: Arc::new(std::sync::Mutex::new(Some(permit))),
                     },
                     address,
                 );
@@ -1056,22 +1056,37 @@ struct BoundedStream {
     deadline: Pin<Box<Sleep>>,
     /// Set once a room WebSocket upgrade takes over this connection's liveness.
     released: Arc<AtomicBool>,
-    _permit: OwnedSemaphorePermit,
+    /// The HTTP connection slot; a room upgrade returns it so sockets never starve HTTP.
+    permit: Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>,
 }
 
 /// Per-connection handle that lets a room upgrade lift the HTTP connection deadline.
 #[derive(Clone)]
-pub(crate) struct ConnectionLifetime(Arc<AtomicBool>);
+pub(crate) struct ConnectionLifetime {
+    released: Arc<AtomicBool>,
+    permit: Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>,
+}
 
 impl ConnectionLifetime {
+    /// Lifts the HTTP deadline and frees the HTTP connection slot. Room sockets are bounded
+    /// by the relay's own connection limit instead.
     fn release(&self) {
-        self.0.store(true, Ordering::Release);
+        self.released.store(true, Ordering::Release);
+        drop(
+            self.permit
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take(),
+        );
     }
 }
 
 impl Connected<IncomingStream<'_, BoundedListener>> for ConnectionLifetime {
     fn connect_info(stream: IncomingStream<'_, BoundedListener>) -> Self {
-        Self(Arc::clone(&stream.io().released))
+        Self {
+            released: Arc::clone(&stream.io().released),
+            permit: Arc::clone(&stream.io().permit),
+        }
     }
 }
 
