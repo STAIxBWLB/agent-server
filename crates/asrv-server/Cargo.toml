@@ -16,6 +16,7 @@ getrandom = "0.3"
 hex = "0.4"
 jsonwebtoken = "9"
 reqwest.workspace = true
+ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
@@ -25,6 +26,7 @@ thiserror = "2"
 tokio = { workspace = true, features = ["sync"] }
 
 tower = { version = "0.5", features = ["util"] }
+url = "2"
 
 [features]
 postgres = ["asrv-storage/postgres"]

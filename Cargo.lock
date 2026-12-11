@@ -144,6 +144,7 @@ dependencies = [
  "hex",
  "jsonwebtoken",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -153,6 +154,7 @@ dependencies = [
  "time",
  "tokio",
  "tower",
+ "url",
 ]
 
 [[package]]
@@ -160,11 +162,14 @@ name = "asrv-storage"
 version = "0.4.2"
 dependencies = [
  "asrv-index",
+ "base64 0.22.1",
+ "hex",
  "native-tls",
  "postgres",
  "postgres-native-tls",
  "r2d2",
  "r2d2_postgres",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
