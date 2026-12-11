@@ -16,9 +16,6 @@ use serde::Deserialize;
 
 use super::*;
 
-#[path = "ahub/project.rs"]
-mod project;
-
 /// The first agent-hub release with the read-only events export (agent-hub#1959).
 pub(super) const AHUB_MIN: (u64, u64, u64) = (0, 58, 0);
 const PAGE: usize = MAX_INGEST_ITEMS;
@@ -219,13 +216,7 @@ pub(super) async fn push(
         page = export(dir, Some(&next))?;
         discovery += 1;
     }
-    // A log whose retained lines are all lost has no row to name the project, so
-    // derive the ID the hub would stamp, and still move the cursor past the range.
-    let project = match page.rows.first() {
-        Some(row) => Some(row.project_id.clone()),
-        None => project::derive(dir),
-    };
-    let Some(project) = project else {
+    let Some(project) = page.rows.first().map(|row| row.project_id.clone()) else {
         push.pages = discovery;
         if !page.trailer.complete {
             push.gap = Some(AhubGap {
@@ -313,8 +304,7 @@ pub(super) async fn push(
         if client.is_some() {
             push.cursor_advanced |= moved;
         }
-        // A short page ends the run, except a row-free lost range, which is followed.
-        if !moved || (trailer.exported < PAGE && (trailer.complete || trailer.exported > 0)) {
+        if trailer.exported < PAGE || !moved {
             break;
         }
         cursor = Some(next);
