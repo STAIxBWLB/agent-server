@@ -77,6 +77,9 @@ pub struct RoomsConfig {
     pub owners: Option<Vec<String>>,
     #[serde(default)]
     pub limits: RoomLimitsConfig,
+    /// Allows creating a missing `rooms.db` beside an existing `server.db`, once.
+    #[serde(default)]
+    pub initialize: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -109,6 +112,7 @@ pub enum RoomsConfigError {
 /// A validated, enabled relay configuration. Validation precedes every state or listener effect.
 #[derive(Clone, Debug)]
 pub struct RoomsSettings {
+    pub(crate) initialize: bool,
     public_url: Option<String>,
     owners: Option<HashSet<String>>,
     limits: BrokerLimits,
@@ -177,6 +181,7 @@ impl RoomsConfig {
             queue_ttl_ms: pick(self.limits.queue_ttl_ms, max.queue_ttl_ms)?,
         };
         Ok(Some(RoomsSettings {
+            initialize: self.initialize,
             public_url,
             owners,
             limits,

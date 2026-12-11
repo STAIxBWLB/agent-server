@@ -140,6 +140,16 @@ pub async fn start(config: ServerConfig, ports: RoomPorts) -> Result<Running, Se
         return Err(ServerError::AuthenticationRequired);
     }
 
+    // Durable room pins and queues must not silently restart from an empty rooms.db, for
+    // example after restoring a backup that omitted it.
+    if rooms_config
+        .as_ref()
+        .is_some_and(|settings| !settings.initialize)
+        && config.data_dir.join("server.db").exists()
+        && !config.data_dir.join("rooms.db").exists()
+    {
+        return Err(ServerError::RoomsStateMissing);
+    }
     let (storage, storage_driver) = open_worker_storage(config.data_dir.clone()).await?;
     let tcp = match TcpListener::bind(config.address).await {
         Ok(tcp) => tcp,

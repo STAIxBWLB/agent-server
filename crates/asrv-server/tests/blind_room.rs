@@ -724,6 +724,44 @@ async fn browser_origin_requests_refuse_before_roster_admission() {
     assert_eq!(health.status(), 200);
 }
 
+/// A restore that omits rooms.db refuses to start instead of forgetting owner and epoch pins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_rooms_store_beside_existing_server_state_refuses_to_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = setup(dir.path(), Options::default()).await;
+    server.stop().await;
+    std::fs::remove_file(dir.path().join("rooms.db")).unwrap();
+    let refused = start(
+        server_config(dir.path(), "127.0.0.1:0"),
+        RoomPorts::default(),
+    )
+    .await
+    .err()
+    .expect("refused");
+    assert!(matches!(
+        refused,
+        asrv_server::ServerError::RoomsStateMissing
+    ));
+    assert!(!dir.path().join("rooms.db").exists());
+    // An explicit one-time initialize creates an empty store.
+    write_config(dir.path(), json!({"enabled": true, "initialize": true}));
+    let running = start(
+        server_config(dir.path(), "127.0.0.1:0"),
+        RoomPorts::default(),
+    )
+    .await
+    .unwrap();
+    running.stop().await.unwrap();
+    write_config(dir.path(), json!({"enabled": true}));
+    let running = start(
+        server_config(dir.path(), "127.0.0.1:0"),
+        RoomPorts::default(),
+    )
+    .await
+    .unwrap();
+    running.stop().await.unwrap();
+}
+
 /// Room sockets return their HTTP connection slot, so a full relay never starves the API.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_set_of_room_sockets_leaves_the_http_listener_available() {
@@ -771,6 +809,7 @@ async fn route_is_absent_while_disabled_and_refuses_queries_bad_rooms_and_plain_
     assert!(!dir.path().join("rooms.db").exists());
     running.stop().await.unwrap();
 
+    let dir = tempfile::tempdir().unwrap();
     let mut server = setup(dir.path(), Options::default()).await;
     let http = server.url.replace("ws:", "http:");
     let plain = reqwest::get(format!("{http}v1/rooms/{room}"))
