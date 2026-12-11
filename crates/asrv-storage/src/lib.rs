@@ -1,6 +1,7 @@
 //! Storage contract shared by the server and CLI.
 
 mod adec;
+mod ahub;
 mod ares;
 mod arev;
 mod capture;
@@ -26,6 +27,7 @@ pub use asrv_index::lineage::{LineageEdge, LineageGraph, LineageNode, LineageSco
 pub use adec::{
     AdecConflict, AdecCursorAdvance, AdecIngest, AdecOutcome, AdecProposal, AdecShadow,
 };
+pub use ahub::{AhubConflict, AhubCursorAdvance, AhubEvent, AhubIngest};
 pub use ares::{
     AresConflict, AresCursorAdvance, AresReport, AresRow, AresSnapshot, AresStoredRow,
     StudyTakeover, StudyUnclaimed, valid_ares_cursor, valid_study_id,
@@ -366,6 +368,12 @@ pub trait StorageBackend: Send + Sync {
     fn ingest_arev(&self, batch: &ArevIngest<'_>, now: i64) -> Result<IngestReport>;
     /// The upstream cursor last stored for `(machine_id, source)`.
     fn arev_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>>;
+
+    /// Store content-free ahub event rows and, when given, move the upstream cursor in
+    /// the same write. Fails with `AhubConflict` on a changed row or a moved cursor.
+    fn ingest_ahub(&self, batch: &AhubIngest<'_>, now: i64) -> Result<IngestReport>;
+    /// The upstream cursor last stored for `(machine_id, source)`.
+    fn ahub_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>>;
 
     /// Store content-free adec shadow rows and, when given, move the upstream cursor in
     /// the same write. Fails with `AdecConflict` on changed content or a moved cursor.

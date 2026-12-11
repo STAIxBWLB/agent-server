@@ -1,0 +1,108 @@
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use crate::{AhubConflict, AhubIngest, IngestReport, Result, ahub::validate};
+
+pub(super) const SCHEMA: &str = "
+CREATE TABLE ahub_events (
+    project_id TEXT NOT NULL,
+    epoch TEXT NOT NULL CHECK (length(epoch) = 32),
+    byte_offset INTEGER NOT NULL CHECK (byte_offset >= 0),
+    machine_id TEXT NOT NULL,
+    at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    task_id INTEGER CHECK (task_id IS NULL OR task_id > 0),
+    turn_id TEXT,
+    pii INTEGER NOT NULL CHECK (pii IN (0, 1)),
+    private INTEGER NOT NULL CHECK (private IN (0, 1)),
+    content_sha256 TEXT NOT NULL CHECK (length(content_sha256) = 64),
+    row TEXT NOT NULL,
+    ingested_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, epoch, byte_offset)
+) STRICT;
+CREATE INDEX ahub_events_task ON ahub_events (project_id, task_id) WHERE task_id IS NOT NULL;
+CREATE TABLE ahub_cursors (
+    machine_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    cursor TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (machine_id, source)
+) STRICT;
+";
+
+pub(super) fn ingest(
+    db: &mut Connection,
+    batch: &AhubIngest<'_>,
+    now: i64,
+) -> Result<IngestReport> {
+    validate(batch)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut report = IngestReport::default();
+    if let Some(advance) = &batch.cursor {
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT cursor FROM ahub_cursors WHERE machine_id=?1 AND source=?2",
+                params![batch.machine_id, batch.source],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if stored.as_deref() != advance.expected {
+            return Err(AhubConflict::Cursor.into());
+        }
+    }
+    for event in batch.events {
+        let offset = event.offset as i64;
+        let prior: Option<String> = tx
+            .query_row(
+                "SELECT content_sha256 FROM ahub_events
+                 WHERE project_id=?1 AND epoch=?2 AND byte_offset=?3",
+                params![batch.project_id, event.epoch, offset],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match prior {
+            Some(sha) if sha == event.content_sha256 => report.deduped += 1,
+            Some(_) => return Err(AhubConflict::Row.into()),
+            None => {
+                tx.execute(
+                    "INSERT INTO ahub_events VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                    params![
+                        batch.project_id,
+                        event.epoch,
+                        offset,
+                        batch.machine_id,
+                        event.at,
+                        event.kind,
+                        event.task_id.map(|id| id as i64),
+                        event.turn_id,
+                        event.pii,
+                        event.private,
+                        event.content_sha256,
+                        event.row,
+                        now
+                    ],
+                )?;
+                report.uploaded += 1;
+            }
+        }
+    }
+    if let Some(advance) = &batch.cursor {
+        tx.execute(
+            "INSERT INTO ahub_cursors VALUES (?1,?2,?3,?4)
+             ON CONFLICT(machine_id, source) DO UPDATE SET cursor=excluded.cursor,
+             updated_at=excluded.updated_at",
+            params![batch.machine_id, batch.source, advance.next, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(report)
+}
+
+pub(super) fn cursor(db: &Connection, machine_id: &str, source: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT cursor FROM ahub_cursors WHERE machine_id=?1 AND source=?2",
+            params![machine_id, source],
+            |row| row.get(0),
+        )
+        .optional()?)
+}

@@ -1,0 +1,94 @@
+use ::postgres::{GenericClient, Transaction};
+
+use crate::{AhubConflict, AhubIngest, IngestReport, Result, ahub::validate};
+
+pub(super) fn ingest(
+    tx: &mut Transaction<'_>,
+    batch: &AhubIngest<'_>,
+    now: i64,
+) -> Result<IngestReport> {
+    validate(batch)?;
+    let mut report = IngestReport::default();
+    if let Some(advance) = &batch.cursor {
+        // Serialize collectors of one source; a missing row is fenced by the primary key.
+        let stored: Option<String> = tx
+            .query_opt(
+                "SELECT cursor FROM ahub_cursors WHERE machine_id=$1 AND source=$2 FOR UPDATE",
+                &[&batch.machine_id, &batch.source],
+            )?
+            .map(|row| row.get(0));
+        if stored.as_deref() != advance.expected {
+            return Err(AhubConflict::Cursor.into());
+        }
+    }
+    for event in batch.events {
+        let offset = event.offset as i64;
+        let task_id = event.task_id.map(|id| id as i64);
+        let (pii, private) = (i64::from(event.pii), i64::from(event.private));
+        let inserted = tx.execute(
+            "INSERT INTO ahub_events VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+             ON CONFLICT DO NOTHING",
+            &[
+                &batch.project_id,
+                &event.epoch,
+                &offset,
+                &batch.machine_id,
+                &event.at,
+                &event.kind,
+                &task_id,
+                &event.turn_id,
+                &pii,
+                &private,
+                &event.content_sha256,
+                &event.row,
+                &now,
+            ],
+        )?;
+        if inserted == 1 {
+            report.uploaded += 1;
+            continue;
+        }
+        let sha: String = tx
+            .query_one(
+                "SELECT content_sha256 FROM ahub_events
+                 WHERE project_id=$1 AND epoch=$2 AND byte_offset=$3",
+                &[&batch.project_id, &event.epoch, &offset],
+            )?
+            .get(0);
+        if sha != event.content_sha256 {
+            return Err(AhubConflict::Row.into());
+        }
+        report.deduped += 1;
+    }
+    if let Some(advance) = &batch.cursor {
+        let written = tx.execute(
+            "INSERT INTO ahub_cursors VALUES ($1,$2,$3,$4)
+             ON CONFLICT(machine_id, source) DO UPDATE SET cursor=excluded.cursor,
+             updated_at=excluded.updated_at WHERE ahub_cursors.cursor IS NOT DISTINCT FROM $5",
+            &[
+                &batch.machine_id,
+                &batch.source,
+                &advance.next,
+                &now,
+                &advance.expected,
+            ],
+        )?;
+        if written != 1 {
+            return Err(AhubConflict::Cursor.into());
+        }
+    }
+    Ok(report)
+}
+
+pub(super) fn cursor(
+    db: &mut impl GenericClient,
+    machine_id: &str,
+    source: &str,
+) -> Result<Option<String>> {
+    Ok(db
+        .query_opt(
+            "SELECT cursor FROM ahub_cursors WHERE machine_id=$1 AND source=$2",
+            &[&machine_id, &source],
+        )?
+        .map(|row| row.get(0)))
+}

@@ -1,4 +1,5 @@
 mod adec;
+mod ahub;
 mod ares;
 mod arev;
 mod embedding;
@@ -100,6 +101,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     ares::SCHEMA,
     ares::TAKEOVER_SCHEMA,
     ROOM_STORE_MARKER_SCHEMA,
+    ahub::SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -819,6 +821,14 @@ impl StorageBackend for SqliteStorageBackend {
 
     fn arev_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {
         arev::cursor(&*self.lock()?, machine_id, source)
+    }
+
+    fn ingest_ahub(&self, batch: &crate::AhubIngest<'_>, now: i64) -> Result<IngestReport> {
+        ahub::ingest(&mut *self.lock()?, batch, now)
+    }
+
+    fn ahub_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {
+        ahub::cursor(&*self.lock()?, machine_id, source)
     }
 
     fn ingest_adec(&self, batch: &crate::AdecIngest<'_>, now: i64) -> Result<IngestReport> {

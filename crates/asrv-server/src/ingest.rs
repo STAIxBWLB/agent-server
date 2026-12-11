@@ -32,6 +32,13 @@ pub use adec::{
     AdecRouteRow, AdecRow, adec_row_valid, adec_source, screen_adec,
 };
 pub(crate) use adec::{adec_cursor, ingest_adec};
+#[path = "ingest/ahub.rs"]
+mod ahub;
+pub use ahub::{
+    AHUB_EXPORT_SCHEMA, AhubBundle, AhubCursor, AhubCursorState, AhubRow, AhubUsage,
+    ahub_row_valid, ahub_source, screen_ahub,
+};
+pub(crate) use ahub::{ahub_cursor, ingest_ahub};
 pub use ares::{
     ARES_STREAM_SCHEMA, AresAttemptRow, AresBundle, AresClaimRow, AresCounts, AresCursor,
     AresCursorState, AresEdgeRow, AresReferenceRow, AresStreamRow, AresStudyRow,

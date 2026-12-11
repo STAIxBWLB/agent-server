@@ -593,6 +593,12 @@ fn router(state: AppState) -> Router {
         )
         .route("/v1/ingest/adec/cursor", get(crate::ingest::adec_cursor))
         .route(
+            "/v1/ingest/ahub",
+            post(crate::ingest::ingest_ahub)
+                .layer(DefaultBodyLimit::max(crate::ingest::MAX_INGEST_BYTES)),
+        )
+        .route("/v1/ingest/ahub/cursor", get(crate::ingest::ahub_cursor))
+        .route(
             "/v1/ingest/ares",
             post(crate::ingest::ingest_ares)
                 .layer(DefaultBodyLimit::max(crate::ingest::MAX_INGEST_BYTES)),
@@ -2016,3 +2022,7 @@ mod arev_ingest_tests;
 #[cfg(test)]
 #[path = "../tests/s4/adec_ingest.rs"]
 mod adec_ingest_tests;
+
+#[cfg(test)]
+#[path = "../tests/s4/ahub_ingest.rs"]
+mod ahub_ingest_tests;
