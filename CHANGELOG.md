@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Relay agent-hub encrypted rooms (broker v1, agent-hub v0.55.0) at `/v1/rooms/<room>` on the asrv origin when `rooms.enabled` is set in `config.json`; the route returns 404 while disabled, the default. Hubs authenticate with the broker challenge and a signed roster instead of a bearer key, and Cloudflare Access still applies when configured. `rooms.publicUrl` must use `wss://` beyond loopback, and a public audience refuses to start without `rooms.owners`. Ciphertext, rosters and queues live in a separate `rooms.db` and never reach ingest, search or job tables.
+
 ## 0.4.2
 
 - The structured LLM prompt now names every artifact field (for example `infer_link` with `target` and `rationale`), so on-prem models stop inventing field names that strict validation rejects as `enrichment_response`. The prompt hash is part of each enrichment recipe, so after upgrading every vmem note is enqueued once more under the new recipe, which also retries notes left dead-lettered by the old prompt, and amem hygiene pairs are queued again as the hygiene scan passes them. Expect one full round of vmem enrichment and hygiene LLM usage.

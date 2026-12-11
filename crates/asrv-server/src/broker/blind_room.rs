@@ -32,10 +32,9 @@ use tokio::sync::mpsc;
 use url::{Host, Url};
 
 use super::protocol::{
-    BROKER_CONTROL_LIMIT, BrokerChallenge, BrokerControl,
-    BrokerProtocolCode, BrokerProtocolError, BrokerResult, decode_broker_control, decode_frame,
-    decode_roster, encode_broker_challenge, verify_broker_auth, verify_public_frame,
-    verify_public_roster,
+    BROKER_CONTROL_LIMIT, BrokerChallenge, BrokerControl, BrokerProtocolCode, BrokerProtocolError,
+    BrokerResult, decode_broker_control, decode_frame, decode_roster, encode_broker_challenge,
+    verify_broker_auth, verify_public_frame, verify_public_roster,
 };
 
 /// Socket limits copied from `BROKER_SOCKET_LIMITS` at agent-hub v0.55.0.
@@ -153,7 +152,10 @@ impl RoomsConfig {
                 Some(list.iter().cloned().collect::<HashSet<_>>())
             }
         };
-        let public = !loopback || public_url.as_deref().is_some_and(|url| url.starts_with("wss:"));
+        let public = !loopback
+            || public_url
+                .as_deref()
+                .is_some_and(|url| url.starts_with("wss:"));
         if public && owners.as_ref().is_none_or(HashSet::is_empty) {
             return Err(RoomsConfigError::OwnerAllowlistRequired);
         }
@@ -224,7 +226,8 @@ pub fn valid_room_id(value: &str) -> bool {
             .is_ok_and(|bytes| bytes.len() == 32 && URL_SAFE_NO_PAD.encode(&bytes) == value)
 }
 
-pub type FrameVerifyFuture = Pin<Box<dyn Future<Output = BrokerResult<VerifiedPublicFrame>> + Send>>;
+pub type FrameVerifyFuture =
+    Pin<Box<dyn Future<Output = BrokerResult<VerifiedPublicFrame>> + Send>>;
 pub type FrameVerifier =
     Arc<dyn Fn(Vec<u8>, VerifiedPublicRoster) -> FrameVerifyFuture + Send + Sync>;
 pub type RoomClock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -429,11 +432,16 @@ impl RoomRelay {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn now(&self) -> u64 {
-        self.ports.clock.as_ref().map_or_else(system_now, |clock| clock())
+        self.ports
+            .clock
+            .as_ref()
+            .map_or_else(system_now, |clock| clock())
     }
 
     fn emit(&self, event: RoomEvent, ids: RoomLogIds) {
@@ -474,15 +482,15 @@ impl RoomRelay {
     }
 
     /// Admission checks that precede the WebSocket upgrade.
-    pub(crate) fn admit(&self) -> Result<(), Response> {
+    pub(crate) fn admit(&self) -> Option<Response> {
         let state = self.lock();
         if state.stopping {
-            return Err((StatusCode::NOT_FOUND, "not found").into_response());
+            return Some((StatusCode::NOT_FOUND, "not found").into_response());
         }
         if state.clients.len() >= ROOM_SOCKET_LIMITS.connections {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, "busy").into_response());
+            return Some((StatusCode::SERVICE_UNAVAILABLE, "busy").into_response());
         }
-        Ok(())
+        None
     }
 
     /// Drives one upgraded room socket until it closes.
@@ -662,13 +670,19 @@ impl RoomRelay {
         }
     }
 
-    fn store<'a>(state: &'a State) -> Result<&'a RoomsStore, Code> {
+    fn store(state: &State) -> Result<&RoomsStore, Code> {
         state.store.as_ref().ok_or_else(|| code("state_changed"))
     }
 
     fn active(&self, state: &State, id: ClientId) -> Result<VerifiedPublicRoster, Code> {
-        let client = state.clients.get(&id).ok_or_else(|| code("state_changed"))?;
-        let member = client.member.as_deref().ok_or_else(|| code("state_changed"))?;
+        let client = state
+            .clients
+            .get(&id)
+            .ok_or_else(|| code("state_changed"))?;
+        let member = client
+            .member
+            .as_deref()
+            .ok_or_else(|| code("state_changed"))?;
         if state.stopping
             || client.phase == Phase::Closed
             || state.members.get(&member_key(&client.room, member)) != Some(&id)
@@ -706,7 +720,10 @@ impl RoomRelay {
             let mut peers = Vec::new();
             for member in members {
                 if Some(member) == own.as_ref()
-                    || !roster.members().iter().any(|row| &row.fingerprint == member)
+                    || !roster
+                        .members()
+                        .iter()
+                        .any(|row| &row.fingerprint == member)
                 {
                     continue;
                 }
@@ -880,15 +897,19 @@ impl RoomRelay {
         let roster = self.active(state, id)?;
         let store = Self::store(state)?;
         let next = store.next(&room, &member).map_err(store_code)?;
-        let previous = store.current(&room).map_err(store_code)?.and_then(|s| s.previous);
+        let previous = store
+            .current(&room)
+            .map_err(store_code)?
+            .and_then(|s| s.previous);
         let now = i64::try_from(self.now()).unwrap_or(i64::MAX);
         let Some(client) = state.clients.get_mut(&id) else {
             return Ok(());
         };
-        if client.in_flight_ephemeral && client.in_flight_epoch.as_deref() != Some(roster.epoch())
-        {
+        if client.in_flight_ephemeral && client.in_flight_epoch.as_deref() != Some(roster.epoch()) {
             client.in_flight_expires_at = match previous {
-                Some(previous) if Some(previous.roster.epoch()) == client.in_flight_epoch.as_deref() => {
+                Some(previous)
+                    if Some(previous.roster.epoch()) == client.in_flight_epoch.as_deref() =>
+                {
                     client.in_flight_expires_at.min(previous.expires_at)
                 }
                 _ => 0,
@@ -973,7 +994,9 @@ impl RoomRelay {
             {
                 return Err(code("owner_not_allowed"));
             }
-            store.install(&auth.roster, &auth.member).map_err(store_code)?;
+            store
+                .install(&auth.roster, &auth.member)
+                .map_err(store_code)?;
         } else if store
             .current(&room)
             .map_err(store_code)?
@@ -1032,7 +1055,10 @@ impl RoomRelay {
             .ok_or_else(|| code("invalid_wire"))?
             .get("type")
             .cloned();
-        let client = state.clients.get(&id).ok_or_else(|| code("state_changed"))?;
+        let client = state
+            .clients
+            .get(&id)
+            .ok_or_else(|| code("state_changed"))?;
         let room = client.room.clone();
         let member = client.member.clone().unwrap_or_default();
         match kind.as_ref().and_then(Value::as_str) {
@@ -1085,50 +1111,52 @@ impl RoomRelay {
                 };
                 Ok(Step::VerifyFrame(bytes, selected))
             }
-            _ => {
-                match decode_broker_control(&bytes).map_err(protocol_code)? {
-                    BrokerControl::Auth(_) => Err(code("challenge_used")),
-                    BrokerControl::RosterReady { digest } => {
-                        let latest = self.active(state, id)?;
-                        let expected = state
-                            .clients
-                            .get(&id)
-                            .and_then(|client| client.roster_digest.clone());
-                        if Some(&digest) != expected.as_ref() || digest != latest.digest() {
-                            self.send_roster(state, id)?;
-                            return Ok(Step::Done);
-                        }
-                        if let Some(client) = state.clients.get_mut(&id) {
-                            client.phase = Phase::Ready;
-                            client.roster_deadline = None;
-                        }
-                        self.codec_inventory(state, id)?;
-                        self.notify_codec_peers(state, &room, &member);
-                        self.safe_pump(state, id);
-                        Ok(Step::Done)
+            _ => match decode_broker_control(&bytes).map_err(protocol_code)? {
+                BrokerControl::Auth(_) => Err(code("challenge_used")),
+                BrokerControl::RosterReady { digest } => {
+                    let latest = self.active(state, id)?;
+                    let expected = state
+                        .clients
+                        .get(&id)
+                        .and_then(|client| client.roster_digest.clone());
+                    if Some(&digest) != expected.as_ref() || digest != latest.digest() {
+                        self.send_roster(state, id)?;
+                        return Ok(Step::Done);
                     }
-                    BrokerControl::Received { digest } => {
-                        let in_flight = state
-                            .clients
-                            .get(&id)
-                            .and_then(|client| client.in_flight.clone());
-                        if Some(&digest) != in_flight.as_ref() {
-                            self.refused(state, id, "unexpected_ack", false, None);
-                            return Ok(Step::Done);
-                        }
-                        self.active(state, id)?;
-                        Self::store(state)?
-                            .ack(&room, &member, &digest)
-                            .map_err(store_code)?;
-                        if let Some(client) = state.clients.get_mut(&id) {
-                            Self::clear_in_flight(client);
-                        }
-                        self.control(state, id, json!({"v": 1, "type": "queue_ack", "digest": digest}));
-                        self.safe_pump(state, id);
-                        Ok(Step::Done)
+                    if let Some(client) = state.clients.get_mut(&id) {
+                        client.phase = Phase::Ready;
+                        client.roster_deadline = None;
                     }
+                    self.codec_inventory(state, id)?;
+                    self.notify_codec_peers(state, &room, &member);
+                    self.safe_pump(state, id);
+                    Ok(Step::Done)
                 }
-            }
+                BrokerControl::Received { digest } => {
+                    let in_flight = state
+                        .clients
+                        .get(&id)
+                        .and_then(|client| client.in_flight.clone());
+                    if Some(&digest) != in_flight.as_ref() {
+                        self.refused(state, id, "unexpected_ack", false, None);
+                        return Ok(Step::Done);
+                    }
+                    self.active(state, id)?;
+                    Self::store(state)?
+                        .ack(&room, &member, &digest)
+                        .map_err(store_code)?;
+                    if let Some(client) = state.clients.get_mut(&id) {
+                        Self::clear_in_flight(client);
+                    }
+                    self.control(
+                        state,
+                        id,
+                        json!({"v": 1, "type": "queue_ack", "digest": digest}),
+                    );
+                    self.safe_pump(state, id);
+                    Ok(Step::Done)
+                }
+            },
         }
     }
 
@@ -1138,7 +1166,10 @@ impl RoomRelay {
         id: ClientId,
         proof: VerifiedPublicFrame,
     ) -> Result<(), Code> {
-        let client = state.clients.get(&id).ok_or_else(|| code("state_changed"))?;
+        let client = state
+            .clients
+            .get(&id)
+            .ok_or_else(|| code("state_changed"))?;
         let room = client.room.clone();
         let member = client.member.clone().unwrap_or_default();
         let sender_ephemeral = client.ephemeral;
@@ -1322,7 +1353,10 @@ impl RoomRelay {
                 Phase::Challenge | Phase::Authenticating if now >= client.challenge.expires_at => {
                     self.close(&mut state, id, "expired");
                 }
-                _ if client.roster_deadline.is_some_and(|deadline| now >= deadline) => {
+                _ if client
+                    .roster_deadline
+                    .is_some_and(|deadline| now >= deadline) =>
+                {
                     self.close(&mut state, id, "roster_timeout");
                 }
                 _ if client.member.is_some() => self.safe_pump(&mut state, id),

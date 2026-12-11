@@ -41,11 +41,11 @@ use tokio::{
 use crate::{
     ServerConfig, ServerError,
     access_jwt::AccessVerifier,
+    auth::{Authenticated, Principal},
     broker::{
         blind_room::{RoomPorts, RoomRelay, RoomsConfig, valid_room_id},
         protocol::{BROKER_CODEC_FEATURES_OPT_IN, BROKER_CONTROL_LIMIT},
     },
-    auth::{Authenticated, Principal},
     enrichment::amem_hygiene::HygieneStatus,
     log, read_token,
 };
@@ -281,7 +281,7 @@ async fn room_upgrade(
             return (StatusCode::FORBIDDEN, "forbidden").into_response();
         }
     }
-    if let Err(response) = route.relay.admit() {
+    if let Some(response) = route.relay.admit() {
         return response;
     }
     let ephemeral = parts
@@ -298,8 +298,7 @@ async fn room_upgrade(
     };
     // Room sockets outlive the HTTP connection deadline; liveness is the relay's ping and
     // idle timeout instead.
-    if let Some(ConnectInfo(lifetime)) = parts.extensions.get::<ConnectInfo<ConnectionLifetime>>()
-    {
+    if let Some(ConnectInfo(lifetime)) = parts.extensions.get::<ConnectInfo<ConnectionLifetime>>() {
         lifetime.release();
     }
     let relay = route.relay;

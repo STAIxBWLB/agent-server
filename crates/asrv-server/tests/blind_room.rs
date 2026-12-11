@@ -219,13 +219,11 @@ impl BrokerClient {
             .into_client_request()
             .unwrap();
         for (name, value) in headers {
-            request
-                .headers_mut()
-                .insert(
-                    tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes())
-                        .unwrap(),
-                    value.parse().unwrap(),
-                );
+            request.headers_mut().insert(
+                tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes())
+                    .unwrap(),
+                value.parse().unwrap(),
+            );
         }
         let (socket, _) = tokio::time::timeout(WAIT, connect_async(request))
             .await
@@ -240,9 +238,9 @@ impl BrokerClient {
                 match message {
                     Ok(Message::Binary(bytes)) => {
                         if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
-                            seen.lock().unwrap().push(
-                                value["type"].as_str().unwrap_or_default().to_owned(),
-                            );
+                            seen.lock()
+                                .unwrap()
+                                .push(value["type"].as_str().unwrap_or_default().to_owned());
                         }
                         let _ = tx.send(Event::Packet(bytes.to_vec()));
                     }
@@ -280,7 +278,11 @@ impl BrokerClient {
     }
 
     async fn try_take(&mut self, kind: &str) -> Result<Vec<u8>, String> {
-        if let Some(index) = self.packets.iter().position(|wire| Self::kind(wire) == kind) {
+        if let Some(index) = self
+            .packets
+            .iter()
+            .position(|wire| Self::kind(wire) == kind)
+        {
             return Ok(self.packets.remove(index).unwrap());
         }
         loop {
@@ -591,7 +593,9 @@ fn read_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -639,7 +643,13 @@ async fn ac4_relayed_frames_leave_ingest_search_and_job_storage_empty() {
     guest.authenticate(&f.guest, None).await;
     let mut wires = Vec::new();
     for n in 0..4 {
-        let wire = chat(&f.epoch, &f.owner, &f.guest.fingerprint, &format!("ac4 {n}"), &f.seq);
+        let wire = chat(
+            &f.epoch,
+            &f.owner,
+            &f.guest.fingerprint,
+            &format!("ac4 {n}"),
+            &f.seq,
+        );
         f.owner_client.send(wire.clone()).await;
         f.owner_client.take("stored").await;
         let delivered = guest.take("frame").await;
@@ -693,9 +703,12 @@ async fn browser_origin_requests_refuse_before_roster_admission() {
     let server = setup(dir.path(), Options::default()).await;
     let owner = Identity::generate();
     let room = create_epoch(&owner, &[&owner], None);
-    let refused =
-        BrokerClient::connect(&server.url, &room.room, &[("origin", "https://attacker.example")])
-            .await;
+    let refused = BrokerClient::connect(
+        &server.url,
+        &room.room,
+        &[("origin", "https://attacker.example")],
+    )
+    .await;
     assert!(refused.err().unwrap().contains("refused"));
     let http = server.url.replace("ws:", "http:");
     let response = reqwest::Client::new()
@@ -715,30 +728,43 @@ async fn browser_origin_requests_refuse_before_roster_admission() {
 async fn route_is_absent_while_disabled_and_refuses_queries_bad_rooms_and_plain_http() {
     let dir = tempfile::tempdir().unwrap();
     let room = b64(&random(32));
-    let running = start(server_config(dir.path(), "127.0.0.1:0"), RoomPorts::default())
-        .await
-        .unwrap();
+    let running = start(
+        server_config(dir.path(), "127.0.0.1:0"),
+        RoomPorts::default(),
+    )
+    .await
+    .unwrap();
     assert!(running.rooms().is_none());
     let http = format!("http://127.0.0.1:{}/", running.port());
-    let disabled = reqwest::get(format!("{http}v1/rooms/{room}")).await.unwrap();
+    let disabled = reqwest::get(format!("{http}v1/rooms/{room}"))
+        .await
+        .unwrap();
     assert_eq!(disabled.status(), 404);
     assert!(!dir.path().join("rooms.db").exists());
     running.stop().await.unwrap();
 
     let mut server = setup(dir.path(), Options::default()).await;
     let http = server.url.replace("ws:", "http:");
-    let plain = reqwest::get(format!("{http}v1/rooms/{room}")).await.unwrap();
+    let plain = reqwest::get(format!("{http}v1/rooms/{room}"))
+        .await
+        .unwrap();
     assert_eq!(plain.status(), 400);
-    let query = reqwest::get(format!("{http}v1/rooms/{room}?x=1")).await.unwrap();
+    let query = reqwest::get(format!("{http}v1/rooms/{room}?x=1"))
+        .await
+        .unwrap();
     assert_eq!(query.status(), 404);
-    let bad = reqwest::get(format!("{http}v1/rooms/not-a-room")).await.unwrap();
+    let bad = reqwest::get(format!("{http}v1/rooms/not-a-room"))
+        .await
+        .unwrap();
     assert_eq!(bad.status(), 400);
     let ws = BrokerClient::connect(&server.url, "not-a-room", &[]).await;
     assert!(ws.is_err());
     // Bearer-protected routes stay protected; the room route asks for no bearer.
     let status = reqwest::get(format!("{http}v1/status")).await.unwrap();
     assert_eq!(status.status(), 401);
-    let mut text = BrokerClient::connect(&server.url, &room, &[]).await.unwrap();
+    let mut text = BrokerClient::connect(&server.url, &room, &[])
+        .await
+        .unwrap();
     text.take("challenge").await;
     let _ = text.sink.send(Message::Text("{}".into())).await;
     let error = packet(&text.take("error").await);
@@ -762,7 +788,9 @@ async fn auth_rejects_nonmembers_cross_socket_replay_expired_proofs_and_a_second
     let stranger = Identity::generate();
     let mut outsider = f.connect(&[]).await;
     let challenge = outsider.take("challenge").await;
-    outsider.send(create_auth(&challenge, &stranger, None)).await;
+    outsider
+        .send(create_auth(&challenge, &stranger, None))
+        .await;
     assert_eq!(outsider.closed().await, 4403);
 
     let mut a = f.connect(&[]).await;
@@ -823,7 +851,13 @@ async fn queue_capacity_refuses_without_evicting_an_accepted_offline_frame_and_f
     let mut producer = f.connect(&[("x-agent-hub-ephemeral", "1")]).await;
     producer.authenticate(&f.owner, None).await;
     producer
-        .send(chat(&f.epoch, &f.owner, &f.guest.fingerprint, "one", &f.seq))
+        .send(chat(
+            &f.epoch,
+            &f.owner,
+            &f.guest.fingerprint,
+            "one",
+            &f.seq,
+        ))
         .await;
     producer.take("stored").await;
     let refused_wire = chat(&f.epoch, &f.owner, &f.guest.fingerprint, "two", &f.seq);
@@ -850,7 +884,13 @@ async fn owner_rotation_disconnects_revoked_members_purges_traffic_and_survives_
     let mut guest = f.connect(&[]).await;
     guest.authenticate(&f.guest, None).await;
     f.owner_client
-        .send(chat(&f.epoch, &f.owner, &f.guest.fingerprint, "queued", &f.seq))
+        .send(chat(
+            &f.epoch,
+            &f.owner,
+            &f.guest.fingerprint,
+            "queued",
+            &f.seq,
+        ))
         .await;
     f.owner_client.take("stored").await;
     guest.take("frame").await;
@@ -976,7 +1016,13 @@ async fn bidirectional_queue_acks_wait_behind_an_outgoing_verification_without_c
         .unwrap();
     guest.authenticate(&f.guest, None).await;
     owner_client
-        .send(chat(&f.epoch, &f.owner, &f.guest.fingerprint, "inbound", &f.seq))
+        .send(chat(
+            &f.epoch,
+            &f.owner,
+            &f.guest.fingerprint,
+            "inbound",
+            &f.seq,
+        ))
         .await;
     let inbound = packet(&owner_client.take("stored").await);
     guest.take("frame").await;
@@ -1046,7 +1092,13 @@ async fn socket_replacement_and_shutdown_fence_a_verified_packet_before_store_ef
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forged_frame_signatures_and_non_owner_roster_publication_refuse_before_effects() {
     let mut f = fixture(Options::default()).await;
-    let wire = chat(&f.epoch, &f.owner, &f.guest.fingerprint, "signed ciphertext", &f.seq);
+    let wire = chat(
+        &f.epoch,
+        &f.owner,
+        &f.guest.fingerprint,
+        "signed ciphertext",
+        &f.seq,
+    );
     let mut forged = packet(&wire);
     forged["signature"] = Value::String(b64(&[0; 64]));
     f.owner_client.send(canonical(&forged)).await;
@@ -1069,7 +1121,11 @@ async fn forged_frame_signatures_and_non_owner_roster_publication_refuse_before_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_audience_requires_wss_and_an_owner_allowlist_before_state_or_listener_effects() {
     let cases = [
-        ("0.0.0.0:0", json!({"enabled": true}), RoomsConfigError::PublicUrlRequired),
+        (
+            "0.0.0.0:0",
+            json!({"enabled": true}),
+            RoomsConfigError::PublicUrlRequired,
+        ),
         (
             "0.0.0.0:0",
             json!({"enabled": true, "publicUrl": "wss://relay.example/"}),
@@ -1112,7 +1168,10 @@ async fn public_audience_requires_wss_and_an_owner_allowlist_before_state_or_lis
             matches!(refused, asrv_server::ServerError::Rooms(code) if code == expected),
             "{refused:?}"
         );
-        let names: Vec<String> = read_files(root.path()).into_iter().map(|(n, _)| n).collect();
+        let names: Vec<String> = read_files(root.path())
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
         assert_eq!(names, ["config.json"]);
     }
     // A public wss audience with owners starts; the challenge names that audience.
@@ -1122,9 +1181,12 @@ async fn public_audience_requires_wss_and_an_owner_allowlist_before_state_or_lis
         root.path(),
         json!({"enabled": true, "publicUrl": "wss://relay.example/", "owners": [owner.fingerprint]}),
     );
-    let running = start(server_config(root.path(), "127.0.0.1:0"), RoomPorts::default())
-        .await
-        .unwrap();
+    let running = start(
+        server_config(root.path(), "127.0.0.1:0"),
+        RoomPorts::default(),
+    )
+    .await
+    .unwrap();
     let url = format!("ws://127.0.0.1:{}/", running.port());
     let room = create_epoch(&owner, &[&owner], None);
     let mut client = BrokerClient::connect(&url, &room.room, &[]).await.unwrap();
@@ -1225,14 +1287,29 @@ async fn legacy_broker_clients_keep_the_closed_queue_full_error_shape() {
     })
     .await;
     f.owner_client
-        .send(chat(&f.epoch, &f.owner, &f.guest.fingerprint, "one", &f.seq))
+        .send(chat(
+            &f.epoch,
+            &f.owner,
+            &f.guest.fingerprint,
+            "one",
+            &f.seq,
+        ))
         .await;
     f.owner_client.take("stored").await;
     f.owner_client
-        .send(chat(&f.epoch, &f.owner, &f.guest.fingerprint, "two", &f.seq))
+        .send(chat(
+            &f.epoch,
+            &f.owner,
+            &f.guest.fingerprint,
+            "two",
+            &f.seq,
+        ))
         .await;
     let refusal = packet(&f.owner_client.take("error").await);
-    assert_eq!(refusal, json!({"v": 1, "type": "error", "code": "queue_full"}));
+    assert_eq!(
+        refusal,
+        json!({"v": 1, "type": "error", "code": "queue_full"})
+    );
     assert!(f.owner_client.is_open());
 }
 
@@ -1242,7 +1319,13 @@ async fn ephemeral_guest(f: &mut Fixture) -> (BrokerClient, Sequence) {
     let sequence = Sequence::default();
     // A signed guest probe after roster_ready proves the socket is ready.
     guest
-        .send(chat(&f.epoch, &f.guest, &f.owner.fingerprint, "ready probe", &sequence))
+        .send(chat(
+            &f.epoch,
+            &f.guest,
+            &f.owner.fingerprint,
+            "ready probe",
+            &sequence,
+        ))
         .await;
     let probe = packet(&guest.take("stored").await);
     f.owner_client.take("frame").await;
@@ -1268,12 +1351,24 @@ async fn replaced_ephemeral_frames_keep_a_slow_recipients_one_packet_slot_until_
             .unwrap()
             .to_owned();
     }
-    let message = chat(&f.epoch, &f.owner, &f.guest.fingerprint, "chat after presence", &f.seq);
+    let message = chat(
+        &f.epoch,
+        &f.owner,
+        &f.guest.fingerprint,
+        "chat after presence",
+        &f.seq,
+    );
     f.owner_client.send(message.clone()).await;
     let chat_stored = packet(&f.owner_client.take("stored").await);
     // This same-socket response follows all prior relay sends to the guest.
     guest
-        .send(chat(&f.epoch, &f.guest, &f.owner.fingerprint, "delivery barrier", &guest_seq))
+        .send(chat(
+            &f.epoch,
+            &f.guest,
+            &f.owner.fingerprint,
+            "delivery barrier",
+            &guest_seq,
+        ))
         .await;
     let barrier = packet(&guest.take("stored").await);
     assert_eq!(guest.frames(), 0);
@@ -1284,7 +1379,9 @@ async fn replaced_ephemeral_frames_keep_a_slow_recipients_one_packet_slot_until_
     assert_eq!(guest.take("frame").await, message);
     guest.ack(chat_stored["digest"].as_str().unwrap()).await;
     f.owner_client.take("frame").await;
-    f.owner_client.ack(barrier["digest"].as_str().unwrap()).await;
+    f.owner_client
+        .ack(barrier["digest"].as_str().unwrap())
+        .await;
     assert_eq!(f.queued(), 0);
 }
 
@@ -1312,13 +1409,25 @@ async fn a_replaced_unacknowledged_ephemeral_slot_expires_at_its_original_queue_
     f.owner_client.send(latest.clone()).await;
     let latest_stored = packet(&f.owner_client.take("stored").await);
     now.store(1_300, Ordering::SeqCst);
-    let message = chat(&f.epoch, &f.owner, &f.guest.fingerprint, "queued chat", &f.seq);
+    let message = chat(
+        &f.epoch,
+        &f.owner,
+        &f.guest.fingerprint,
+        "queued chat",
+        &f.seq,
+    );
     f.owner_client.send(message.clone()).await;
     let chat_stored = packet(&f.owner_client.take("stored").await);
     now.store(1_499, Ordering::SeqCst);
     f.server.relay.sweep();
     guest
-        .send(chat(&f.epoch, &f.guest, &f.owner.fingerprint, "signed barrier", &guest_seq))
+        .send(chat(
+            &f.epoch,
+            &f.guest,
+            &f.owner.fingerprint,
+            "signed barrier",
+            &guest_seq,
+        ))
         .await;
     let stored = packet(&guest.take("stored").await);
     f.owner_client.take("frame").await;
@@ -1358,7 +1467,13 @@ async fn ephemeral_presence_is_withheld_from_legacy_members_while_their_chat_rem
         .send(presence(&f.epoch, &f.owner, &f.guest.fingerprint, &f.seq))
         .await;
     producer.take("stored").await;
-    let message = chat(&f.epoch, &f.owner, &f.guest.fingerprint, "legacy member chat", &f.seq);
+    let message = chat(
+        &f.epoch,
+        &f.owner,
+        &f.guest.fingerprint,
+        "legacy member chat",
+        &f.seq,
+    );
     producer.send(message.clone()).await;
     let stored = packet(&producer.take("stored").await);
     assert_eq!(legacy.take("frame").await, message);
@@ -1382,7 +1497,9 @@ async fn ready_client(
         .await
         .unwrap();
     let challenge = client.take("challenge").await;
-    client.send(create_auth(&challenge, identity, initial)).await;
+    client
+        .send(create_auth(&challenge, identity, initial))
+        .await;
     client.take("roster").await;
     let ready = packet(&client.take("ready").await);
     client.order.lock().unwrap().clear();
@@ -1429,13 +1546,29 @@ async fn codec_presence_adds_an_ignored_codec_header_without_changing_the_legacy
     old.ack(first).await;
     current.ack(first).await;
     assert!(sender_ready["codecSession"].is_string());
-    let codec_presence = seal(&epoch, &owner, &recipients, "codec presence", &seq, true, true);
+    let codec_presence = seal(
+        &epoch,
+        &owner,
+        &recipients,
+        "codec presence",
+        &seq,
+        true,
+        true,
+    );
     sender.send(codec_presence.clone()).await;
     let advertised = packet(&sender.take("stored").await);
     assert_eq!(current.take("frame").await, codec_presence);
     current.ack(advertised["digest"].as_str().unwrap()).await;
     // A durable FIFO barrier proves the legacy recipient had no feature frame waiting.
-    let message = seal(&epoch, &owner, &recipients, "legacy chat barrier", &seq, false, false);
+    let message = seal(
+        &epoch,
+        &owner,
+        &recipients,
+        "legacy chat barrier",
+        &seq,
+        false,
+        false,
+    );
     sender.send(message.clone()).await;
     let stored = packet(&sender.take("stored").await);
     let stored = stored["digest"].as_str().unwrap();
@@ -1452,16 +1585,21 @@ async fn codec_presence_adds_an_ignored_codec_header_without_changing_the_legacy
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn codec_session_inventory_precedes_queued_frames_and_replacement_invalidates_only_its_own()
- {
+async fn codec_session_inventory_precedes_queued_frames_and_replacement_invalidates_only_its_own() {
     let mut f = fixture(Options::default()).await;
     let url = f.server.url.clone();
     let (mut owner, owner_ready) = ready_client(&url, &f.epoch, &f.owner, true, None).await;
     let absent = json!({"member": f.guest.fingerprint, "session": null, "supported": false});
     let codec = |peers: Value| json!({"v": 1, "type": "codec_peers", "digest": f.epoch.digest, "peers": peers});
-    assert_eq!(packet(&owner.take("codec_peers").await), codec(json!([absent])));
+    assert_eq!(
+        packet(&owner.take("codec_peers").await),
+        codec(json!([absent]))
+    );
     let (mut legacy, _) = ready_client(&url, &f.epoch, &f.guest, false, None).await;
-    assert_eq!(packet(&owner.take("codec_peers").await), codec(json!([absent])));
+    assert_eq!(
+        packet(&owner.take("codec_peers").await),
+        codec(json!([absent]))
+    );
     let legacy_ready = packet(&owner.take("codec_peers").await);
     let legacy_peer = &legacy_ready["peers"][0];
     assert_eq!(legacy_peer["member"], f.guest.fingerprint);
@@ -1481,16 +1619,23 @@ async fn codec_session_inventory_precedes_queued_frames_and_replacement_invalida
     let (mut replacement, replacement_ready) =
         ready_client(&url, &f.epoch, &f.guest, true, None).await;
     // The old close and the replacement's pending state coalesce into one invalidation.
-    assert_eq!(packet(&owner.take("codec_peers").await), codec(json!([absent])));
     assert_eq!(
         packet(&owner.take("codec_peers").await),
-        codec(json!([{"member": f.guest.fingerprint, "session": replacement_ready["codecSession"], "supported": true}]))
+        codec(json!([absent]))
+    );
+    assert_eq!(
+        packet(&owner.take("codec_peers").await),
+        codec(
+            json!([{"member": f.guest.fingerprint, "session": replacement_ready["codecSession"], "supported": true}])
+        )
     );
     assert_ne!(replacement_ready["codecSession"], legacy_peer["session"]);
     let inventory = packet(&replacement.take("codec_peers").await);
     assert_eq!(
         inventory,
-        codec(json!([{"member": f.owner.fingerprint, "session": owner_ready["codecSession"], "supported": true}]))
+        codec(
+            json!([{"member": f.owner.fingerprint, "session": owner_ready["codecSession"], "supported": true}])
+        )
     );
     assert_eq!(replacement.take("frame").await, message);
     {
@@ -1513,7 +1658,10 @@ async fn codec_session_inventory_precedes_queued_frames_and_replacement_invalida
             .all(|wire| packet(wire)["type"] != "codec_peers")
     );
     replacement.close().await;
-    assert_eq!(packet(&owner.take("codec_peers").await), codec(json!([absent])));
+    assert_eq!(
+        packet(&owner.take("codec_peers").await),
+        codec(json!([absent]))
+    );
     f.server.stop().await;
 }
 
@@ -1621,7 +1769,12 @@ fn ephemeral_frames_replace_one_sender_exclude_offline_recipients_and_share_caps
         .unwrap();
     assert_eq!(f.next(&f.offline), None);
     assert_eq!(f.next(&f.online).as_deref(), Some(latest.digest()));
-    assert!(f.store().enqueue(&latest, &owner, &online).unwrap().duplicate);
+    assert!(
+        f.store()
+            .enqueue(&latest, &owner, &online)
+            .unwrap()
+            .duplicate
+    );
     f.store()
         .disconnect(&f.epoch.room, &f.online.fingerprint)
         .unwrap();
@@ -1629,7 +1782,12 @@ fn ephemeral_frames_replace_one_sender_exclude_offline_recipients_and_share_caps
     let no_recipient = f.frame(true, false);
     f.store().enqueue(&no_recipient, &owner, &[]).unwrap();
     assert_eq!(f.store().stats().unwrap().queued_frames, 0);
-    assert!(f.store().enqueue(&no_recipient, &owner, &[]).unwrap().duplicate);
+    assert!(
+        f.store()
+            .enqueue(&no_recipient, &owner, &[])
+            .unwrap()
+            .duplicate
+    );
 }
 
 #[test]
@@ -1645,7 +1803,12 @@ fn store_reopen_discards_ephemeral_recipients_but_preserves_durable_traffic_and_
     f.store = Some(RoomsStore::open(f.dir.path(), BrokerLimits::default()).unwrap());
     assert_eq!(f.store().stats().unwrap().queued_frames, 1);
     assert_eq!(f.next(&f.online).as_deref(), Some(message.digest()));
-    assert!(f.store().enqueue(&ephemeral, &owner, &online).unwrap().duplicate);
+    assert!(
+        f.store()
+            .enqueue(&ephemeral, &owner, &online)
+            .unwrap()
+            .duplicate
+    );
     assert_eq!(f.store().stats().unwrap().queued_frames, 1);
 }
 

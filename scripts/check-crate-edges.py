@@ -19,9 +19,11 @@ def check(metadata):
     pending = [index["id"]]
     visited = set()
     # Audit the exact leaf dependency families allowed in the local index.
+    # futures-sink is a dependency-free trait crate that the server's WebSocket stack enables
+    # on the shared futures-util through workspace feature unification.
     allowed = set("""
         asrv-index bitflags bumpalo cc cfg-if errno fallible-iterator
-        fallible-streaming-iterator fastrand find-msvc-tools foldhash futures-core
+        fallible-streaming-iterator fastrand find-msvc-tools foldhash futures-core futures-sink
         futures-task futures-util getrandom hashbrown hashlink js-sys libc
         libsqlite3-sys linux-raw-sys once_cell pin-project-lite pkg-config
         proc-macro2 quote r-efi rand_core rsqlite-vfs rusqlite rustix rustversion

@@ -216,6 +216,8 @@ pub fn prepare(
     })
 }
 
+// The blocking closure returns a ready HTTP response as its error, as the sibling handlers do.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn ingest(
     axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::http::AppState>>,
     axum::Extension(identity): axum::Extension<crate::auth::Authenticated>,
