@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The structured LLM prompt now names every artifact field (for example `infer_link` with `target` and `rationale`), so on-prem models stop inventing field names that strict validation rejects as `enrichment_response`. The prompt hash is part of each enrichment recipe, so after upgrading every vmem note is enqueued once more under the new recipe, which also retries notes left dead-lettered by the old prompt, and amem hygiene pairs are queued again as the hygiene scan passes them. Expect one full round of vmem enrichment and hygiene LLM usage.
 - An invalid structured LLM reply (`enrichment_response`) no longer dead-letters a vmem enrichment or amem hygiene job on the first attempt. The job retries with the existing backoff within its attempt budget and, if every attempt fails, dead-letters with reason `retry_exhausted`, so `asrv jobs list` shows `retry_exhausted (enrichment_response)` and `GET /v1/status` counts it under `jobs.deadLetterReasons`. `jobs.retryExhausted` still counts only jobs that reached the 30-attempt ceiling. Input, configuration, credential and response-model mismatch failures stay terminal. Jobs that 0.4.1 or earlier dead-lettered on their first invalid reply keep the reason `enrichment_response`, because they did not spend their budget.
 
 ## 0.4.1
