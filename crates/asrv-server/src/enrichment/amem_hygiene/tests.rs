@@ -315,8 +315,9 @@ async fn only_retryable_dead_letters_reuse_the_same_pair_job_after_cooldown() {
     for (class, attempts, retried) in [
         (JobErrorClass::EnrichmentAuth, 1, true),
         (JobErrorClass::Transient, 3, true),
+        // Sampling-dependent: spends the attempt budget, then stays dead for the pair.
+        (JobErrorClass::EnrichmentResponse, 3, false),
         (JobErrorClass::EnrichmentInput, 1, false),
-        (JobErrorClass::EnrichmentResponse, 1, false),
         (JobErrorClass::ProviderModelMismatch, 1, false),
     ] {
         let fixture = Fixture::new().await;

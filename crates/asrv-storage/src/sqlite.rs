@@ -709,8 +709,8 @@ impl StorageBackend for SqliteStorageBackend {
     fn list_dead_letter_jobs(&self, limit: u32) -> Result<Vec<DeadLetter>> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(
-            "SELECT id, kind, attempts, coalesce(enrichment_error_class,error_class) FROM jobs WHERE state = 'dead_letter'
-             ORDER BY id LIMIT ?1",
+            "SELECT id, kind, attempts, coalesce(enrichment_error_class,error_class), attempts >= max_attempts
+             FROM jobs WHERE state = 'dead_letter' ORDER BY id LIMIT ?1",
         )?;
         let rows = statement.query_map([limit], |row| {
             let error: String = row.get(3)?;
@@ -720,21 +720,22 @@ impl StorageBackend for SqliteStorageBackend {
                 kind: row.get(1)?,
                 attempts: row.get(2)?,
                 error,
+                exhausted: row.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    fn dead_letter_classes(&self) -> Result<Vec<(JobErrorClass, u64)>> {
+    fn dead_letter_classes(&self) -> Result<Vec<(JobErrorClass, bool, u64)>> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(
-            "SELECT coalesce(enrichment_error_class,error_class), COUNT(*) FROM jobs
-             WHERE state = 'dead_letter' GROUP BY 1 ORDER BY 1",
+            "SELECT coalesce(enrichment_error_class,error_class), attempts >= max_attempts, COUNT(*)
+             FROM jobs WHERE state = 'dead_letter' GROUP BY 1, 2 ORDER BY 1, 2",
         )?;
         let rows = statement.query_map([], |row| {
             let class: String = row.get(0)?;
             let class = JobErrorClass::from_storage(&class).ok_or(rusqlite::Error::InvalidQuery)?;
-            Ok((class, row.get::<_, i64>(1)? as u64))
+            Ok((class, row.get(1)?, row.get::<_, i64>(2)? as u64))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -838,7 +839,6 @@ impl JobErrorClass {
                 | Self::EmbeddingResponse
                 | Self::ProviderModelMismatch
                 | Self::EnrichmentInput
-                | Self::EnrichmentResponse
                 | Self::EnrichmentConfig
                 | Self::EnrichmentAuth
         )

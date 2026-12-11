@@ -139,6 +139,8 @@ pub struct DeadLetter {
     pub kind: String,
     pub attempts: u32,
     pub error: JobErrorClass,
+    /// The job spent its attempt budget (`attempts >= max_attempts`).
+    pub exhausted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,8 +345,9 @@ pub trait StorageBackend: Send + Sync {
     /// Return false if this lease has expired or been superseded.
     fn fail_job(&self, lease: &JobLease, now: i64, error: JobErrorClass) -> Result<bool>;
     fn list_dead_letter_jobs(&self, limit: u32) -> Result<Vec<DeadLetter>>;
-    /// Dead-lettered jobs per last error class, for status reporting.
-    fn dead_letter_classes(&self) -> Result<Vec<(JobErrorClass, u64)>>;
+    /// Dead-lettered jobs per last error class and whether the attempt budget was spent,
+    /// for status reporting.
+    fn dead_letter_classes(&self) -> Result<Vec<(JobErrorClass, bool, u64)>>;
     /// Queue a dead-lettered job again with `RETRY_ATTEMPTS` more attempts, keeping its
     /// attempt counter so stale leases stay fenced. Enrichment and hygiene jobs never pass
     /// the total attempt ceiling.

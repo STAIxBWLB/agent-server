@@ -462,9 +462,9 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         tokio::task::spawn_blocking(move || {
             let stats = storage.stats()?;
             let mut reasons = serde_json::Map::new();
-            for (class, count) in storage.dead_letter_classes()? {
+            for (class, exhausted, count) in storage.dead_letter_classes()? {
                 let entry = reasons
-                    .entry(class.dead_letter_reason())
+                    .entry(class.dead_letter_reason(exhausted))
                     .or_insert(json!(0));
                 *entry = json!(entry.as_u64().unwrap_or_default() + count);
             }
@@ -1081,7 +1081,8 @@ mod tests {
 
         let watched = Arc::clone(&storage);
         let done = async move {
-            while watched.stats().unwrap().jobs.dead_letter == 0 {
+            // A response failure is retryable now; its first recorded failure is enough here.
+            while watched.stats().unwrap().jobs.failed == 0 {
                 sleep(Duration::from_millis(25)).await;
             }
         };
@@ -1096,7 +1097,7 @@ mod tests {
             )),
         )
         .await
-        .expect("the enrichment job dead-letters");
+        .expect("the enrichment job fails");
         server.abort();
 
         assert!(seen.lock().unwrap().contains("Sentinel note text 7f3c"));
@@ -1121,7 +1122,7 @@ mod tests {
             .find(|event| event["event"] == "job.failed")
             .expect("job outcome logged");
         assert_eq!(failed["class"], "enrichment_response");
-        assert_eq!(failed["errorClassTerminal"], true);
+        assert_eq!(failed["errorClassTerminal"], false);
         assert_eq!(failed["recorded"], true);
         let all = lines.join("\n");
         for secret in [

@@ -1047,8 +1047,8 @@ pub fn dead_letters_report_reasons_and_retry_keeps_the_lease_fence(factory: Fact
     assert_eq!(
         storage.dead_letter_classes().unwrap(),
         [
-            (JobErrorClass::EmbeddingConfig, 1),
-            (JobErrorClass::Transient, 1)
+            (JobErrorClass::EmbeddingConfig, true, 1),
+            (JobErrorClass::Transient, true, 1)
         ]
     );
 
@@ -1071,7 +1071,7 @@ pub fn dead_letters_report_reasons_and_retry_keeps_the_lease_fence(factory: Fact
     );
     assert_eq!(
         storage.dead_letter_classes().unwrap(),
-        [(JobErrorClass::EmbeddingConfig, 1)]
+        [(JobErrorClass::EmbeddingConfig, true, 1)]
     );
     let retried = storage.lease_next_job(200, LEASE).unwrap().unwrap();
     assert_eq!((retried.id, retried.attempt), (exhausted, 2));

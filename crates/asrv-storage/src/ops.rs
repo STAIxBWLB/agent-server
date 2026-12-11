@@ -29,10 +29,13 @@ impl JobErrorClass {
     }
 
     /// Why a dead-lettered job stopped. A terminal class names itself, and a retryable last
-    /// failure can only reach `dead_letter` by spending the attempt budget, so it reads as
-    /// `retry_exhausted`.
-    pub fn dead_letter_reason(self) -> &'static str {
-        if self.is_terminal() || self == Self::UnsupportedKind {
+    /// failure reads as `retry_exhausted`. `enrichment_response` was terminal through 0.4.1,
+    /// so such a row that stopped with budget left (`exhausted` false) keeps its class name.
+    pub fn dead_letter_reason(self, exhausted: bool) -> &'static str {
+        if self.is_terminal()
+            || self == Self::UnsupportedKind
+            || (self == Self::EnrichmentResponse && !exhausted)
+        {
             self.as_str()
         } else {
             RETRY_EXHAUSTED
@@ -42,7 +45,7 @@ impl JobErrorClass {
 
 impl crate::DeadLetter {
     pub fn reason(&self) -> &'static str {
-        self.error.dead_letter_reason()
+        self.error.dead_letter_reason(self.exhausted)
     }
 }
 
@@ -86,4 +89,25 @@ pub struct UsageSummary {
     pub calls: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrichment_response_reads_retry_exhausted_only_when_the_budget_is_spent() {
+        let class = JobErrorClass::EnrichmentResponse;
+        assert_eq!(class.dead_letter_reason(true), RETRY_EXHAUSTED);
+        // A row dead-lettered as terminal by 0.4.1 or earlier stopped with budget left.
+        assert_eq!(class.dead_letter_reason(false), "enrichment_response");
+        assert_eq!(
+            JobErrorClass::Transient.dead_letter_reason(false),
+            RETRY_EXHAUSTED
+        );
+        assert_eq!(
+            JobErrorClass::EnrichmentInput.dead_letter_reason(true),
+            "enrichment_input"
+        );
+    }
 }
