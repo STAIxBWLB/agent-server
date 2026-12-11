@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 - Push agent-hub event rows with `asrv push --ahub DIR` (agent-hub v0.58.0 or later). The collector reads only `ahub export --format jsonl --read-only` in the project directory, sends typed content-free rows (kind, time, task and turn IDs, token counters, `pii` and `private`) to `POST /v1/ingest/ahub` attributed to machine, project, event-log epoch and content hash, and moves its per-machine cursor after a complete page or past a range agent-hub no longer holds.
 - SQLite migration 23 and the matching PostgreSQL migration add the `ahub_events` and `ahub_cursors` tables, and `asrv storage migrate` accepts SQLite schemas 13 through 23. Back up the data directory before upgrading.
