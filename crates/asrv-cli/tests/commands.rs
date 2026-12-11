@@ -3092,3 +3092,65 @@ exit $code
     }
     assert_eq!(fs::read_dir(project.path()).unwrap().count(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn ahub_discovery_follows_the_cursor_past_a_row_free_unparsed_page() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data = tempdir().unwrap();
+    let fake = tempdir().unwrap();
+    let bin = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let executable = bin.path().join("ahub");
+    fs::write(
+        &executable,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{dir}/args'
+[ "$*" = '--version' ] && {{ echo 0.58.0; exit 0; }}
+cursor=start
+previous=
+for argument in "$@"; do
+    [ "$previous" = --cursor ] && cursor="$argument"
+    previous="$argument"
+done
+/bin/cat "{dir}/export-$cursor"
+"#,
+            dir = fake.path().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    // The log starts with a lost, unparsed range that fills the first page with no row.
+    let unparsed = include_str!("fixtures/ahub-v0.58.0-unparsed.jsonl");
+    let page = include_str!("fixtures/ahub-v0.58.0-page.jsonl");
+    let next =
+        serde_json::from_str::<Value>(unparsed.lines().last().unwrap()).unwrap()["nextCursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    fs::write(fake.path().join("export-start"), unparsed).unwrap();
+    fs::write(fake.path().join(format!("export-{next}")), page).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_asrv"))
+        .env_clear()
+        .env("PATH", bin.path())
+        .env("ASRV_HOME", data.path())
+        .args(["push", "--ahub"])
+        .arg(project.path())
+        .args(["--machine-id", "fixture", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ahubProjectId"], "local:0123456789abcdef");
+    assert_eq!(report["candidates"], 4);
+    let args = fs::read_to_string(fake.path().join("args")).unwrap();
+    assert!(args.contains(&format!("--cursor {next}")));
+    assert!(
+        args.lines().all(
+            |line| line == "--version" || line.starts_with("export --format jsonl --read-only")
+        )
+    );
+}

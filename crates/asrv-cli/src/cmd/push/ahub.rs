@@ -20,6 +20,8 @@ use super::*;
 pub(super) const AHUB_MIN: (u64, u64, u64) = (0, 58, 0);
 const PAGE: usize = MAX_INGEST_ITEMS;
 const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
+/// Pages discovery reads past row-free lost ranges before giving up for this run.
+const MAX_DISCOVERY_PAGES: usize = 100;
 
 #[derive(Default)]
 pub(super) struct AhubPush {
@@ -198,10 +200,21 @@ pub(super) async fn push(
         return Err(source_error("ahub must report version 0.58.0 or later"));
     }
     let mut push = AhubPush::default();
-    // The hub derives the project ID; the first page without a cursor names it.
+    // The hub derives the project ID; the first row read from the start names it. A
+    // page can hold no row when it covers only a lost range (an unparsed prefix, for
+    // example), so discovery follows nextCursor across such ranges, bounded.
     let mut page = export(dir, None)?;
+    let mut discovery = 1;
+    while page.rows.is_empty()
+        && page.trailer.permanent_gap()
+        && discovery < MAX_DISCOVERY_PAGES
+        && let Some(next) = page.trailer.next_cursor.clone()
+    {
+        page = export(dir, Some(&next))?;
+        discovery += 1;
+    }
     let Some(project) = page.rows.first().map(|row| row.project_id.clone()) else {
-        push.pages = 1;
+        push.pages = discovery;
         if !page.trailer.complete {
             push.gap = Some(AhubGap {
                 reason: page.trailer.reason.clone().unwrap_or_default(),
