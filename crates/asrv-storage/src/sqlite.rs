@@ -14,6 +14,7 @@ mod capture;
 #[cfg(test)]
 mod migration_tests;
 mod proposals;
+pub mod rooms;
 mod vault;
 mod vmem_enrichment;
 

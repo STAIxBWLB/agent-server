@@ -17,7 +17,7 @@ mod ops;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod proposals;
-mod sqlite;
+pub mod sqlite;
 mod vault;
 mod vmem_enrichment;
 
