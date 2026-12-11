@@ -1,0 +1,48 @@
+{
+ "origins": [
+  {
+   "config": "[remote \"origin\"]\n url = https://token@example.test:443/Team/Repo.git/?secret=yes\n",
+   "id": "5c8b7828c5f76c8d932e8bdad3acd3404579285665281a76b86c4eb8f3d0f8af"
+  },
+  {
+   "config": "[remote \"origin\"]\n url = ssh://git@EXAMPLE.TEST:22/Team/Repo.git\n",
+   "id": "5c8b7828c5f76c8d932e8bdad3acd3404579285665281a76b86c4eb8f3d0f8af"
+  },
+  {
+   "config": "[remote \"origin\"]\n url = git@example.test:Team/Repo/\n",
+   "id": "5c8b7828c5f76c8d932e8bdad3acd3404579285665281a76b86c4eb8f3d0f8af"
+  },
+  {
+   "config": "[remote \"origin\"]\n url = ssh://git@[2001:DB8::1]/Team/Repo.git\n",
+   "id": "6b73d7045e14d226f9bd41868968a4bc7f2d031057376f6e63f85d59b3d35c42"
+  },
+  {
+   "config": "[remote \"origin\"]\n url = ssh://git@example.test:2222/Team/Repo.git\n",
+   "id": "d72c2a5fc8a77ced4bace520b343d6180772ef5e8c3f60e2c7be022f55625732"
+  },
+  {
+   "config": "[include]\n path = ignored-config\n[remote \"origin\"]\n url = git@example.test:Team/Repo.git\n",
+   "id": "5c8b7828c5f76c8d932e8bdad3acd3404579285665281a76b86c4eb8f3d0f8af"
+  },
+  {
+   "config": "[remote \"upstream\"]\n url = https://other.test/x\n[remote \"origin\"]\n\turl = \"https://Example.test/A/B\" ; comment\n[core]\n bare = false\n",
+   "id": "2f2436bd670193373b2ce93fcdae489d02a51a16f6f5d0f7eed3d177dd7ebf0c"
+  },
+  {
+   "config": "[remote.origin]\n url = https://example.test/a/b.git\n",
+   "id": "7ab1796ec3cf2eb2757b0ffe8aa830ed331fc65e0698e8dac35341faadd9081b"
+  },
+  {
+   "config": "[remote \"origin\"]\n url = https://example.test/first\n url = https://example.test/second\n",
+   "id": "1d2fba2fd2d7ad59eb72b24e207e87480b4ba652ec787acd0ab2b12bf5a9b91b"
+  },
+  {
+   "config": "[core]\n bare = false\n",
+   "id": "local:fallback"
+  }
+ ],
+ "idFor": {
+  "root": "/tmp/fixture-root",
+  "id": "p_7e3411db713b712c3d8295e8"
+ }
+}
