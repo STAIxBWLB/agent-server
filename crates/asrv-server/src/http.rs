@@ -6,7 +6,10 @@ use std::{
     ops::{Deref, DerefMut},
     path::PathBuf,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -17,12 +20,15 @@ use asrv_storage::{EMBED_BATCH, JobErrorClass, StorageBackend};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{
+        ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Request, State, WebSocketUpgrade,
+        connect_info::Connected,
+    },
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
-    serve::Listener,
+    serve::{IncomingStream, Listener},
 };
 use serde_json::json;
 use tokio::{
@@ -36,6 +42,10 @@ use crate::{
     ServerConfig, ServerError,
     access_jwt::AccessVerifier,
     auth::{Authenticated, Principal},
+    broker::{
+        blind_room::{RoomPorts, RoomRelay, RoomsConfig, valid_room_id},
+        protocol::{BROKER_CODEC_FEATURES_OPT_IN, BROKER_CONTROL_LIMIT},
+    },
     enrichment::amem_hygiene::HygieneStatus,
     log, read_token,
 };
@@ -57,11 +67,61 @@ pub(crate) struct AppState {
     pub(crate) storage: Arc<dyn StorageBackend>,
     pub(crate) storage_driver: crate::storage_config::StorageDriver,
     pub(crate) hygiene_status: Arc<RwLock<HygieneStatus>>,
-    access: Option<AccessVerifier>,
+    access: Option<Arc<AccessVerifier>>,
     started: Instant,
 }
 
 pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
+    let running = start(config, RoomPorts::default()).await?;
+    running.run_until(shutdown_signal()).await
+}
+
+/// A started server: the bound port, the optional room relay and its shutdown trigger.
+pub struct Running {
+    port: u16,
+    rooms: Option<Arc<RoomRelay>>,
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), ServerError>>,
+}
+
+impl Running {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The room relay, present only while `rooms.enabled` is true.
+    pub fn rooms(&self) -> Option<&Arc<RoomRelay>> {
+        self.rooms.as_ref()
+    }
+
+    /// Stops the relay and the server, then waits for the embedded worker and storage.
+    pub async fn stop(self) -> Result<(), ServerError> {
+        if let Some(rooms) = &self.rooms {
+            rooms.stop();
+        }
+        let _ = self.shutdown.send(());
+        self.task.await.map_err(|_| ServerError::Listen)?
+    }
+
+    async fn run_until(mut self, signal: impl Future<Output = ()>) -> Result<(), ServerError> {
+        tokio::select! {
+            () = signal => self.stop().await,
+            finished = &mut self.task => {
+                if let Some(rooms) = &self.rooms {
+                    rooms.stop();
+                }
+                finished.map_err(|_| ServerError::Listen)?
+            }
+        }
+    }
+}
+
+/// Binds the listener and serves until [`Running::stop`]. `ports` are trusted host and test
+/// seams for the room relay and are never read from configuration.
+pub async fn start(config: ServerConfig, ports: RoomPorts) -> Result<Running, ServerError> {
+    let rooms_config = RoomsConfig::load(&config.data_dir.join("config.json"))
+        .and_then(|rooms| rooms.validate(config.address))
+        .map_err(ServerError::Rooms)?;
     let bearer = Principal::load(&config.data_dir)?;
     if let Some(path) = config.token_file {
         let principal = bearer.as_ref().ok_or(ServerError::PrincipalMissing)?;
@@ -70,7 +130,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
             return Err(ServerError::TokenMismatch);
         }
     }
-    let access = AccessVerifier::from_env().await?;
+    let access = AccessVerifier::from_env().await?.map(Arc::new);
     let screen_policy = crate::ingest::load_screen_policy(&config.data_dir.join("config.json"))
         .map_err(ServerError::ScreenPolicy)?;
     if !config.address.ip().is_loopback()
@@ -88,10 +148,21 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
             return Err(ServerError::Listen);
         }
     };
+    let bound = tcp.local_addr().unwrap_or(config.address);
     // Report the bound port, which differs from the configured one for --port 0.
-    let port = tcp
-        .local_addr()
-        .map_or(config.address.port(), |address| address.port());
+    let port = bound.port();
+    let rooms = match rooms_config {
+        None => None,
+        Some(settings) => {
+            match open_rooms(&storage, &config.data_dir, settings, bound, ports).await {
+                Ok(relay) => Some(relay),
+                Err(error) => {
+                    let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
+                    return Err(error);
+                }
+            }
+        }
+    };
     let listener = BoundedListener {
         tcp,
         slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
@@ -105,6 +176,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
             ("port", port.into()),
             ("storage", storage_driver.as_str().into()),
             ("worker", (!config.no_worker).into()),
+            ("rooms", rooms.is_some().into()),
         ],
     );
     let hygiene_status = Arc::new(RwLock::new(HygieneStatus::Disabled));
@@ -116,37 +188,184 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
             Arc::clone(&hygiene_status),
         )
     });
-    let result = axum::serve(
-        listener,
-        router(AppState {
-            data_dir: config.data_dir,
-            load_embedding_config: asrv_providers::EmbeddingConfig::load,
-            screen_policy,
-            storage: Arc::clone(&storage),
-            storage_driver,
-            hygiene_status,
-            access,
-            started: Instant::now(),
-        }),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .map_err(|_| ServerError::Listen);
-    if let Some(worker) = worker {
-        worker.stop(EMBEDDED_WORKER_GRACE).await;
+    let mut app = router(AppState {
+        data_dir: config.data_dir,
+        load_embedding_config: asrv_providers::EmbeddingConfig::load,
+        screen_policy,
+        storage: Arc::clone(&storage),
+        storage_driver,
+        hygiene_status,
+        access: access.clone(),
+        started: Instant::now(),
+    });
+    let sweeper = rooms.as_ref().map(|relay| {
+        app = app.clone().merge(rooms_router(Arc::clone(relay), access));
+        relay.spawn_sweeper()
+    });
+    let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let result = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<ConnectionLifetime>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stopped.await;
+        })
+        .await
+        .map_err(|_| ServerError::Listen);
+        if let Some(sweeper) = sweeper {
+            sweeper.abort();
+        }
+        if let Some(worker) = worker {
+            worker.stop(EMBEDDED_WORKER_GRACE).await;
+        }
+        // The synchronous PostgreSQL client owns a runtime and closes on a blocking thread.
+        let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
+        log::emit(
+            if result.is_ok() {
+                log::Level::Info
+            } else {
+                log::Level::Error
+            },
+            "server.stop",
+            &[("clean", result.is_ok().into())],
+        );
+        result
+    });
+    Ok(Running {
+        port,
+        rooms,
+        shutdown,
+        task,
+    })
+}
+
+/// Opens the relay store. A marker in server storage (either driver) records that this
+/// deployment created `rooms.db`, so a restore that omitted it refuses to start instead of
+/// silently forgetting owner and epoch pins. `rooms.initialize` overrides that once.
+async fn open_rooms(
+    storage: &Arc<dyn StorageBackend>,
+    data_dir: &std::path::Path,
+    settings: crate::broker::blind_room::RoomsSettings,
+    bound: SocketAddr,
+    ports: RoomPorts,
+) -> Result<Arc<RoomRelay>, ServerError> {
+    let marker = Arc::clone(storage);
+    let marked = tokio::task::spawn_blocking(move || marker.room_store_marked())
+        .await
+        .map_err(|_| ServerError::Storage)?
+        .map_err(|_| ServerError::Storage)?;
+    if marked && !settings.initialize && !data_dir.join("rooms.db").exists() {
+        return Err(ServerError::RoomsStateMissing);
     }
-    // The synchronous PostgreSQL client owns a runtime and closes on a blocking thread.
-    let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
-    log::emit(
-        if result.is_ok() {
-            log::Level::Info
-        } else {
-            log::Level::Error
-        },
-        "server.stop",
-        &[("clean", result.is_ok().into())],
-    );
-    result
+    if settings.initialize && data_dir.join("rooms.db").exists() {
+        // A left-over override would disable the guard on every later start.
+        log::emit(
+            log::Level::Warn,
+            "rooms.initialize_set",
+            &[(
+                "next",
+                "Remove rooms.initialize from config.json; rooms.db already exists.".into(),
+            )],
+        );
+    }
+    let relay =
+        RoomRelay::open(data_dir, settings, bound, ports).map_err(|_| ServerError::RoomsStore)?;
+    if !marked {
+        let now = crate::unix_seconds()?;
+        let marker = Arc::clone(storage);
+        let written = tokio::task::spawn_blocking(move || marker.mark_room_store(now)).await;
+        if !matches!(written, Ok(Ok(()))) {
+            relay.stop();
+            return Err(ServerError::Storage);
+        }
+    }
+    Ok(relay)
+}
+
+#[derive(Clone)]
+struct RoomsRoute {
+    relay: Arc<RoomRelay>,
+    access: Option<Arc<AccessVerifier>>,
+}
+
+/// `/v1/rooms/<room>`: the only non-health route without bearer auth. It accepts only the
+/// broker v1 protocol over a binary WebSocket, authenticated by challenge and signed roster.
+fn rooms_router(relay: Arc<RoomRelay>, access: Option<Arc<AccessVerifier>>) -> Router {
+    Router::new()
+        .route("/v1/rooms/{room}", get(room_upgrade))
+        .route("/health", get(room_health))
+        // Bun's reference broker caps request bodies at 8 KiB.
+        .layer(DefaultBodyLimit::max(8192))
+        .with_state(RoomsRoute { relay, access })
+}
+
+/// `GET /health` at the root audience, as the pinned broker serves it: hubs probe
+/// `rooms.publicUrl` + `health`. `/v1/health` keeps its own semantics.
+async fn room_health(parts: axum::http::request::Parts) -> Response {
+    if parts.headers.contains_key(header::ORIGIN) {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    if parts.uri.query().is_some() {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    Json(json!({"v": 1, "status": "ok"})).into_response()
+}
+
+async fn room_upgrade(
+    State(route): State<RoomsRoute>,
+    Path(room): Path<String>,
+    mut parts: axum::http::request::Parts,
+) -> Response {
+    // Browser origins never reach roster admission.
+    if parts.headers.contains_key(header::ORIGIN) {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    if parts.uri.query().is_some() || route.relay.is_stopping() {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    if !valid_room_id(&room) {
+        return (StatusCode::BAD_REQUEST, "invalid request").into_response();
+    }
+    // Cloudflare Access still applies at this origin when it is configured.
+    if let Some(verifier) = &route.access {
+        let mut claims = parts.headers.get_all("cf-access-jwt-assertion").iter();
+        let verified = match (claims.next(), claims.next()) {
+            (Some(assertion), None) => match assertion.to_str() {
+                Ok(token) => verifier.verifies(token).await,
+                Err(_) => false,
+            },
+            _ => false,
+        };
+        if !verified {
+            return (StatusCode::FORBIDDEN, "forbidden").into_response();
+        }
+    }
+    if let Some(response) = route.relay.admit() {
+        return response;
+    }
+    let ephemeral = parts
+        .headers
+        .get("x-agent-hub-ephemeral")
+        .is_some_and(|value| value.as_bytes() == b"1");
+    let codecs = parts
+        .headers
+        .get("x-agent-hub-codecs")
+        .is_some_and(|value| value.as_bytes() == BROKER_CODEC_FEATURES_OPT_IN.as_bytes());
+    let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &route).await {
+        Ok(upgrade) => upgrade,
+        Err(_) => return (StatusCode::BAD_REQUEST, "websocket required").into_response(),
+    };
+    // Room sockets outlive the HTTP connection deadline; liveness is the relay's ping and
+    // idle timeout instead.
+    if let Some(ConnectInfo(lifetime)) = parts.extensions.get::<ConnectInfo<ConnectionLifetime>>() {
+        lifetime.release();
+    }
+    let relay = route.relay;
+    upgrade
+        .max_message_size(BROKER_CONTROL_LIMIT)
+        .max_frame_size(BROKER_CONTROL_LIMIT)
+        .on_upgrade(move |socket| relay.run_socket(socket, room, ephemeral, codecs))
 }
 
 /// How long `serve` waits for the embedded worker to finish its job after shutdown.
@@ -877,7 +1096,8 @@ impl Listener for BoundedListener {
                     BoundedStream {
                         tcp,
                         deadline: Box::pin(sleep(self.lifetime)),
-                        _permit: permit,
+                        released: Arc::new(AtomicBool::new(false)),
+                        permit: Arc::new(std::sync::Mutex::new(Some(permit))),
                     },
                     address,
                 );
@@ -894,12 +1114,48 @@ impl Listener for BoundedListener {
 struct BoundedStream {
     tcp: TcpStream,
     deadline: Pin<Box<Sleep>>,
-    _permit: OwnedSemaphorePermit,
+    /// Set once a room WebSocket upgrade takes over this connection's liveness.
+    released: Arc<AtomicBool>,
+    /// The HTTP connection slot; a room upgrade returns it so sockets never starve HTTP.
+    permit: Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>,
+}
+
+/// Per-connection handle that lets a room upgrade lift the HTTP connection deadline.
+#[derive(Clone)]
+pub(crate) struct ConnectionLifetime {
+    released: Arc<AtomicBool>,
+    permit: Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>,
+}
+
+impl ConnectionLifetime {
+    /// Lifts the HTTP deadline and frees the HTTP connection slot. Room sockets are bounded
+    /// by the relay's own connection limit instead.
+    fn release(&self) {
+        self.released.store(true, Ordering::Release);
+        drop(
+            self.permit
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take(),
+        );
+    }
+}
+
+impl Connected<IncomingStream<'_, BoundedListener>> for ConnectionLifetime {
+    fn connect_info(stream: IncomingStream<'_, BoundedListener>) -> Self {
+        Self {
+            released: Arc::clone(&stream.io().released),
+            permit: Arc::clone(&stream.io().permit),
+        }
+    }
 }
 
 impl BoundedStream {
     // An absolute deadline also covers peers that slowly trickle bytes.
     fn check_deadline(&mut self, context: &mut Context<'_>) -> io::Result<()> {
+        if self.released.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if self.deadline.as_mut().poll(context).is_ready() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -952,6 +1208,59 @@ mod tests {
     use std::future::pending;
 
     use super::*;
+
+    /// PostgreSQL-style layout: server storage lives outside the data directory, so only the
+    /// storage marker can show that a missing rooms.db was lost rather than never created.
+    #[tokio::test]
+    async fn room_store_marker_guards_a_data_directory_without_server_db() {
+        let database = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StorageBackend> =
+            Arc::new(SqliteStorageBackend::open(database.path()).unwrap());
+        let settings = |rooms: serde_json::Value| {
+            serde_json::from_value::<RoomsConfig>(rooms)
+                .unwrap()
+                .validate("127.0.0.1:0".parse().unwrap())
+                .unwrap()
+                .unwrap()
+        };
+        let bound: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let relay = open_rooms(
+            &storage,
+            data.path(),
+            settings(json!({"enabled": true})),
+            bound,
+            RoomPorts::default(),
+        )
+        .await
+        .unwrap();
+        relay.stop();
+        assert!(storage.room_store_marked().unwrap());
+        assert!(!data.path().join("server.db").exists());
+        std::fs::remove_file(data.path().join("rooms.db")).unwrap();
+        let refused = open_rooms(
+            &storage,
+            data.path(),
+            settings(json!({"enabled": true})),
+            bound,
+            RoomPorts::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(refused, ServerError::RoomsStateMissing));
+        assert!(!data.path().join("rooms.db").exists());
+        let relay = open_rooms(
+            &storage,
+            data.path(),
+            settings(json!({"enabled": true, "initialize": true})),
+            bound,
+            RoomPorts::default(),
+        )
+        .await
+        .unwrap();
+        relay.stop();
+    }
 
     #[test]
     fn job_events_follow_the_committed_finish() {

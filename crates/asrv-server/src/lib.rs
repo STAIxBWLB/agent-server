@@ -23,7 +23,7 @@ use std::{
 
 pub use auth::{CreatedToken, create_token, read_token, revoke_token, rotate_token};
 pub use embed_worker::{embedding_coverage, stage_embedding, switch_embedding};
-pub use http::{serve, worker};
+pub use http::{Running, serve, start, worker};
 pub use ingest::StudyTakeoverRequest;
 pub use search::{DeltaResponse, SearchMode, SearchRequest, SearchScope};
 pub use storage_config::require_sqlite_storage;
@@ -126,6 +126,16 @@ pub enum ServerError {
     StorageMissing,
     #[error("Cannot bind or run the HTTP server. Check the requested address and port.")]
     Listen,
+    #[error("Invalid rooms configuration: {0}. Check rooms in config.json.")]
+    Rooms(#[from] crate::broker::blind_room::RoomsConfigError),
+    #[error(
+        "Cannot open rooms.db in the data directory. Check that no other asrv process holds it and that the file is not empty, corrupt or from an unsupported version."
+    )]
+    RoomsStore,
+    #[error(
+        "rooms.db is missing, but server storage records that this deployment created it. Restore rooms.db from the same backup, or set rooms.initialize to true for one start to create an empty room store."
+    )]
+    RoomsStateMissing,
     #[error("Cannot load screening policy: {0}. Check denyPaths and piiPatterns in config.json.")]
     ScreenPolicy(&'static str),
     #[error("Cannot read the current time. Check the system clock.")]

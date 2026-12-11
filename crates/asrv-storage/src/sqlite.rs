@@ -39,6 +39,15 @@ use crate::{
     MachineMeta, NewJob, PutReport, Result, SearchFilter, SearchHit, Stats, StorageBackend,
 };
 
+/// Records that this deployment created a relay room store, so a restore that omits
+/// `rooms.db` can be refused instead of silently starting an empty one.
+const ROOM_STORE_MARKER_SCHEMA: &str = "
+CREATE TABLE room_store_marker (
+    id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
+    created_at INTEGER NOT NULL
+) STRICT;
+";
+
 const MIGRATIONS: &[&str] = &[
     "
 CREATE TABLE machines (
@@ -90,6 +99,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     include_str!("sqlite/capture_proposals.sql"),
     ares::SCHEMA,
     ares::TAKEOVER_SCHEMA,
+    ROOM_STORE_MARKER_SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -145,6 +155,24 @@ impl StorageBackend for SqliteStorageBackend {
     fn ping(&self) -> Result<u32> {
         let connection = self.lock()?;
         Ok(asrv_index::schema_version(&connection)?)
+    }
+
+    fn room_store_marked(&self) -> Result<bool> {
+        let connection = self.lock()?;
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_store_marker)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn mark_room_store(&self, now: i64) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO room_store_marker (id, created_at) VALUES (1, ?1) ON CONFLICT (id) DO NOTHING",
+            [now],
+        )?;
+        Ok(())
     }
 
     fn stats(&self) -> Result<Stats> {

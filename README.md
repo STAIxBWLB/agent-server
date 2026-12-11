@@ -99,6 +99,19 @@ Amem index deletion and rescreen require an owner bearer key. An owner bearer ma
 
 Set `ASRV_ACCESS_SUBJECTS` on the server to an optional comma-separated list of exact email addresses or Access service-token Client IDs. The server checks the identity in the signed Access JWT. Supply `--access-client-id-file` and `--access-client-secret-file` together on the client, or set `ASRV_ACCESS_CLIENT_ID_FILE` and `ASRV_ACCESS_CLIENT_SECRET_FILE`. Use the Access HTTPS endpoint. Commands that need owner or machine authorization also take the corresponding `--token-file`.
 
+### Blind room relay
+
+Set `"rooms": {"enabled": true}` in the data directory's `config.json` to relay agent-hub encrypted rooms (broker v1, agent-hub v0.55.0) through `asrv serve`. While `rooms.enabled` is false, the default, `/v1/rooms/<room>` returns 404. When enabled, hubs open a binary WebSocket at `/v1/rooms/<room>` on the asrv origin, where `<room>` is the 43-character room ID. It is the only route besides health without bearer auth. Hubs authenticate with the broker challenge and a signed roster, and the route accepts nothing but the broker protocol. With rooms enabled, `GET /health` at the root answers `{"v":1,"status":"ok"}` like the reference broker, so hubs can probe `rooms.publicUrl`; `/v1/health` is unchanged. Requests with an `Origin` header are refused. When Cloudflare Access is configured, the room route also requires a valid Access JWT.
+
+The relay never sees plaintext or keys. It stores only ciphertext frames, public rosters, owner and epoch pins and queues, in a separate `rooms.db` that one asrv process holds. Room traffic never reaches ingest, search or job tables. Empty, corrupt or unsupported `rooms.db` state is refused, never reset.
+
+- `rooms.publicUrl`: the audience hubs sign, such as `wss://relay.example/`. It is required when asrv listens beyond loopback and must use `wss://`. On loopback it defaults to `ws://127.0.0.1:<port>/`.
+- `rooms.owners`: up to 64 owner signing fingerprints (lowercase hex SHA-256) allowed to create rooms. A non-loopback listener or a `wss://` audience refuses to start without it. Existing roster membership stays authoritative.
+- `rooms.initialize`: set to `true` for one start to create an empty `rooms.db` after it was lost, then remove it. When asrv first creates `rooms.db`, it records a marker in server storage (SQLite or PostgreSQL). If that marker exists and `rooms.db` is missing, for example after a restore that omitted it, asrv refuses to start rather than silently forgetting owner and epoch pins.
+- `rooms.limits`: optional `rooms`, `queuedPerRoom`, `queuedGlobal`, `packetBytes`, `queuedBytesPerRoom` and `queueTtlMs`, each positive and at most the broker ceiling.
+
+A full queue refuses new frames with `queue_full` and never evicts an accepted frame. Ephemeral presence and codec features reach only hubs that opt in with the `x-agent-hub-ephemeral: 1` and `x-agent-hub-codecs: 1` upgrade headers. Room sockets stay open past the HTTP connection deadline and close after 60 seconds without traffic.
+
 ### Backup and restore
 
 Before upgrading, use the current binary to make an online SQLite snapshot. Pause token rotation and configuration edits while collecting the companion files. The backup opens the source read-only, includes committed WAL data, and keeps the existing schema version. A binary older than the database refuses to take the snapshot.
@@ -112,6 +125,8 @@ mkdir "$CAPTURE" && mkdir "$CAPTURE/auth" &&
   install -m 0600 "$ASRV_DATA/auth/principal.json" "$CAPTURE/auth/principal.json" &&
   install -m 0600 "$ASRV_DATA/config.json" "$CAPTURE/config.json"
 ```
+
+With rooms enabled, also capture `rooms.db`. The running server holds it exclusively and writes it without a WAL, so stop the service first, run `install -m 0600 "$ASRV_DATA/rooms.db" "$CAPTURE/rooms.db"`, then start it again. Restore it with `install -m 0600 "$CAPTURE/rooms.db" "$RESTORE/rooms.db"`.
 
 Omit a companion copy only if that file was absent on the source. Keep mounted bearer token files, any provider key files, and the deployment's Access settings available separately. The principal registry contains digests, so it cannot recover a lost bearer token.
 

@@ -175,6 +175,10 @@ pub trait StorageBackend: Send + Sync {
         Self: Sized;
     fn ping(&self) -> Result<u32>;
     fn stats(&self) -> Result<Stats>;
+    /// Whether this deployment has created a relay `rooms.db` before.
+    fn room_store_marked(&self) -> Result<bool>;
+    /// Records that a relay `rooms.db` exists for this deployment. Idempotent.
+    fn mark_room_store(&self, now: i64) -> Result<()>;
     fn backup(&self, destination: &Path) -> Result<()>;
 
     fn upsert_lineage_edge(&self, edge: &LineageEdge) -> Result<()>;

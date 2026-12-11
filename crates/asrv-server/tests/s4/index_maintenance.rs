@@ -52,7 +52,7 @@ fn app_with_access(
         screen_policy: Arc::new(RwLock::new(asrv_index::ScreenPolicy::default())),
         storage: Arc::clone(&storage),
 
-        access,
+        access: access.map(Arc::new),
         started: Instant::now(),
         hygiene_status: Default::default(),
         storage_driver: Default::default(),
