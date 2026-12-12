@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    AhubConflict, AhubIngest, IngestReport, Result,
+    AhubConflict, AhubDigestRow, AhubIngest, IngestReport, Result,
     ahub::{AhubReplay, classify_ahub_replay, validate},
 };
 
@@ -125,4 +125,26 @@ pub(super) fn cursor(db: &Connection, machine_id: &str, source: &str) -> Result<
             |row| row.get(0),
         )
         .optional()?)
+}
+
+pub(super) fn digest_rows(db: &Connection, since: &str) -> Result<Vec<AhubDigestRow>> {
+    let mut statement = db.prepare(
+        "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,row
+         FROM ahub_events
+         WHERE kind='task' OR (kind='usage' AND julianday(at) >= julianday(?1))
+         ORDER BY project_id,epoch,byte_offset",
+    )?;
+    let rows = statement.query_map([since], |row| {
+        Ok(AhubDigestRow {
+            project_id: row.get(0)?,
+            machine_id: row.get(1)?,
+            epoch: row.get(2)?,
+            offset: row.get(3)?,
+            at: row.get(4)?,
+            kind: row.get(5)?,
+            task_id: row.get(6)?,
+            row: row.get(7)?,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }

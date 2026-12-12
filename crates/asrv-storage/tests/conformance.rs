@@ -204,7 +204,8 @@ mod sqlite_backend {
             ahub_events_dedupe_and_cursor_advances_only_from_its_expected_value,
             ahub_replay_promotes_new_fields_and_dedupes_older_rows,
             ahub_replay_conflicts_on_remaining_row_and_shared_field_differences,
-            ahub_replay_conflicts_on_incomparable_new_field_sets
+            ahub_replay_conflicts_on_incomparable_new_field_sets,
+            ahub_digest_rows_keep_task_history_and_window_usage
         );
     }
 
@@ -339,7 +340,8 @@ mod postgres_backend {
             ahub_events_dedupe_and_cursor_advances_only_from_its_expected_value,
             ahub_replay_promotes_new_fields_and_dedupes_older_rows,
             ahub_replay_conflicts_on_remaining_row_and_shared_field_differences,
-            ahub_replay_conflicts_on_incomparable_new_field_sets
+            ahub_replay_conflicts_on_incomparable_new_field_sets,
+            ahub_digest_rows_keep_task_history_and_window_usage
         );
     }
 

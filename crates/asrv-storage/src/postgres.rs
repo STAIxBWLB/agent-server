@@ -812,6 +812,10 @@ impl StorageBackend for PostgresStorageBackend {
         ahub::cursor(&mut *self.client()?, machine_id, source)
     }
 
+    fn ahub_digest_rows(&self, since: &str) -> Result<Vec<AhubDigestRow>> {
+        ahub::digest_rows(&mut *self.client()?, since)
+    }
+
     fn ingest_adec(&self, batch: &AdecIngest<'_>, now: i64) -> Result<IngestReport> {
         self.write(|tx| adec::ingest(tx, batch, now))
     }
