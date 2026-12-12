@@ -1,6 +1,7 @@
 //! `asrv push --ahub DIR`: read the hub event log of the project at DIR only through
 //! its versioned, read-only, incremental export
-//! (`ahub export --format jsonl --read-only`, agent-hub v0.58.0 and later). The hub's
+//! (`ahub export --format jsonl --read-only`, agent-hub v0.58.0 and later, including
+//! the optional fields added in v0.62.0). The hub's
 //! board, database and raw event files are never opened, and nothing is written there.
 
 use std::{
@@ -161,7 +162,7 @@ fn parse_page(output: &Output) -> Result<Page, Failure> {
     };
     let mut rows = Vec::new();
     for line in lines {
-        // Typed rows deny unknown fields, so an export carrying event text is refused.
+        // Typed rows deny unknown fields, including any unrecognized event text.
         let row: AhubRow = serde_json::from_str(line).map_err(|_| invalid())?;
         rows.push(row);
     }
@@ -318,6 +319,7 @@ mod tests {
     use super::*;
 
     const PAGE_FIXTURE: &str = include_str!("../../../tests/fixtures/ahub-v0.58.0-page.jsonl");
+    const V062_FIXTURE: &str = include_str!("../../../tests/fixtures/ahub-v0.62.0-page.jsonl");
     const ROTATED_FIXTURE: &str =
         include_str!("../../../tests/fixtures/ahub-v0.58.0-rotated.jsonl");
     const NO_IDENTITY_FIXTURE: &str =
@@ -344,6 +346,9 @@ mod tests {
         assert_eq!(page.rows.len(), 4);
         assert!(page.trailer.complete);
         assert!(page.rows[3].pii);
+        for (row, raw) in page.rows.iter().zip(PAGE_FIXTURE.lines()) {
+            assert_eq!(serde_json::to_string(row).unwrap(), raw);
+        }
         let rotated = parse_page(&output(ROTATED_FIXTURE, 0)).ok().unwrap();
         assert_eq!(rotated.rows.len(), 2);
         assert!(!rotated.trailer.complete && rotated.trailer.permanent_gap());
@@ -351,6 +356,28 @@ mod tests {
         assert!(waiting.rows.is_empty());
         assert!(!waiting.trailer.permanent_gap());
         assert_eq!(waiting.trailer.next_cursor, None);
+    }
+
+    #[test]
+    fn parses_and_canonically_preserves_v062_optional_fields() {
+        let page = parse_page(&output(V062_FIXTURE, 0)).ok().unwrap();
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(page.rows[0].event.as_deref(), Some("done"));
+        assert_eq!(page.rows[0].state.as_deref(), Some("approved"));
+        assert_eq!(page.rows[0].class.as_deref(), Some("implement"));
+        assert_eq!(page.rows[1].provider.as_deref(), Some("synthetic-provider"));
+        assert_eq!(
+            page.rows[1].served_model.as_deref(),
+            Some("synthetic-model-1")
+        );
+        assert_eq!(
+            serde_json::to_string(&page.rows[0]).unwrap(),
+            V062_FIXTURE.lines().next().unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&page.rows[1]).unwrap(),
+            V062_FIXTURE.lines().nth(1).unwrap()
+        );
     }
 
     #[test]
@@ -367,6 +394,7 @@ mod tests {
         assert!(parse_page(&output(NO_IDENTITY_FIXTURE, 2)).is_err());
         assert!(supported(b"0.58.0\n"));
         assert!(supported(b"0.59.0\n"));
+        assert!(supported(b"0.62.0\n"));
         assert!(supported(b"1.0.0-rc.1\n"));
         assert!(!supported(b"0.57.9\n"));
         assert!(!supported(b"v0.58\n"));

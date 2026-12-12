@@ -1,6 +1,9 @@
 use ::postgres::{GenericClient, Transaction};
 
-use crate::{AhubConflict, AhubIngest, IngestReport, Result, ahub::validate};
+use crate::{
+    AhubConflict, AhubIngest, IngestReport, Result,
+    ahub::{AhubReplay, classify_ahub_replay, validate},
+};
 
 pub(super) fn ingest(
     tx: &mut Transaction<'_>,
@@ -48,15 +51,31 @@ pub(super) fn ingest(
             report.uploaded += 1;
             continue;
         }
-        let sha: String = tx
-            .query_one(
-                "SELECT content_sha256 FROM ahub_events
-                 WHERE project_id=$1 AND epoch=$2 AND byte_offset=$3",
-                &[&batch.project_id, &event.epoch, &offset],
-            )?
-            .get(0);
+        let prior = tx.query_one(
+            "SELECT content_sha256, \"row\" FROM ahub_events
+                 WHERE project_id=$1 AND epoch=$2 AND byte_offset=$3 FOR UPDATE",
+            &[&batch.project_id, &event.epoch, &offset],
+        )?;
+        let sha: String = prior.get(0);
         if sha != event.content_sha256 {
-            return Err(AhubConflict::Row.into());
+            let stored_row: String = prior.get(1);
+            match classify_ahub_replay(&stored_row, event.row) {
+                AhubReplay::KeepStored => {}
+                AhubReplay::ReplaceStored => {
+                    tx.execute(
+                        "UPDATE ahub_events SET content_sha256=$1, \"row\"=$2
+                         WHERE project_id=$3 AND epoch=$4 AND byte_offset=$5",
+                        &[
+                            &event.content_sha256,
+                            &event.row,
+                            &batch.project_id,
+                            &event.epoch,
+                            &offset,
+                        ],
+                    )?;
+                }
+                AhubReplay::Conflict => return Err(AhubConflict::Row.into()),
+            }
         }
         report.deduped += 1;
     }

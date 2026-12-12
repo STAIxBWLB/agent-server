@@ -1,5 +1,5 @@
 //! `POST /v1/ingest/ahub`: content-free hub event rows from
-//! `ahub export --format jsonl --read-only` (agent-hub.events-export/v1, agent-hub v0.58.0).
+//! `ahub export --format jsonl --read-only` (agent-hub.events-export/v1, agent-hub v0.58.0+).
 //!
 //! Rows are typed with unknown fields denied, so an export that starts carrying event
 //! text is refused instead of stored. Each row is attributed to the stamped machine,
@@ -56,7 +56,17 @@ pub struct AhubRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<AhubUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<String>,
     pub pii: bool,
     pub private: bool,
 }
@@ -107,11 +117,112 @@ pub fn ahub_row_valid(row: &AhubRow, project: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         && row.offset <= i64::MAX as u64
         && row.task_id.is_none_or(|id| id > 0 && id <= i64::MAX as u64)
+        && (!row.pii
+            || row.event.is_none()
+                && row.state.is_none()
+                && row.class.is_none()
+                && row.provider.is_none()
+                && row.served_model.is_none())
+        && row
+            .event
+            .as_deref()
+            .is_none_or(|event| row.kind == "task" && TASK_EVENTS.contains(&event))
+        && row
+            .state
+            .as_deref()
+            .is_none_or(|state| row.kind == "task" && TASK_STATES.contains(&state))
+        && row
+            .class
+            .as_deref()
+            .is_none_or(|class| row.kind == "task" && TASK_CLASSES.contains(&class))
+        && row
+            .provider
+            .as_deref()
+            .is_none_or(|value| row.kind == "usage" && valid_model_label(value))
+        && row
+            .served_model
+            .as_deref()
+            .is_none_or(|value| row.kind == "usage" && valid_model_label(value))
+}
+
+const TASK_EVENTS: &[&str] = &[
+    "proposed",
+    "backlogged",
+    "backlog pulled",
+    "backlog returned",
+    "backlog returned untouched",
+    "planned",
+    "reserved",
+    "released",
+    "ready",
+    "ready held",
+    "blocked",
+    "assigned",
+    "reassigned",
+    "unassigned",
+    "escalated",
+    "accepted",
+    "declined",
+    "idle sweep",
+    "done",
+    "done (checking)",
+    "check passed",
+    "check failed",
+    "check interrupted",
+    "check run passed",
+    "check run failed",
+    "integration requested",
+    "integration unresolved",
+    "integrated",
+    "reviewer changed",
+    "reviewer unavailable",
+    "arev retry",
+    "wait recorded",
+    "approved",
+    "changes_requested",
+    "reopened",
+    "cancelled",
+    "merge observed",
+    "merged outside the hub",
+];
+
+const TASK_STATES: &[&str] = &[
+    "backlog",
+    "proposed",
+    "in_progress",
+    "in_review",
+    "approved",
+    "changes_requested",
+    "cancelled",
+];
+
+const TASK_CLASSES: &[&str] = &[
+    "plan",
+    "implement",
+    "bulk_edit",
+    "test",
+    "review",
+    "summarize",
+    "triage",
+];
+
+fn valid_model_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 160
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/+@-".contains(&byte))
 }
 
 pub fn screen_ahub(row: &AhubRow, policy: &ScreenPolicy) -> Result<(), asrv_index::DropCounts> {
     let mut text: Vec<&str> = vec![&row.epoch, &row.at, &row.kind];
     text.extend(row.turn_id.as_deref());
+    text.extend(row.provider.as_deref());
+    text.extend(row.served_model.as_deref());
     match screen_item(
         ScreenItem {
             text: &text,
