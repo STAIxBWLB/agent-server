@@ -19,24 +19,24 @@ use tokio::net::TcpListener;
 
 use super::*;
 
+#[derive(Clone)]
+struct FakeLlmState {
+    requests: Arc<Mutex<Vec<Value>>>,
+    outside_ref: bool,
+    fail_on_request: Option<usize>,
+}
+
 async fn fake_llm_server(
     outside_ref: bool,
     fail_on_request: Option<usize>,
 ) -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
-    async fn complete(
-        State((requests, outside_ref, fail_on_request)): State<(
-            Arc<Mutex<Vec<Value>>>,
-            bool,
-            Option<usize>,
-        )>,
-        Json(request): Json<Value>,
-    ) -> Response {
+    async fn complete(State(state): State<FakeLlmState>, Json(request): Json<Value>) -> Response {
         let request_number = {
-            let mut requests = requests.lock().unwrap();
+            let mut requests = state.requests.lock().unwrap();
             requests.push(request.clone());
             requests.len()
         };
-        if fail_on_request == Some(request_number) {
+        if state.fail_on_request == Some(request_number) {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({"error":"fixture failure"})),
@@ -45,7 +45,7 @@ async fn fake_llm_server(
         }
         let frame = request["messages"][1]["content"].as_str().unwrap();
         let values: Vec<Value> = serde_json::from_str(frame.lines().nth(1).unwrap()).unwrap();
-        let refs = if outside_ref {
+        let refs = if state.outside_ref {
             vec!["not-in-this-cluster".to_owned()]
         } else {
             values
@@ -78,7 +78,11 @@ async fn fake_llm_server(
     let requests = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
         .route("/v1/chat/completions", post(complete))
-        .with_state((Arc::clone(&requests), outside_ref, fail_on_request));
+        .with_state(FakeLlmState {
+            requests: Arc::clone(&requests),
+            outside_ref,
+            fail_on_request,
+        });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
