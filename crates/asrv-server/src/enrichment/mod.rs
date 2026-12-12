@@ -1,5 +1,6 @@
 pub(crate) mod amem_hygiene;
 pub(crate) mod distill_session;
+pub(crate) mod skill_candidates;
 #[allow(dead_code)] // T4a-3 consumes this internal deterministic handoff.
 pub(crate) mod skill_miner;
 pub(crate) mod vmem_enrich;

@@ -603,8 +603,8 @@ fn migrates_schema_13_without_inventing_a_ledger_timestamp() {
 }
 
 #[test]
-fn projects_capture_ares_and_takeover_at_their_schema_versions() {
-    for schema in [19, 20, 21, 22, 23, 24, 25] {
+fn projects_capture_ares_takeover_and_skill_candidates_at_their_schema_versions() {
+    for schema in [19, 20, 21, 22, 23, 24, 25, 26, 27] {
         let data = tempfile::tempdir().unwrap();
         let path = data.path().join("server.db");
         asrv_index::open_with_migrations(&path, &crate::sqlite::MIGRATIONS[..schema]).unwrap();
@@ -629,6 +629,9 @@ fn projects_capture_ares_and_takeover_at_their_schema_versions() {
                 schema >= 25,
                 "schema {schema}: arev_descriptor_vectors"
             );
+            for table in ["skill_candidate_jobs", "skill_candidates"] {
+                assert_eq!(includes(table), schema >= 27, "schema {schema}: {table}");
+            }
             Ok(())
         })
         .unwrap();

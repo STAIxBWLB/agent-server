@@ -26,6 +26,7 @@ mod ops;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod proposals;
+mod skill_candidates;
 mod skill_mining;
 pub mod sqlite;
 mod vault;
@@ -65,6 +66,12 @@ pub use ops::{
 #[cfg(feature = "postgres")]
 pub use postgres::{PostgresStorageBackend, StorageError};
 pub use proposals::*;
+pub use skill_candidates::{
+    MAX_SKILL_CANDIDATE_SOURCES, NewSkillCandidate, NewSkillCandidateJob, SKILL_MINER,
+    SkillCandidate, SkillCandidateJob, SkillCandidateKind, SkillCandidateProducer,
+    SkillCandidateSource, SkillCandidateSourceKind, SkillCandidateStatus,
+    skill_candidate_group_sha256, skill_candidate_supports_rule,
+};
 pub use skill_mining::{
     ArevDescriptorVector, SkillMiningAmem, SkillMiningArevResolution, SkillMiningArevReview,
     SkillMiningInputs,
@@ -293,6 +300,29 @@ pub trait StorageBackend: Send + Sync {
         namespace: &EmbeddingNamespace<'_>,
         vectors: &[ArevDescriptorVector],
     ) -> Result<()>;
+    fn queue_skill_candidate_job(
+        &self,
+        job: &NewSkillCandidateJob,
+        now: i64,
+    ) -> Result<Option<i64>>;
+    fn skill_candidate_job_input(
+        &self,
+        lease: &JobLease,
+        now: i64,
+    ) -> Result<Option<SkillCandidateJob>>;
+    fn finish_skill_candidate_job(
+        &self,
+        lease: &JobLease,
+        candidate: Option<&NewSkillCandidate>,
+        now: i64,
+    ) -> Result<JobFinish>;
+    fn list_skill_candidates(&self, limit: u32) -> Result<Vec<SkillCandidate>>;
+    fn decide_skill_candidate(
+        &self,
+        id: &str,
+        status: SkillCandidateStatus,
+        now: i64,
+    ) -> Result<Option<SkillCandidate>>;
 
     fn ingest_vmem(&self, batch: VmemIngest<'_>, now: i64) -> Result<IngestReport>;
     fn ingest_cursors(&self, machine_id: &str) -> Result<Vec<IngestCursor>>;
@@ -377,7 +407,7 @@ pub trait StorageBackend: Send + Sync {
         allow_vmem: bool,
         allow_hygiene: bool,
     ) -> Result<Option<JobLease>> {
-        self.lease_enrichment_job(now, lease_for, allow_vmem, allow_hygiene, false)
+        self.lease_enrichment_job(now, lease_for, allow_vmem, allow_hygiene, false, false)
     }
     fn lease_enrichment_job(
         &self,
@@ -386,6 +416,7 @@ pub trait StorageBackend: Send + Sync {
         allow_vmem: bool,
         allow_hygiene: bool,
         allow_distill: bool,
+        allow_skill_miner: bool,
     ) -> Result<Option<JobLease>>;
     /// Clamp enrichment and hygiene retry budgets persisted by older versions to the total
     /// attempt ceiling. Run once at server start; returns the number of rows changed.

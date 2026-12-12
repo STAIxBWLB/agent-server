@@ -95,6 +95,7 @@ pub(crate) fn job_kind(kind: &str) -> &'static str {
         asrv_storage::VMEM_ENRICH => asrv_storage::VMEM_ENRICH,
         asrv_storage::AMEM_HYGIENE => asrv_storage::AMEM_HYGIENE,
         asrv_storage::DISTILL_SESSION => asrv_storage::DISTILL_SESSION,
+        asrv_storage::SKILL_MINER => asrv_storage::SKILL_MINER,
         _ => "unknown",
     }
 }

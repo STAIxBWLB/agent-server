@@ -112,6 +112,7 @@ macro_rules! advanced_cases {
             hygiene_requires_times_and_preserves_pair_provenance,
             skill_mining_inputs_include_fail_and_arev_ledger_rows,
             arev_descriptor_vectors_are_isolated_by_namespace_and_hash,
+            skill_candidates_persist_decisions_freshness_and_recipe_deduplication,
             distill_completion_retains_capture_provenance,
             usage_round_trips_operational_metadata,
             inserts_proposal_with_binding_and_scope,

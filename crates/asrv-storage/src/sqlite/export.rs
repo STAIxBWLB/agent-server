@@ -58,6 +58,7 @@ fn source_preflight(source: &Connection) -> MigrationResult<(u32, SkippedStages,
             || (schema < 21 && matches!(name.as_str(), "ares_pending_owners" | "ares_takeovers"))
             || (schema < 22 && name == "room_store_marker")
             || (schema < 23 && matches!(name.as_str(), "ahub_events" | "ahub_cursors"))
+            || (schema < 27 && matches!(name.as_str(), "skill_candidate_jobs" | "skill_candidates"))
             || (!tables::SOURCE_TABLES.contains(&name.as_str())
                 && !matches!(name.as_str(), "sqlite_schema" | "adec_shadows"))
         {
@@ -174,6 +175,13 @@ impl Snapshot<'_> {
             .filter(|projection| self.schema >= 23 || !projection.table.name.starts_with("ahub_"))
             .filter(|projection| {
                 self.schema >= 25 || projection.table.name != "arev_descriptor_vectors"
+            })
+            .filter(|projection| {
+                self.schema >= 27
+                    || !matches!(
+                        projection.table.name,
+                        "skill_candidate_jobs" | "skill_candidates"
+                    )
             })
             .map(|mut projection| {
                 if self.schema == 13 && projection.table.name == "llm_usage" {

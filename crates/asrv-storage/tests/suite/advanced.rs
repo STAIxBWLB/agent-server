@@ -1,9 +1,11 @@
 use std::time::Duration;
 
 use asrv_storage::{
-    AmemReconcile, EMBED_BATCH, IndexItem, ItemKey, ItemScope, JobErrorClass, JobLease, NewJob,
-    PrivacyTier, ReconcileConflict, SearchFilter, StorageBackend, VMEM_ENRICH,
-    VmemEnrichmentRecipe,
+    AmemNote, AmemReconcile, EMBED_BATCH, IndexDelete, IndexItem, ItemKey, ItemScope,
+    JobErrorClass, JobLease, LineageScope, NewJob, NewSkillCandidate, NewSkillCandidateJob,
+    PrivacyTier, ProposalTarget, ReconcileConflict, SearchFilter, SkillCandidateKind,
+    SkillCandidateProducer, SkillCandidateSource, SkillCandidateSourceKind, SkillCandidateStatus,
+    StorageBackend, VMEM_ENRICH, VmemEnrichmentRecipe, skill_candidate_group_sha256,
 };
 use tempfile::tempdir;
 
@@ -1155,7 +1157,7 @@ pub fn distill_completion_retains_capture_provenance(factory: Factory) {
     assert!(storage.ingest_capture(&input, 100).unwrap());
     assert!(!storage.ingest_capture(&input, 100).unwrap());
     let lease = storage
-        .lease_enrichment_job(101, Duration::from_secs(60), false, false, true)
+        .lease_enrichment_job(101, Duration::from_secs(60), false, false, true, false)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -1290,4 +1292,128 @@ pub fn amem_kind_and_task_backfill_without_reembedding(
         .unwrap();
     assert_eq!((raise.uploaded, raise.deduped), (1, 0));
     assert_eq!(read(&dir, &raised.item_id), some("preference", "task-3"));
+}
+
+pub fn skill_candidates_persist_decisions_freshness_and_recipe_deduplication(factory: Factory) {
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let project = "project";
+    let keys = (0..3)
+        .map(|index| ItemKey {
+            scope: ItemScope::Amem,
+            scope_id: project.into(),
+            item_id: format!("entry-{index}"),
+        })
+        .collect::<Vec<_>>();
+    let hashes = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+    let bodies = ["failure one", "failure two", "failure three"];
+    let tasks = ["task-a", "task-b", "task-b"];
+    let items = (0..3)
+        .map(|index| IndexItem {
+            key: &keys[index],
+            machine_id: "fixture",
+            session_id: Some("session"),
+            content_sha256: &hashes[index],
+            body: bodies[index],
+            privacy_tier: PrivacyTier::Private,
+        })
+        .collect::<Vec<_>>();
+    let notes = tasks
+        .iter()
+        .map(|task| AmemNote {
+            authored_at: "2026-12-01T00:00:00Z",
+            kind: Some("fail"),
+            task: Some(task),
+        })
+        .collect::<Vec<_>>();
+    storage.ingest_amem_notes(&items, &notes, 100).unwrap();
+
+    let scopes = vec![LineageScope::parse("project:project").unwrap()];
+    let group_sha256 = skill_candidate_group_sha256(&scopes);
+    let recipe = "d".repeat(64);
+    let queue = NewSkillCandidateJob {
+        dedupe_key: "skill-candidate-fixture".into(),
+        group_scopes: scopes.clone(),
+        group_sha256: group_sha256.clone(),
+        seed_ref: "mem:entry-0".into(),
+        cluster_sha256: "c".repeat(64),
+        recipe: recipe.clone(),
+    };
+    assert!(
+        storage
+            .queue_skill_candidate_job(&queue, 100)
+            .unwrap()
+            .is_some()
+    );
+    let lease = storage
+        .lease_enrichment_job(100, LEASE, true, true, true, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.kind, asrv_storage::SKILL_MINER);
+    let sources = (0..3)
+        .map(|index| SkillCandidateSource {
+            kind: SkillCandidateSourceKind::Amem,
+            reference: format!("mem:entry-{index}"),
+            finding_id: None,
+            project: project.into(),
+            content_sha256: hashes[index].clone(),
+            episode_id: format!("project:entry-{index}"),
+            task: Some(tasks[index].into()),
+            pr: None,
+        })
+        .collect::<Vec<_>>();
+    let draft = NewSkillCandidate {
+        group_scopes: scopes,
+        group_sha256,
+        seed_ref: "mem:entry-0".into(),
+        recipe,
+        kind: SkillCandidateKind::Skill,
+        draft: "Observed 2026-12-01. Recheck after the next review.".into(),
+        sources,
+        privacy_tier: PrivacyTier::Private,
+        producer: SkillCandidateProducer {
+            provider: "fixture".into(),
+            model: "fixture-model".into(),
+            version: "1".into(),
+            prompt_sha256: "e".repeat(64),
+            created_at: 101,
+        },
+    };
+    assert_eq!(
+        storage
+            .finish_skill_candidate_job(&lease, Some(&draft), 101)
+            .unwrap(),
+        asrv_storage::JobFinish::Completed
+    );
+    let candidates = storage.list_skill_candidates(10).unwrap();
+    assert_eq!(candidates.len(), 1);
+    let candidate = &candidates[0];
+    let id = candidate.id.clone();
+    assert_eq!(candidate.origin, "model-derived");
+    assert_eq!(candidate.status, SkillCandidateStatus::Pending);
+    assert_eq!(candidate.privacy_tier, "private");
+    assert!(!candidate.stale);
+    assert!(
+        storage
+            .queue_skill_candidate_job(&queue, 102)
+            .unwrap()
+            .is_none()
+    );
+    let decided = storage
+        .decide_skill_candidate(&id, SkillCandidateStatus::Rejected, 103)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decided.status, SkillCandidateStatus::Rejected);
+    assert_eq!(decided.decided_at, Some(103));
+
+    storage
+        .delete_indexed(&IndexDelete {
+            target: ProposalTarget::Amem,
+            scope: project.into(),
+            item_id: Some("entry-0".into()),
+        })
+        .unwrap();
+    let candidates = storage.list_skill_candidates(10).unwrap();
+    assert!(candidates[0].stale);
+    assert_eq!(candidates[0].status, SkillCandidateStatus::Rejected);
 }

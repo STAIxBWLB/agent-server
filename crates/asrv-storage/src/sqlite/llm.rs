@@ -25,6 +25,38 @@ ALTER TABLE llm_usage_log ADD COLUMN recorded_at INTEGER;
 CREATE INDEX llm_usage_provider_time ON llm_usage_log(provider, recorded_at);
 ";
 
+pub(super) const SKILL_MINER_TASK: &str = "
+DROP TRIGGER delete_amem_hygiene;
+CREATE TABLE llm_usage_log_new (
+    id INTEGER PRIMARY KEY,
+    job_id INTEGER NOT NULL REFERENCES jobs(id),
+    task_class TEXT NOT NULL CHECK (task_class IN ('distill_session', 'amem_hygiene', 'vmem_enrich', 'skill_miner')),
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_tokens INTEGER CHECK (prompt_tokens >= 0),
+    completion_tokens INTEGER CHECK (completion_tokens >= 0),
+    latency_ms INTEGER NOT NULL CHECK (latency_ms >= 0),
+    status TEXT NOT NULL CHECK (status IN (
+        'generated', 'low_margin', 'off_prem', 'invalid_input', 'provider_error',
+        'provider_model_mismatch', 'invalid_output'
+    )),
+    recorded_at INTEGER
+) STRICT;
+INSERT INTO llm_usage_log_new(id,job_id,task_class,provider,model,prompt_tokens,completion_tokens,latency_ms,status,recorded_at)
+SELECT id,job_id,task_class,provider,model,prompt_tokens,completion_tokens,latency_ms,status,recorded_at
+FROM llm_usage_log;
+DROP TABLE llm_usage_log;
+ALTER TABLE llm_usage_log_new RENAME TO llm_usage_log;
+CREATE INDEX llm_usage_job ON llm_usage_log(job_id);
+CREATE INDEX llm_usage_provider_time ON llm_usage_log(provider, recorded_at);
+CREATE TRIGGER delete_amem_hygiene BEFORE DELETE ON amem_entries BEGIN
+    DELETE FROM llm_usage_log WHERE job_id IN
+        (SELECT job_id FROM amem_hygiene_jobs WHERE left_id=OLD.entry_id OR right_id=OLD.entry_id);
+    DELETE FROM jobs WHERE id IN
+        (SELECT job_id FROM amem_hygiene_jobs WHERE left_id=OLD.entry_id OR right_id=OLD.entry_id);
+END;
+";
+
 pub(super) fn tokens_for_month(db: &Connection, provider: &str, now: i64) -> Result<u64> {
     let (start, end) = crate::llm::utc_month(now)?;
     let total: i64 = db.query_row(

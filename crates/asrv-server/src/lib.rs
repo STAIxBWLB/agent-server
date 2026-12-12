@@ -12,6 +12,7 @@ mod log;
 pub mod mcp;
 mod proposals_routes;
 mod search;
+mod skill_candidate_routes;
 mod storage_config;
 mod vault;
 
