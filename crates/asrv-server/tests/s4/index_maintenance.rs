@@ -729,6 +729,145 @@ async fn mcp_http_auth_and_tool_dispatch() {
         init["result"]["capabilities"]["tools"]["listChanged"],
         false
     );
+    let stateless = |id: u64, method: &str, params: serde_json::Value| {
+        let mut params = params;
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities":{}
+        });
+        json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+    };
+    let post = |headers: Vec<(&'static str, String)>, body: serde_json::Value| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let mut request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"));
+            for (name, value) in headers {
+                request = request.header(name, value);
+            }
+            let response = app
+                .oneshot(request.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            let code = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            (
+                code,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            )
+        }
+    };
+    let headers = |method: &str, name: Option<&str>| {
+        let mut list = vec![
+            ("mcp-protocol-version", "2026-07-28".to_owned()),
+            ("mcp-method", method.to_owned()),
+        ];
+        if let Some(name) = name {
+            list.push(("mcp-name", name.to_owned()));
+        }
+        list
+    };
+    let (code, discover) = post(
+        headers("server/discover", None),
+        stateless(20, "server/discover", json!({})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(discover["result"]["resultType"], "complete");
+    assert_eq!(
+        discover["result"]["supportedVersions"],
+        json!(["2026-07-28"])
+    );
+    assert_eq!(discover["result"]["cacheScope"], "private");
+    let (code, list) = post(
+        headers("tools/list", None),
+        stateless(21, "tools/list", json!({})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+    for name in ["asrv_status", "=?base64?YXNydl9zdGF0dXM=?="] {
+        let (code, called) = post(
+            headers("tools/call", Some(name)),
+            stateless(
+                22,
+                "tools/call",
+                json!({"name":"asrv_status","arguments":{}}),
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(called["result"]["resultType"], "complete");
+        assert_eq!(called["result"]["isError"], false);
+    }
+    let mut old_version = stateless(23, "tools/list", json!({}));
+    old_version["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2025-06-18");
+    let mut no_caps = stateless(24, "tools/list", json!({}));
+    no_caps["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!("x");
+    for (sent, body, expected_status, expected_code) in [
+        (
+            headers("tools/list", None),
+            old_version,
+            StatusCode::BAD_REQUEST,
+            -32022,
+        ),
+        (
+            headers("tools/list", None),
+            no_caps,
+            StatusCode::BAD_REQUEST,
+            -32602,
+        ),
+        (
+            vec![("mcp-method", "tools/list".to_owned())],
+            stateless(25, "tools/list", json!({})),
+            StatusCode::BAD_REQUEST,
+            -32020,
+        ),
+        (
+            headers("tools/call", None),
+            stateless(26, "tools/list", json!({})),
+            StatusCode::BAD_REQUEST,
+            -32020,
+        ),
+        (
+            headers("tools/call", Some("asrv_search")),
+            stateless(
+                27,
+                "tools/call",
+                json!({"name":"asrv_status","arguments":{}}),
+            ),
+            StatusCode::BAD_REQUEST,
+            -32020,
+        ),
+        (
+            headers("initialize", None),
+            stateless(28, "initialize", json!({})),
+            StatusCode::NOT_FOUND,
+            -32601,
+        ),
+    ] {
+        let (code, reply) = post(sent, body).await;
+        assert_eq!(
+            (code, reply["error"]["code"].as_i64()),
+            (expected_status, Some(expected_code)),
+            "{reply}"
+        );
+    }
+    let (code, legacy) = call(
+        &app,
+        &token,
+        "POST",
+        "/v1/mcp",
+        json!({"jsonrpc":"2.0","id":29,"method":"tools/list","params":{"_meta":{"progressToken":1}}}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(legacy["result"].get("resultType").is_none());
     let (code, reply) = call(&app, &token, "POST", "/v1/mcp", status).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(reply["id"], 7);
