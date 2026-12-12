@@ -2,7 +2,7 @@
 
 Optional container-first central archive, hybrid vector recall, asynchronous enrichment, and cross-project insight server for the agent tool family (`ahub`, `amem`, `vmem`, `acon`, `ares`, `adec`, `arev`), built as a Rust workspace whose core indexing crate (`crates/asrv-index`) can support local shared indexing.
 
-Status: `0.5.0` ships screened amem and vmem ingest, agent-review, agent-decide, agent-research and agent-hub collectors, capture session distillation, hybrid search with CJK lexical matching, lineage, reviewed amem and vmem export, server-side amem hygiene proposals, MCP and Agent Console integration, a separable background worker with dead-letter and usage APIs, controls for indexed data, credentials and backups, one owning machine per vault and per study, an optional agent-hub encrypted room relay, and an optional PostgreSQL backend with verified migration from SQLite. The plan of record and delivery phases live in issue #1.
+Status: `0.5.1` ships screened amem and vmem ingest, agent-review, agent-decide, agent-research and agent-hub collectors, capture session distillation, hybrid search with CJK lexical matching, lineage, reviewed amem and vmem export, server-side amem hygiene proposals, MCP and Agent Console integration, a separable background worker with dead-letter and usage APIs, controls for indexed data, credentials and backups, one owning machine per vault and per study, an optional agent-hub encrypted room relay, and an optional PostgreSQL backend with verified migration from SQLite. The plan of record and delivery phases live in issue #1.
 
 ## Install and release
 
