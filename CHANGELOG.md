@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1
+
+- Answer MCP `server/discover` and serve stateless MCP `2026-07-28` requests for `tools/list` and `tools/call`, over stdio and `POST /v1/mcp`. Unsupported versions return `-32022`, missing or mistyped metadata returns `-32602`, and over HTTP a header that does not match the body returns `-32020` with status 400. Requests from clients that start with `initialize` behave as before.
+- Declare `tools.listChanged: false` in the MCP capabilities. With both changes, `asuite mcp-shim asrv` answers discovery and the tool list from its snapshot and starts `asrv` only on the first tool call.
+- No schema migration.
+
 ## 0.5.0
 
 - Push agent-hub event rows with `asrv push --ahub DIR` (agent-hub v0.58.0 or later). The collector reads only `ahub export --format jsonl --read-only` in the project directory, sends typed content-free rows (kind, time, task and turn IDs, token counters, `pii` and `private`) to `POST /v1/ingest/ahub` attributed to machine, project, event-log epoch and content hash, and moves its per-machine cursor after a complete page or past a range agent-hub no longer holds.
