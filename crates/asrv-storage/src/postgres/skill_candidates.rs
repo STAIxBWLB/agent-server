@@ -98,6 +98,20 @@ pub(super) fn queue(
             ],
         )?
         .get(0);
+    // A job that completed without a model answer (its cluster was gone or its recipe was not
+    // active) must not block the cluster when it is mined again. `attempts` is the lease fence, so
+    // it only grows.
+    tx.execute(
+        "UPDATE jobs SET state='queued',available_at=$2,max_attempts=LEAST(attempts+$3,$4)
+         WHERE id=$1 AND state='completed' AND attempts<$4 AND NOT EXISTS(SELECT 1 FROM llm_usage u
+             WHERE u.job_id=jobs.id AND u.status IN ('generated','off_prem'))",
+        &[
+            &job_id,
+            &now,
+            &i64::from(crate::RETRY_ATTEMPTS),
+            &i64::from(crate::MAX_TOTAL_ATTEMPTS),
+        ],
+    )?;
     tx.execute(
         "INSERT INTO skill_candidate_jobs(job_id,group_scopes,group_sha256,seed_ref,cluster_sha256,recipe)
          VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(job_id) DO NOTHING",

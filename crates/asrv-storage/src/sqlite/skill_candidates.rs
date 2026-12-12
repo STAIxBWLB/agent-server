@@ -97,7 +97,18 @@ pub(super) fn queue(
         )
         .optional()?
     {
-        Some(id) => id,
+        Some(id) => {
+            // A job that completed without a model answer (its cluster was gone or its recipe
+            // was not active) must not block the cluster when it is mined again. `attempts` is
+            // the lease fence, so it only grows.
+            tx.execute(
+                "UPDATE jobs SET state='queued',available_at=?2,max_attempts=min(attempts+?3,?4)
+                 WHERE id=?1 AND state='completed' AND attempts<?4 AND NOT EXISTS(SELECT 1 FROM llm_usage_log u
+                     WHERE u.job_id=jobs.id AND u.status IN ('generated','off_prem'))",
+                params![id, now, crate::RETRY_ATTEMPTS, crate::MAX_TOTAL_ATTEMPTS],
+            )?;
+            id
+        }
         None => tx.query_row(
             "INSERT INTO jobs(dedupe_key,kind,state,available_at,max_attempts)
              VALUES (?1,?2,'queued',?3,?4) RETURNING id",

@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 
 use asrv_index::PrivacyTier;
 use asrv_providers::{
@@ -57,6 +57,9 @@ impl SkillCandidateMiner {
             .map_err(skill_mining_error)?;
         let mut queued = 0;
         for cluster in &mined.clusters {
+            if select_inputs(cluster).is_empty() {
+                continue;
+            }
             let group_sha256 = skill_candidate_group_sha256(&cluster.group_scopes);
             let cluster_sha256 = cluster_fingerprint(cluster);
             let dedupe_key = serde_json::to_string(&(
@@ -103,7 +106,7 @@ impl SkillCandidateMiner {
         let Some(job) = job else {
             return Ok(JobFinish::LeaseLost);
         };
-        if job.already_drafted {
+        if job.already_drafted || job.recipe != self.recipe {
             let write = Arc::clone(storage);
             let now = crate::unix_seconds().map_err(|_| EnrichmentError::Storage)?;
             return tokio::task::spawn_blocking(move || {
@@ -145,24 +148,12 @@ impl SkillCandidateMiner {
         cluster: &SkillCluster,
     ) -> Result<Option<NewSkillCandidate>, EnrichmentError> {
         let privacy_tier = cluster_privacy_tier(cluster);
-        let mut episodes = Vec::new();
-        let mut input_texts = Vec::new();
-        let mut remaining_text_bytes = MAX_LLM_INPUT_TEXT_BYTES;
-        for episode in cluster.episodes.iter().take(MAX_LLM_INPUT_ITEMS) {
-            let text = episode_text(episode);
-            if text.len() > remaining_text_bytes {
-                break;
-            }
-            remaining_text_bytes -= text.len();
-            episodes.push(episode);
-            input_texts.push(text);
-        }
-        let inputs = episodes
+        let selected = select_inputs(cluster);
+        let inputs = selected
             .iter()
-            .zip(&input_texts)
-            .map(|(episode, text)| LlmInput {
-                id: &episode.episode_id,
-                text,
+            .map(|input| LlmInput {
+                id: &input.id,
+                text: &input.text,
                 privacy_tier,
             })
             .collect::<Vec<_>>();
@@ -179,16 +170,12 @@ impl SkillCandidateMiner {
         let Some(item) = items.pop() else {
             return Ok(None);
         };
-        let by_id = episodes
-            .iter()
-            .map(|episode| (episode.episode_id.as_str(), *episode))
-            .collect::<BTreeMap<_, _>>();
         let mut sources = Vec::with_capacity(item.source_refs.len());
         for source_ref in &item.source_refs {
-            let Some(episode) = by_id.get(source_ref.as_str()) else {
+            let Some(input) = selected.iter().find(|input| &input.id == source_ref) else {
                 return Ok(None);
             };
-            sources.push(candidate_source(episode));
+            sources.push(candidate_source(input.episode));
         }
         if !supports_sources(&sources) {
             return Ok(None);
@@ -283,6 +270,76 @@ fn cluster_fingerprint(cluster: &SkillCluster) -> String {
         serde_json::to_vec(&(cluster.group_scopes.as_slice(), &cluster.seed_ref, sources))
             .expect("skill cluster fields serialize");
     format!("{:x}", Sha256::digest(encoded))
+}
+
+struct ClusterInput<'a> {
+    /// Request-local, because an episode ID can be longer than a provider input ID may be.
+    id: String,
+    episode: &'a SkillMiningEpisode,
+    text: String,
+}
+
+/// Picks the evidence one request can carry. The smallest set that meets the support rule goes
+/// in first, so the provider limits never drop it. Empty when no such set fits.
+fn select_inputs(cluster: &SkillCluster) -> Vec<ClusterInput<'_>> {
+    let texts = cluster
+        .episodes
+        .iter()
+        .map(episode_text)
+        .collect::<Vec<_>>();
+    let size = |chosen: &BTreeSet<usize>| chosen.iter().map(|&i| texts[i].len()).sum::<usize>();
+    let mut by_size = (0..texts.len()).collect::<Vec<_>>();
+    by_size.sort_by_key(|&i| texts[i].len());
+
+    let task = |i: usize| {
+        let episode = &cluster.episodes[i];
+        Some((episode.project.clone(), episode.task.clone()?))
+    };
+    let pr = |i: usize| {
+        let episode = &cluster.episodes[i];
+        Some((episode.project.clone(), episode.pr?.to_string()))
+    };
+    let smallest_support = |key: &dyn Fn(usize) -> Option<(String, String)>| {
+        let first = by_size.iter().copied().find(|&i| key(i).is_some())?;
+        let second = by_size
+            .iter()
+            .copied()
+            .find(|&i| key(i).is_some() && key(i) != key(first))?;
+        let third = by_size
+            .iter()
+            .copied()
+            .find(|&i| i != first && i != second)?;
+        Some(BTreeSet::from([first, second, third]))
+    };
+    let Some(mut chosen) = [smallest_support(&task), smallest_support(&pr)]
+        .into_iter()
+        .flatten()
+        .min_by_key(&size)
+        .filter(|chosen| size(chosen) <= MAX_LLM_INPUT_TEXT_BYTES)
+    else {
+        return Vec::new();
+    };
+    let mut remaining = MAX_LLM_INPUT_TEXT_BYTES - size(&chosen);
+    for (i, text) in texts.iter().enumerate() {
+        if chosen.len() == MAX_LLM_INPUT_ITEMS {
+            break;
+        }
+        if text.len() <= remaining && chosen.insert(i) {
+            remaining -= text.len();
+        }
+    }
+    cluster
+        .episodes
+        .iter()
+        .zip(texts)
+        .enumerate()
+        .filter(|(i, _)| chosen.contains(i))
+        .map(|(i, (episode, text))| ClusterInput {
+            id: format!("e{}", i + 1),
+            episode,
+            text,
+        })
+        .collect()
 }
 
 fn episode_text(episode: &SkillMiningEpisode) -> String {

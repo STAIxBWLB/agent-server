@@ -438,15 +438,6 @@ async fn unconfigured_skill_miner_makes_no_llm_requests() {
     server.abort();
 }
 
-fn request_input_ids(request: &Value) -> Vec<String> {
-    let frame = request["messages"][1]["content"].as_str().unwrap();
-    let values: Vec<Value> = serde_json::from_str(frame.lines().nth(1).unwrap()).unwrap();
-    values
-        .iter()
-        .map(|value| value["id"].as_str().unwrap().to_owned())
-        .collect()
-}
-
 fn request_input_texts(request: &Value) -> Vec<String> {
     let frame = request["messages"][1]["content"].as_str().unwrap();
     let values: Vec<Value> = serde_json::from_str(frame.lines().nth(1).unwrap()).unwrap();
@@ -610,13 +601,164 @@ async fn completed_candidate_survives_later_llm_failure_and_retry_requests_only_
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
     assert_ne!(
-        request_input_ids(&requests[0]),
-        request_input_ids(&requests[1])
+        request_input_texts(&requests[0]),
+        request_input_texts(&requests[1])
     );
     assert_eq!(
-        request_input_ids(&requests[1]),
-        request_input_ids(&requests[2])
+        request_input_texts(&requests[1]),
+        request_input_texts(&requests[2])
     );
     assert_eq!(storage.list_skill_candidates(10).unwrap().len(), 2);
+    server.abort();
+}
+
+fn cluster_of(episodes: Vec<SkillMiningEpisode>) -> SkillCluster {
+    SkillCluster {
+        group_scopes: Vec::new(),
+        seed_ref: episodes[0].episode_id.clone(),
+        support: crate::enrichment::skill_miner::SkillClusterSupport {
+            episodes: episodes.len(),
+            tasks: 2,
+            prs: 0,
+        },
+        episodes,
+    }
+}
+
+fn cluster_episode(
+    id: String,
+    task: Option<&str>,
+    pr: Option<u64>,
+    text_bytes: usize,
+) -> SkillMiningEpisode {
+    SkillMiningEpisode {
+        reference: format!("mem:{id}"),
+        episode_id: id.clone(),
+        project: "project".into(),
+        content_sha256: "a".repeat(64),
+        at: "2026-12-01T00:00:00Z".into(),
+        task: task.map(str::to_owned),
+        pr,
+        privacy_tier: PrivacyTier::Standard,
+        text: "x".repeat(text_bytes),
+        source: SkillMiningSource::Amem { entry_id: id },
+    }
+}
+
+fn selected_sources(cluster: &SkillCluster) -> Vec<SkillCandidateSource> {
+    let selected = select_inputs(cluster);
+    assert!(selected.len() <= MAX_LLM_INPUT_ITEMS);
+    assert!(
+        selected.iter().map(|input| input.text.len()).sum::<usize>() <= MAX_LLM_INPUT_TEXT_BYTES
+    );
+    assert!(selected.iter().all(|input| input.id.len() <= 512));
+    selected
+        .iter()
+        .map(|input| candidate_source(input.episode))
+        .collect()
+}
+
+#[test]
+fn provider_limits_never_drop_the_support_of_a_cluster() {
+    // The second task is past the item limit.
+    let mut episodes = (0..MAX_LLM_INPUT_ITEMS + 2)
+        .map(|index| cluster_episode(format!("entry-{index}"), Some("task-a"), None, 10))
+        .collect::<Vec<_>>();
+    episodes.push(cluster_episode("last".into(), Some("task-b"), None, 1000));
+    let sources = selected_sources(&cluster_of(episodes));
+    assert_eq!(sources.len(), MAX_LLM_INPUT_ITEMS);
+    assert!(supports_sources(&sources));
+
+    // The earlier episodes fill the text budget, and only PRs give support.
+    let mut episodes = (0..4)
+        .map(|index| cluster_episode(format!("entry-{index}"), None, Some(1), 40_000))
+        .collect::<Vec<_>>();
+    episodes.push(cluster_episode("last".into(), None, Some(2), 40_000));
+    assert!(supports_sources(&selected_sources(&cluster_of(episodes))));
+
+    // One episode alone is over the text budget, and the IDs are longer than a provider accepts.
+    let mut episodes = vec![cluster_episode(
+        "huge".into(),
+        Some("task-c"),
+        None,
+        MAX_LLM_INPUT_TEXT_BYTES,
+    )];
+    for (index, task) in ["task-a", "task-b", "task-b"].into_iter().enumerate() {
+        let id = format!("{}{index}", "i".repeat(600));
+        episodes.push(cluster_episode(id, Some(task), None, 10));
+    }
+    let sources = selected_sources(&cluster_of(episodes));
+    assert_eq!(sources.len(), 3);
+    assert!(supports_sources(&sources));
+
+    // No supporting set fits, so nothing is worth a request.
+    let episodes = ["task-a", "task-b", "task-b"]
+        .into_iter()
+        .map(|task| cluster_episode(format!("entry-{task}"), Some(task), None, 50_000))
+        .collect();
+    assert!(select_inputs(&cluster_of(episodes)).is_empty());
+}
+
+#[tokio::test]
+async fn job_completed_without_a_request_is_drafted_when_its_cluster_is_mined_again() {
+    let dir = TempDir::new().unwrap();
+    let (endpoint, requests, server) = fake_llm_server(false, None).await;
+    write_config(&dir, &endpoint, true);
+    let storage: Arc<dyn StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    seed_cluster(
+        storage.as_ref(),
+        PrivacyTier::Standard,
+        ["task-a", "task-b", "task-b"],
+    );
+    let miner = worker(&dir);
+    let scan = async || {
+        miner
+            .scan(Arc::clone(&storage), dir.path().to_owned())
+            .await
+            .unwrap()
+    };
+
+    // The active recipe changed after the job was queued.
+    assert_eq!(scan().await, 1);
+    let mut other_recipe = worker(&dir);
+    other_recipe.recipe = "0".repeat(64);
+    other_recipe
+        .run(
+            &storage,
+            dir.path().to_owned(),
+            lease_candidate_job(storage.as_ref()),
+        )
+        .await
+        .unwrap();
+    assert!(requests.lock().unwrap().is_empty());
+
+    // The cluster is gone when the job runs.
+    assert_eq!(scan().await, 1);
+    let lease = lease_candidate_job(storage.as_ref());
+    let config_path = dir.path().join("config.json");
+    let config = std::fs::read(&config_path).unwrap();
+    let mut without_group: Value = serde_json::from_slice(&config).unwrap();
+    without_group["insightGroups"] = json!([["project:other"]]);
+    std::fs::write(&config_path, serde_json::to_vec(&without_group).unwrap()).unwrap();
+    miner
+        .run(&storage, dir.path().to_owned(), lease)
+        .await
+        .unwrap();
+    assert!(requests.lock().unwrap().is_empty());
+
+    // Both return.
+    std::fs::write(&config_path, config).unwrap();
+    assert_eq!(scan().await, 1);
+    miner
+        .run(
+            &storage,
+            dir.path().to_owned(),
+            lease_candidate_job(storage.as_ref()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(storage.list_skill_candidates(10).unwrap().len(), 1);
     server.abort();
 }

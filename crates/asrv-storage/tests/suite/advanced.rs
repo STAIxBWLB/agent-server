@@ -2,10 +2,11 @@ use std::time::Duration;
 
 use asrv_storage::{
     AmemNote, AmemReconcile, EMBED_BATCH, IndexItem, ItemKey, ItemScope, JobErrorClass, JobLease,
-    LineageScope, NewJob, NewSkillCandidate, NewSkillCandidateJob, PrivacyTier, ProposalTarget,
-    ReconcileConflict, SearchFilter, SkillCandidateKind, SkillCandidateProducer,
-    SkillCandidateSource, SkillCandidateSourceKind, SkillCandidateStatus, StorageBackend,
-    VMEM_ENRICH, VmemEnrichmentRecipe, skill_candidate_group_sha256,
+    LineageScope, LlmTaskClass, LlmUsage, LlmUsageStatus, NewJob, NewSkillCandidate,
+    NewSkillCandidateJob, PrivacyTier, ProposalTarget, ReconcileConflict, SearchFilter,
+    SkillCandidateKind, SkillCandidateProducer, SkillCandidateSource, SkillCandidateSourceKind,
+    SkillCandidateStatus, StorageBackend, VMEM_ENRICH, VmemEnrichmentRecipe,
+    skill_candidate_group_sha256,
 };
 use tempfile::tempdir;
 
@@ -1445,6 +1446,56 @@ pub fn skill_candidates_persist_decisions_freshness_and_recipe_deduplication(fac
         candidates[0].stale,
         "changed source hash must be reported stale"
     );
+}
+
+pub fn skill_candidate_jobs_requeue_only_without_a_model_answer(factory: Factory) {
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let scopes = vec![LineageScope::parse("project:project").unwrap()];
+    let queue = NewSkillCandidateJob {
+        dedupe_key: "skill-candidate-requeue".into(),
+        group_sha256: skill_candidate_group_sha256(&scopes),
+        group_scopes: scopes,
+        seed_ref: "mem:entry-0".into(),
+        cluster_sha256: "c".repeat(64),
+        recipe: "d".repeat(64),
+    };
+    let lease = |now| {
+        storage
+            .lease_enrichment_job(now, LEASE, true, true, true, true)
+            .unwrap()
+    };
+    let usage = |job_id, status| LlmUsage {
+        job_id,
+        task_class: LlmTaskClass::SkillMiner,
+        provider: "fixture".into(),
+        model: "fixture-model".into(),
+        prompt_tokens: None,
+        completion_tokens: None,
+        latency_ms: 1,
+        recorded_at: Some(100),
+        status,
+    };
+
+    storage.queue_skill_candidate_job(&queue, 100).unwrap();
+    // More rounds than one retry budget. The attempt is the lease fence, so it never repeats.
+    for (round, now) in (100..110).enumerate() {
+        let job = lease(now).expect("a job without a model answer is queued again");
+        assert_eq!(job.attempt as usize, round + 1);
+        storage
+            .record_llm_usage(&usage(job.id, LlmUsageStatus::ProviderError))
+            .unwrap();
+        storage.finish_skill_candidate_job(&job, None, now).unwrap();
+        assert!(lease(now).is_none());
+        storage.queue_skill_candidate_job(&queue, now + 1).unwrap();
+    }
+    let job = lease(110).unwrap();
+    storage
+        .record_llm_usage(&usage(job.id, LlmUsageStatus::Generated))
+        .unwrap();
+    storage.finish_skill_candidate_job(&job, None, 110).unwrap();
+    storage.queue_skill_candidate_job(&queue, 111).unwrap();
+    assert!(lease(111).is_none(), "an answered job is never asked again");
 }
 
 fn insert_skill_candidate_fixture(storage: &dyn StorageBackend, body: &str) -> String {
