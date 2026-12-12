@@ -16,6 +16,7 @@ mod capture;
 mod migration_tests;
 mod proposals;
 pub mod rooms;
+mod skill_mining;
 mod vault;
 mod vmem_enrichment;
 
@@ -103,6 +104,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     ROOM_STORE_MARKER_SCHEMA,
     ahub::SCHEMA,
     hygiene::KIND_TASK_SCHEMA,
+    skill_mining::SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -402,6 +404,30 @@ impl StorageBackend for SqliteStorageBackend {
         now: i64,
     ) -> Result<crate::JobFinish> {
         hygiene::finish(&mut *self.lock()?, lease, drafts, now)
+    }
+
+    fn skill_mining_inputs(
+        &self,
+        projects: &[String],
+        namespace: &EmbeddingNamespace<'_>,
+    ) -> Result<crate::SkillMiningInputs> {
+        skill_mining::inputs(&*self.lock()?, projects, namespace)
+    }
+
+    fn arev_descriptor_vectors(
+        &self,
+        namespace: &EmbeddingNamespace<'_>,
+        descriptor_hashes: &[String],
+    ) -> Result<Vec<crate::ArevDescriptorVector>> {
+        skill_mining::descriptor_vectors(&*self.lock()?, namespace, descriptor_hashes)
+    }
+
+    fn put_arev_descriptor_vectors(
+        &self,
+        namespace: &EmbeddingNamespace<'_>,
+        vectors: &[crate::ArevDescriptorVector],
+    ) -> Result<()> {
+        skill_mining::put_descriptor_vectors(&mut *self.lock()?, namespace, vectors)
     }
 
     fn ingest_vmem(&self, batch: VmemIngest<'_>, now: i64) -> Result<IngestReport> {

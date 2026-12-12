@@ -365,6 +365,16 @@ fn copies_canonical_rows_and_matches_read_apis() {
     };
     let data = tempfile::tempdir().unwrap();
     let sqlite = seed(&data);
+    let descriptor_hash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    sqlite
+        .put_arev_descriptor_vectors(
+            &namespace(),
+            &[ArevDescriptorVector {
+                descriptor_sha256: descriptor_hash.into(),
+                vector: vec![0.6, 0.8],
+            }],
+        )
+        .unwrap();
     assert!(
         sqlite
             .ingest_capture(
@@ -426,6 +436,16 @@ fn copies_canonical_rows_and_matches_read_apis() {
         ]
     );
     let postgres = PostgresStorageBackend::connect(&url, &schema).unwrap();
+    assert_eq!(
+        sqlite
+            .arev_descriptor_vectors(&namespace(), &[descriptor_hash.into()])
+            .unwrap()[0]
+            .vector,
+        postgres
+            .arev_descriptor_vectors(&namespace(), &[descriptor_hash.into()])
+            .unwrap()[0]
+            .vector
+    );
     assert!(sqlite.room_store_marked().unwrap());
     assert!(postgres.room_store_marked().unwrap());
     assert_eq!(
@@ -584,7 +604,7 @@ fn migrates_schema_13_without_inventing_a_ledger_timestamp() {
 
 #[test]
 fn projects_capture_ares_and_takeover_at_their_schema_versions() {
-    for schema in [19, 20, 21, 22, 23] {
+    for schema in [19, 20, 21, 22, 23, 24, 25] {
         let data = tempfile::tempdir().unwrap();
         let path = data.path().join("server.db");
         asrv_index::open_with_migrations(&path, &crate::sqlite::MIGRATIONS[..schema]).unwrap();
@@ -604,6 +624,11 @@ fn projects_capture_ares_and_takeover_at_their_schema_versions() {
             for table in ["ahub_events", "ahub_cursors"] {
                 assert_eq!(includes(table), schema >= 23, "schema {schema}: {table}");
             }
+            assert_eq!(
+                includes("arev_descriptor_vectors"),
+                schema >= 25,
+                "schema {schema}: arev_descriptor_vectors"
+            );
             Ok(())
         })
         .unwrap();

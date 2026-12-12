@@ -593,6 +593,164 @@ pub fn hygiene_requires_times_and_preserves_pair_provenance(factory: Factory) {
     );
 }
 
+pub fn skill_mining_inputs_include_fail_and_arev_ledger_rows(factory: Factory) {
+    use asrv_storage::{
+        AmemNote, ArevIngest, ArevResolution, ArevReview, EmbeddingNamespace, IndexItem, ItemKey,
+        ItemScope, PrivacyTier,
+    };
+
+    let data = tempdir().unwrap();
+    let storage = factory(&data);
+    let first_key = ItemKey {
+        scope: ItemScope::Amem,
+        scope_id: "project".into(),
+        item_id: "entry-fail".into(),
+    };
+    let null_key = ItemKey {
+        scope: ItemScope::Amem,
+        scope_id: "project".into(),
+        item_id: "entry-null-kind".into(),
+    };
+    let first_sha = "a".repeat(64);
+    let null_sha = "b".repeat(64);
+    let items = [
+        IndexItem {
+            key: &first_key,
+            machine_id: "fixture",
+            session_id: Some("session"),
+            content_sha256: &first_sha,
+            body: "failure details",
+            privacy_tier: PrivacyTier::Private,
+        },
+        IndexItem {
+            key: &null_key,
+            machine_id: "fixture",
+            session_id: Some("session"),
+            content_sha256: &null_sha,
+            body: "legacy details",
+            privacy_tier: PrivacyTier::Standard,
+        },
+    ];
+    let notes = [
+        AmemNote {
+            authored_at: "2026-12-01T00:00:00.000Z",
+            kind: Some("fail"),
+            task: Some("task-1"),
+        },
+        AmemNote {
+            authored_at: "2026-12-02T00:00:00.000Z",
+            kind: None,
+            task: None,
+        },
+    ];
+    storage.ingest_amem_notes(&items, &notes, 100).unwrap();
+    let namespace = EmbeddingNamespace {
+        model: "emb-fixture",
+        version: "1",
+        dimensions: 2,
+    };
+    super::core::write_active_vectors(storage.as_ref(), &namespace, |_| &[1.0, 0.0]);
+
+    let record = r#"{"schema":"agent-review.ledger-export/v1","projectId":"project","recordId":"record-1","packetId":"packet-1","pr":42,"headSha":"1111111111111111111111111111111111111111","baseSha":null,"mergeBaseSha":null,"verdict":"changes_requested","at":"2026-12-03T00:00:00.000Z","reviewer":{"id":"fixture","modelFamily":"fixture","model":null},"findings":[{"id":"issue:repeat","pass":"privacy","severity":"blocking","disposition":"open","origin":"introduced","path":"src/lib.rs"}]}"#;
+    let resolve = r#"{"schema":"agent-review.ledger-export/v1","projectId":"project","finding":"issue:repeat","disposition":"fixed","head":"1111111111111111111111111111111111111111","pr":42,"at":"2026-12-04T00:00:00.000Z"}"#;
+    storage
+        .ingest_arev(
+            &ArevIngest {
+                machine_id: "fixture",
+                project_id: "project",
+                source: "arev:project",
+                reviews: &[ArevReview {
+                    packet_id: "packet-1",
+                    head_sha: "1111111111111111111111111111111111111111",
+                    record_id: "record-1",
+                    pr: Some(42),
+                    verdict: "changes_requested",
+                    at: "2026-12-03T00:00:00.000Z",
+                    content_sha256: &"c".repeat(64),
+                    row: record,
+                }],
+                resolutions: &[ArevResolution {
+                    finding_id: "issue:repeat",
+                    head_sha: "1111111111111111111111111111111111111111",
+                    at: "2026-12-04T00:00:00.000Z",
+                    disposition: "fixed",
+                    pr: Some(42),
+                    content_sha256: &"d".repeat(64),
+                    row: resolve,
+                }],
+                cursor: None,
+            },
+            101,
+        )
+        .unwrap();
+
+    let inputs = storage
+        .skill_mining_inputs(&["project".into()], &namespace)
+        .unwrap();
+    assert_eq!(inputs.null_kind_count, 1);
+    assert_eq!(inputs.amem_failures.len(), 1);
+    assert_eq!(inputs.amem_failures[0].entry_id, "entry-fail");
+    assert_eq!(inputs.amem_failures[0].task.as_deref(), Some("task-1"));
+    assert_eq!(inputs.amem_failures[0].privacy_tier, PrivacyTier::Private);
+    assert_eq!(
+        inputs.amem_failures[0].vector.as_deref(),
+        Some(&[1.0, 0.0][..])
+    );
+    assert_eq!(inputs.arev_reviews.len(), 1);
+    assert_eq!(inputs.arev_reviews[0].packet_id, "packet-1");
+    assert_eq!(inputs.arev_reviews[0].row, record);
+    assert_eq!(inputs.arev_resolutions.len(), 1);
+    assert_eq!(inputs.arev_resolutions[0].disposition, "fixed");
+}
+
+pub fn arev_descriptor_vectors_are_isolated_by_namespace_and_hash(factory: Factory) {
+    use asrv_storage::{ArevDescriptorVector, EmbeddingNamespace};
+
+    let data = tempdir().unwrap();
+    let storage = factory(&data);
+    seed(storage.as_ref(), "descriptor-namespace");
+    let first = EmbeddingNamespace {
+        model: "emb-fixture",
+        version: "1",
+        dimensions: 2,
+    };
+    let second = EmbeddingNamespace {
+        model: "emb-other",
+        version: "2",
+        dimensions: 2,
+    };
+    super::core::write_active_vectors(storage.as_ref(), &first, |_| &[1.0, 0.0]);
+    super::core::write_active_vectors(storage.as_ref(), &second, |_| &[0.0, 1.0]);
+    let hash = "e".repeat(64);
+    storage
+        .put_arev_descriptor_vectors(
+            &first,
+            &[ArevDescriptorVector {
+                descriptor_sha256: hash.clone(),
+                vector: vec![1.0, 0.0],
+            }],
+        )
+        .unwrap();
+    storage
+        .put_arev_descriptor_vectors(
+            &second,
+            &[ArevDescriptorVector {
+                descriptor_sha256: hash.clone(),
+                vector: vec![0.0, 1.0],
+            }],
+        )
+        .unwrap();
+    let hashes = [hash];
+    assert_eq!(
+        storage.arev_descriptor_vectors(&first, &hashes).unwrap()[0].vector,
+        [1.0, 0.0]
+    );
+    assert_eq!(
+        storage.arev_descriptor_vectors(&second, &hashes).unwrap()[0].vector,
+        [0.0, 1.0]
+    );
+}
+
 pub fn usage_round_trips_operational_metadata(factory: Factory) {
     use asrv_storage::{LlmTaskClass, LlmUsage, LlmUsageStatus};
 

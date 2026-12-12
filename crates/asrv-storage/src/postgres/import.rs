@@ -49,6 +49,8 @@ impl Import<'_, '_> {
         let mut cols = table.columns.to_owned();
         if name == "vectors" {
             args[4].push_str("::real[]::vector");
+        } else if name == "arev_descriptor_vectors" {
+            args[2].push_str("::real[]::vector");
         }
         if name == "items" {
             cols.push_str(",document,cjk_document,cjk_text,cjk_exact");
@@ -130,6 +132,8 @@ impl Import<'_, '_> {
         let target = &mut self.transaction;
         let projection = if name == "vectors" {
             "namespace_id,dimensions,item_id,content_sha256,embedding::real[]"
+        } else if name == "arev_descriptor_vectors" {
+            "namespace_id,descriptor_sha256,vector::real[]"
         } else {
             table.columns
         };

@@ -115,7 +115,7 @@ pub(crate) async fn get_lineage(
     }
 }
 
-fn load_groups(data_dir: &Path) -> Option<Vec<BTreeSet<LineageScope>>> {
+pub(crate) fn load_groups(data_dir: &Path) -> Option<Vec<BTreeSet<LineageScope>>> {
     const MAX_CONFIG_BYTES: usize = 1024 * 1024;
     let file = match File::open(data_dir.join("config.json")) {
         Ok(file) => file,
