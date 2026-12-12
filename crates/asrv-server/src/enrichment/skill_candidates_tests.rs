@@ -128,6 +128,24 @@ fn seed_cluster_entries_for_project(
     tier: PrivacyTier,
     tasks: [&str; 3],
 ) {
+    seed_cluster_entries_with_tiers_for_project(storage, project, [tier; 3], tasks);
+}
+
+fn seed_cluster_with_tiers(
+    storage: &dyn StorageBackend,
+    tiers: [PrivacyTier; 3],
+    tasks: [&str; 3],
+) {
+    seed_cluster_entries_with_tiers_for_project(storage, "project", tiers, tasks);
+    embed_seeded_entries(storage);
+}
+
+fn seed_cluster_entries_with_tiers_for_project(
+    storage: &dyn StorageBackend,
+    project: &str,
+    tiers: [PrivacyTier; 3],
+    tasks: [&str; 3],
+) {
     let keys = (0..3)
         .map(|index| ItemKey {
             scope: ItemScope::Amem,
@@ -143,7 +161,7 @@ fn seed_cluster_entries_for_project(
             session_id: Some("session"),
             content_sha256: &hashes[index],
             body: "a repeated local failure",
-            privacy_tier: tier,
+            privacy_tier: tiers[index],
         })
         .collect::<Vec<_>>();
     let notes = tasks
@@ -234,6 +252,65 @@ async fn private_cluster_never_reaches_an_off_prem_skill_provider() {
 
     assert!(requests.lock().unwrap().is_empty());
     assert!(storage.list_skill_candidates(10).unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn pii_member_fences_the_whole_cluster_and_sets_candidate_privacy() {
+    let tiers = [
+        PrivacyTier::Standard,
+        PrivacyTier::Standard,
+        PrivacyTier::Pii,
+    ];
+    let tasks = ["task-a", "task-b", "task-b"];
+
+    let dir = TempDir::new().unwrap();
+    let (endpoint, requests, server) = fake_llm_server(false, None).await;
+    write_config(&dir, &endpoint, false);
+    let storage: Arc<dyn StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    seed_cluster_with_tiers(storage.as_ref(), tiers, tasks);
+    let miner = worker(&dir);
+    assert_eq!(
+        miner
+            .scan(Arc::clone(&storage), dir.path().to_owned())
+            .await
+            .unwrap(),
+        1
+    );
+    let lease = lease_candidate_job(storage.as_ref());
+    miner
+        .run(&storage, dir.path().to_owned(), lease)
+        .await
+        .unwrap();
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(storage.list_skill_candidates(10).unwrap().is_empty());
+    server.abort();
+
+    let dir = TempDir::new().unwrap();
+    let (endpoint, requests, server) = fake_llm_server(false, None).await;
+    write_config(&dir, &endpoint, true);
+    let storage: Arc<dyn StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    seed_cluster_with_tiers(storage.as_ref(), tiers, tasks);
+    let miner = worker(&dir);
+    assert_eq!(
+        miner
+            .scan(Arc::clone(&storage), dir.path().to_owned())
+            .await
+            .unwrap(),
+        1
+    );
+    let lease = lease_candidate_job(storage.as_ref());
+    miner
+        .run(&storage, dir.path().to_owned(), lease)
+        .await
+        .unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    let candidates = storage.list_skill_candidates(10).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].privacy_tier, "pii");
+    assert_eq!(candidates[0].sources.len(), 3);
     server.abort();
 }
 
@@ -368,6 +445,91 @@ fn request_input_ids(request: &Value) -> Vec<String> {
         .iter()
         .map(|value| value["id"].as_str().unwrap().to_owned())
         .collect()
+}
+
+fn request_input_texts(request: &Value) -> Vec<String> {
+    let frame = request["messages"][1]["content"].as_str().unwrap();
+    let values: Vec<Value> = serde_json::from_str(frame.lines().nth(1).unwrap()).unwrap();
+    values
+        .iter()
+        .map(|value| value["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn seed_large_cluster(storage: &dyn StorageBackend) {
+    let project = "project";
+    let body = format!("large failure evidence {}", "x".repeat(40_000));
+    let tasks = ["task-a", "task-b", "task-b", "task-b"];
+    let hashes = [
+        "a".repeat(64),
+        "b".repeat(64),
+        "c".repeat(64),
+        "d".repeat(64),
+    ];
+    let keys = (0..tasks.len())
+        .map(|index| ItemKey {
+            scope: ItemScope::Amem,
+            scope_id: project.into(),
+            item_id: format!("large-entry-{index}"),
+        })
+        .collect::<Vec<_>>();
+    let items = (0..tasks.len())
+        .map(|index| IndexItem {
+            key: &keys[index],
+            machine_id: "fixture",
+            session_id: Some("session"),
+            content_sha256: &hashes[index],
+            body: &body,
+            privacy_tier: PrivacyTier::Standard,
+        })
+        .collect::<Vec<_>>();
+    let notes = tasks
+        .iter()
+        .map(|task| AmemNote {
+            authored_at: "2026-12-01T00:00:00Z",
+            kind: Some("fail"),
+            task: Some(task),
+        })
+        .collect::<Vec<_>>();
+    storage.ingest_amem_notes(&items, &notes, 100).unwrap();
+    embed_seeded_entries(storage);
+}
+
+#[tokio::test]
+async fn large_cluster_uses_the_provider_text_budget_without_failing_its_job() {
+    let dir = TempDir::new().unwrap();
+    let (endpoint, requests, server) = fake_llm_server(false, None).await;
+    write_config(&dir, &endpoint, true);
+    let storage: Arc<dyn StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    seed_large_cluster(storage.as_ref());
+    let miner = worker(&dir);
+
+    assert_eq!(
+        miner
+            .scan(Arc::clone(&storage), dir.path().to_owned())
+            .await
+            .unwrap(),
+        1
+    );
+    let lease = lease_candidate_job(storage.as_ref());
+    miner
+        .run(&storage, dir.path().to_owned(), lease)
+        .await
+        .unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let input_texts = request_input_texts(&requests[0]);
+    assert_eq!(input_texts.len(), 3);
+    assert!(
+        input_texts.iter().map(String::len).sum::<usize>()
+            <= asrv_providers::MAX_LLM_INPUT_TEXT_BYTES
+    );
+    let candidates = storage.list_skill_candidates(10).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].sources.len(), 3);
+    server.abort();
 }
 
 #[tokio::test]

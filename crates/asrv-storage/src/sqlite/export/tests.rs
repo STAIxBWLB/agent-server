@@ -337,6 +337,136 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
     storage
 }
 
+fn seed_skill_candidate_for_export(data: &TempDir, storage: &SqliteStorageBackend) {
+    storage
+        .ingest_arev(
+            &crate::ArevIngest {
+                machine_id: "fixture",
+                project_id: "example/demo",
+                source: "arev:example/demo",
+                reviews: &[
+                    crate::ArevReview {
+                        packet_id: "pkt-2",
+                        head_sha: "2222222222222222222222222222222222222222",
+                        record_id: "rec-2",
+                        pr: Some(8),
+                        verdict: "approved",
+                        at: "2026-12-02T00:01:00.000Z",
+                        content_sha256: HASH,
+                        row: "{}",
+                    },
+                    crate::ArevReview {
+                        packet_id: "pkt-3",
+                        head_sha: "3333333333333333333333333333333333333333",
+                        record_id: "rec-3",
+                        pr: Some(9),
+                        verdict: "approved",
+                        at: "2026-12-03T00:01:00.000Z",
+                        content_sha256: HASH,
+                        row: "{}",
+                    },
+                ],
+                resolutions: &[],
+                cursor: None,
+            },
+            100,
+        )
+        .unwrap();
+    let connection = Connection::open(data.path().join("server.db")).unwrap();
+    for packet in ["pkt-1", "pkt-2", "pkt-3"] {
+        assert!(connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM arev_reviews WHERE project_id='example/demo' AND packet_id=?1 AND content_sha256=?2)",
+                rusqlite::params![packet, HASH],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
+    }
+    let group_scopes = vec![LineageScope::parse("project:example/demo").unwrap()];
+    let group_sha256 = skill_candidate_group_sha256(&group_scopes);
+    let recipe = "d".repeat(64);
+    let seed_ref = "review:pkt-1".to_owned();
+    let job = NewSkillCandidateJob {
+        dedupe_key: "skill-candidate-export-fixture".into(),
+        group_scopes: group_scopes.clone(),
+        group_sha256: group_sha256.clone(),
+        seed_ref: seed_ref.clone(),
+        cluster_sha256: "c".repeat(64),
+        recipe: recipe.clone(),
+    };
+    assert!(
+        storage
+            .queue_skill_candidate_job(&job, 100)
+            .unwrap()
+            .is_some()
+    );
+    let lease = storage
+        .lease_enrichment_job(100, LEASE, false, false, false, true)
+        .unwrap()
+        .unwrap();
+    let sources = [
+        ("pkt-1", "bugs:fixture", 7),
+        ("pkt-2", "bugs:fixture-two", 8),
+        ("pkt-3", "bugs:fixture-three", 9),
+    ]
+    .into_iter()
+    .map(|(packet, finding, pr)| SkillCandidateSource {
+        kind: SkillCandidateSourceKind::Arev,
+        reference: format!("review:{packet}"),
+        finding_id: Some(finding.into()),
+        project: "example/demo".into(),
+        content_sha256: HASH.into(),
+        episode_id: format!("example/demo:{packet}:{finding}"),
+        task: None,
+        pr: Some(pr),
+    })
+    .collect();
+    let candidate = NewSkillCandidate {
+        group_scopes,
+        group_sha256,
+        seed_ref,
+        recipe,
+        kind: SkillCandidateKind::Skill,
+        draft: "Observed 2026-12-03. Recheck the next blocking review.".into(),
+        sources,
+        privacy_tier: PrivacyTier::Private,
+        producer: SkillCandidateProducer {
+            provider: "fixture".into(),
+            model: "fixture-model".into(),
+            version: "1".into(),
+            prompt_sha256: "e".repeat(64),
+            created_at: 101,
+        },
+    };
+    assert_eq!(
+        storage
+            .finish_skill_candidate_job(&lease, Some(&candidate), 101)
+            .unwrap(),
+        JobFinish::Completed
+    );
+}
+
+#[test]
+fn skill_candidate_export_fixture_seeds_job_and_readable_candidate() {
+    let data = tempfile::tempdir().unwrap();
+    let storage = seed(&data);
+    seed_skill_candidate_for_export(&data, &storage);
+
+    let connection = Connection::open(data.path().join("server.db")).unwrap();
+    assert_eq!(
+        connection
+            .query_row("SELECT count(*) FROM skill_candidate_jobs", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+        1
+    );
+    let candidates = storage.list_skill_candidates(10).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].sources.len(), 3);
+}
+
 fn item_for_machine<'a>(key: &'a ItemKey, machine_id: &'a str) -> IndexItem<'a> {
     IndexItem {
         key,
@@ -365,6 +495,7 @@ fn copies_canonical_rows_and_matches_read_apis() {
     };
     let data = tempfile::tempdir().unwrap();
     let sqlite = seed(&data);
+    seed_skill_candidate_for_export(&data, &sqlite);
     let descriptor_hash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     sqlite
         .put_arev_descriptor_vectors(
@@ -436,6 +567,10 @@ fn copies_canonical_rows_and_matches_read_apis() {
         ]
     );
     let postgres = PostgresStorageBackend::connect(&url, &schema).unwrap();
+    assert_eq!(
+        serde_json::to_value(sqlite.list_skill_candidates(10).unwrap()).unwrap(),
+        serde_json::to_value(postgres.list_skill_candidates(10).unwrap()).unwrap()
+    );
     assert_eq!(
         sqlite
             .arev_descriptor_vectors(&namespace(), &[descriptor_hash.into()])

@@ -83,6 +83,11 @@ pub(super) fn delete_in_transaction(tx: &Transaction<'_>, request: &IndexDelete)
         request.item_id.as_deref(),
     )?;
     if request.target == ProposalTarget::Amem {
+        super::skill_candidates::purge_amem_sources(
+            tx,
+            &request.scope,
+            request.item_id.as_deref(),
+        )?;
         // Prevent a manifest started before an administrative purge from applying afterwards.
         tx.execute(
             "DELETE FROM amem_reconciliations WHERE project_id=?1",
@@ -142,6 +147,9 @@ pub(super) fn reconcile(db: &mut Connection, manifest: &AmemReconcile) -> Result
             removed += 1;
         }
     }
+    for item in &manifest.screened_entry_ids {
+        super::skill_candidates::purge_amem_sources(&tx, &manifest.project_id, Some(item))?;
+    }
     tx.execute(
         "UPDATE amem_reconciliations SET finished=1 WHERE machine_id=?1 AND project_id=?2",
         params![manifest.machine_id, manifest.project_id],
@@ -177,6 +185,9 @@ pub(super) fn rescreen(db: &mut Connection, policy: &ScreenPolicy) -> Result<Res
                 if let ScreenOutcome::Dropped(drops) = screen_item(ScreenItem {
                     text: &[&body, &scope, &item], paths,
                 }, policy) {
+                    if target == ProposalTarget::Amem {
+                        super::skill_candidates::purge_amem_sources(&tx, &scope, Some(&item))?;
+                    }
                     remove(&tx, target, &scope, id, &item, None)?;
                     report.removed += 1;
                     report.drops.secret += drops.secret;

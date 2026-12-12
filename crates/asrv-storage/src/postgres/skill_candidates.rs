@@ -17,6 +17,24 @@ fn invalid() -> io::Error {
     io::Error::other("invalid skill candidate record")
 }
 
+pub(super) fn purge_amem_sources(
+    tx: &mut impl GenericClient,
+    project: &str,
+    item: Option<&str>,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM skill_candidates AS candidate
+         WHERE EXISTS (
+             SELECT 1 FROM jsonb_array_elements(candidate.sources::jsonb) AS source
+             WHERE source->>'kind'='amem'
+               AND source->>'project'=$1
+               AND ($2::text IS NULL OR source->>'reference'='mem:' || $2)
+         )",
+        &[&project, &item],
+    )?;
+    Ok(())
+}
+
 fn job_input(
     db: &mut impl GenericClient,
     lease: &JobLease,

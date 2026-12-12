@@ -908,18 +908,6 @@ async fn work_loop(
         .and_then(Result::ok)
         .flatten();
         let allow_skill_miner = skill_miner.is_some();
-        if let Some(worker) = &skill_miner
-            && last_skill_scan.is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
-        {
-            if worker
-                .scan(Arc::clone(&storage), data_dir.clone())
-                .await
-                .is_err()
-            {
-                log::emit(log::Level::Warn, "skill_miner.scan_failed", &[]);
-            }
-            last_skill_scan = Some(Instant::now());
-        }
         let _policy_guard = policy.read().await;
         let Ok(_dispatch_guard) = dispatch_lock(data_dir.clone(), true).await else {
             if !dispatch_lock_failed {
@@ -936,6 +924,18 @@ async fn work_loop(
             continue;
         };
         dispatch_lock_failed = false;
+        if let Some(worker) = &skill_miner
+            && last_skill_scan.is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+        {
+            if worker
+                .scan(Arc::clone(&storage), data_dir.clone())
+                .await
+                .is_err()
+            {
+                log::emit(log::Level::Warn, "skill_miner.scan_failed", &[]);
+            }
+            last_skill_scan = Some(Instant::now());
+        }
         let Ok(Some(job)) = tokio::task::spawn_blocking(move || {
             read_storage
                 .lease_enrichment_job(

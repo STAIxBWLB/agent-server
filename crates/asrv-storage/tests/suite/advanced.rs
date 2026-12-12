@@ -1,11 +1,11 @@
 use std::time::Duration;
 
 use asrv_storage::{
-    AmemNote, AmemReconcile, EMBED_BATCH, IndexDelete, IndexItem, ItemKey, ItemScope,
-    JobErrorClass, JobLease, LineageScope, NewJob, NewSkillCandidate, NewSkillCandidateJob,
-    PrivacyTier, ProposalTarget, ReconcileConflict, SearchFilter, SkillCandidateKind,
-    SkillCandidateProducer, SkillCandidateSource, SkillCandidateSourceKind, SkillCandidateStatus,
-    StorageBackend, VMEM_ENRICH, VmemEnrichmentRecipe, skill_candidate_group_sha256,
+    AmemNote, AmemReconcile, EMBED_BATCH, IndexItem, ItemKey, ItemScope, JobErrorClass, JobLease,
+    LineageScope, NewJob, NewSkillCandidate, NewSkillCandidateJob, PrivacyTier, ProposalTarget,
+    ReconcileConflict, SearchFilter, SkillCandidateKind, SkillCandidateProducer,
+    SkillCandidateSource, SkillCandidateSourceKind, SkillCandidateStatus, StorageBackend,
+    VMEM_ENRICH, VmemEnrichmentRecipe, skill_candidate_group_sha256,
 };
 use tempfile::tempdir;
 
@@ -1406,13 +1406,19 @@ pub fn skill_candidates_persist_decisions_freshness_and_recipe_deduplication(fac
     assert_eq!(decided.status, SkillCandidateStatus::Rejected);
     assert_eq!(decided.decided_at, Some(103));
 
-    storage
-        .delete_indexed(&IndexDelete {
-            target: ProposalTarget::Amem,
-            scope: project.into(),
-            item_id: Some("entry-0".into()),
-        })
-        .unwrap();
+    let barrier = storage.begin_amem_reconcile("fixture", project).unwrap();
+    assert_eq!(
+        storage
+            .reconcile_amem(&AmemReconcile {
+                machine_id: "fixture".into(),
+                project_id: project.into(),
+                barrier,
+                entry_ids: vec!["entry-1".into(), "entry-2".into()],
+                screened_entry_ids: vec![],
+            })
+            .unwrap(),
+        1
+    );
     let candidates = storage.list_skill_candidates(10).unwrap();
     assert!(candidates[0].stale);
     assert_eq!(candidates[0].status, SkillCandidateStatus::Rejected);
@@ -1438,5 +1444,178 @@ pub fn skill_candidates_persist_decisions_freshness_and_recipe_deduplication(fac
     assert!(
         candidates[0].stale,
         "changed source hash must be reported stale"
+    );
+}
+
+fn insert_skill_candidate_fixture(storage: &dyn StorageBackend, body: &str) -> String {
+    let project = "project";
+    let keys = (0..3)
+        .map(|index| ItemKey {
+            scope: ItemScope::Amem,
+            scope_id: project.into(),
+            item_id: format!("entry-{index}"),
+        })
+        .collect::<Vec<_>>();
+    let hashes = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+    let tasks = ["task-a", "task-b", "task-b"];
+    let items = (0..3)
+        .map(|index| IndexItem {
+            key: &keys[index],
+            machine_id: "fixture",
+            session_id: Some("session"),
+            content_sha256: &hashes[index],
+            body,
+            privacy_tier: PrivacyTier::Standard,
+        })
+        .collect::<Vec<_>>();
+    let notes = tasks
+        .iter()
+        .map(|task| AmemNote {
+            authored_at: "2026-12-01T00:00:00Z",
+            kind: Some("fail"),
+            task: Some(task),
+        })
+        .collect::<Vec<_>>();
+    storage.ingest_amem_notes(&items, &notes, 100).unwrap();
+
+    let group_scopes = vec![LineageScope::parse("project:project").unwrap()];
+    let group_sha256 = skill_candidate_group_sha256(&group_scopes);
+    let recipe = "d".repeat(64);
+    let seed_ref = "mem:entry-0".to_owned();
+    let job = NewSkillCandidateJob {
+        dedupe_key: "skill-candidate-purge-fixture".into(),
+        group_scopes: group_scopes.clone(),
+        group_sha256: group_sha256.clone(),
+        seed_ref: seed_ref.clone(),
+        cluster_sha256: "c".repeat(64),
+        recipe: recipe.clone(),
+    };
+    assert!(
+        storage
+            .queue_skill_candidate_job(&job, 100)
+            .unwrap()
+            .is_some()
+    );
+    let lease = storage
+        .lease_enrichment_job(100, LEASE, false, false, false, true)
+        .unwrap()
+        .unwrap();
+    let sources = (0..3)
+        .map(|index| SkillCandidateSource {
+            kind: SkillCandidateSourceKind::Amem,
+            reference: format!("mem:entry-{index}"),
+            finding_id: None,
+            project: project.into(),
+            content_sha256: hashes[index].clone(),
+            episode_id: format!("project:entry-{index}"),
+            task: Some(tasks[index].into()),
+            pr: None,
+        })
+        .collect();
+    let candidate = NewSkillCandidate {
+        group_scopes,
+        group_sha256,
+        seed_ref,
+        recipe,
+        kind: SkillCandidateKind::Skill,
+        draft: "Observed 2026-12-01. Recheck the next review.".into(),
+        sources,
+        privacy_tier: PrivacyTier::Standard,
+        producer: SkillCandidateProducer {
+            provider: "fixture".into(),
+            model: "fixture-model".into(),
+            version: "1".into(),
+            prompt_sha256: "e".repeat(64),
+            created_at: 101,
+        },
+    };
+    assert_eq!(
+        storage
+            .finish_skill_candidate_job(&lease, Some(&candidate), 101)
+            .unwrap(),
+        asrv_storage::JobFinish::Completed
+    );
+    storage.list_skill_candidates(10).unwrap()[0].id.clone()
+}
+
+pub fn skill_candidate_purges_remove_drafts_and_ordinary_reconcile_reports_stale(factory: Factory) {
+    use asrv_index::ScreenPolicy;
+    use asrv_storage::IndexDelete;
+
+    let delete_dir = tempdir().unwrap();
+    let delete_storage = factory(&delete_dir);
+    insert_skill_candidate_fixture(delete_storage.as_ref(), "failure evidence");
+    assert_eq!(
+        delete_storage
+            .delete_indexed(&IndexDelete {
+                target: ProposalTarget::Amem,
+                scope: "project".into(),
+                item_id: Some("entry-0".into()),
+            })
+            .unwrap(),
+        1
+    );
+    assert!(delete_storage.list_skill_candidates(10).unwrap().is_empty());
+
+    let gone_dir = tempdir().unwrap();
+    let gone_storage = factory(&gone_dir);
+    insert_skill_candidate_fixture(gone_storage.as_ref(), "failure evidence");
+    let barrier = gone_storage
+        .begin_amem_reconcile("fixture", "project")
+        .unwrap();
+    gone_storage
+        .reconcile_amem(&AmemReconcile {
+            machine_id: "fixture".into(),
+            project_id: "project".into(),
+            barrier,
+            entry_ids: vec!["entry-1".into(), "entry-2".into()],
+            screened_entry_ids: vec![],
+        })
+        .unwrap();
+    let stale = gone_storage.list_skill_candidates(10).unwrap();
+    assert_eq!(stale.len(), 1);
+    assert!(stale[0].stale);
+    assert_eq!(
+        gone_storage
+            .delete_indexed(&IndexDelete {
+                target: ProposalTarget::Amem,
+                scope: "project".into(),
+                item_id: Some("entry-0".into()),
+            })
+            .unwrap(),
+        0
+    );
+    assert!(gone_storage.list_skill_candidates(10).unwrap().is_empty());
+
+    let screen_dir = tempdir().unwrap();
+    let screen_storage = factory(&screen_dir);
+    insert_skill_candidate_fixture(screen_storage.as_ref(), "failure contains blocked-marker");
+    let policy = ScreenPolicy::new(&[], &["blocked-marker"]).unwrap();
+    assert_eq!(screen_storage.rescreen_indexed(&policy).unwrap().removed, 3);
+    assert!(screen_storage.list_skill_candidates(10).unwrap().is_empty());
+
+    let reconcile_dir = tempdir().unwrap();
+    let reconcile_storage = factory(&reconcile_dir);
+    insert_skill_candidate_fixture(reconcile_storage.as_ref(), "failure evidence");
+    let barrier = reconcile_storage
+        .begin_amem_reconcile("fixture", "project")
+        .unwrap();
+    assert_eq!(
+        reconcile_storage
+            .reconcile_amem(&AmemReconcile {
+                machine_id: "fixture".into(),
+                project_id: "project".into(),
+                barrier,
+                entry_ids: vec!["entry-1".into(), "entry-2".into()],
+                screened_entry_ids: vec!["entry-0".into()],
+            })
+            .unwrap(),
+        1
+    );
+    assert!(
+        reconcile_storage
+            .list_skill_candidates(10)
+            .unwrap()
+            .is_empty()
     );
 }

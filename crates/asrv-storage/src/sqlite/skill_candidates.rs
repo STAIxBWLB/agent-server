@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, io};
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{
     JobFinish, JobLease, NewSkillCandidate, NewSkillCandidateJob, SKILL_MINER, SkillCandidate,
@@ -42,6 +42,24 @@ CREATE TABLE skill_candidates (
 ) STRICT;
 CREATE INDEX skill_candidates_status_created ON skill_candidates(status,created_at DESC,candidate_id);
 ";
+
+pub(super) fn purge_amem_sources(
+    tx: &Transaction<'_>,
+    project: &str,
+    item: Option<&str>,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM skill_candidates
+         WHERE EXISTS (
+             SELECT 1 FROM json_each(skill_candidates.sources) AS source
+             WHERE json_extract(source.value,'$.kind')='amem'
+               AND json_extract(source.value,'$.project')=?1
+               AND (?2 IS NULL OR json_extract(source.value,'$.reference')='mem:'||?2)
+         )",
+        params![project, item],
+    )?;
+    Ok(())
+}
 
 fn invalid() -> io::Error {
     io::Error::other("invalid skill candidate record")

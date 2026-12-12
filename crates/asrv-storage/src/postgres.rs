@@ -968,7 +968,7 @@ mod tests {
             .batch_execute(include_str!("postgres/proposal_lifecycle.sql"))
             .unwrap();
         client.batch_execute(
-            "DROP TABLE capture_sources, distill_jobs;
+            "DROP TABLE skill_candidates, skill_candidate_jobs, capture_sources, distill_jobs;
              ALTER TABLE items DROP COLUMN cjk_document, DROP COLUMN cjk_text, DROP COLUMN cjk_exact;
              ALTER TABLE llm_usage DROP COLUMN recorded_at;
              UPDATE schema_version SET version=4",

@@ -2,8 +2,8 @@ use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use asrv_index::PrivacyTier;
 use asrv_providers::{
-    GeneratedArtifact, Generation, LlmConfig, LlmInput, LlmProviderPair, ProviderError,
-    structured_prompt,
+    GeneratedArtifact, Generation, LlmConfig, LlmInput, LlmProviderPair, MAX_LLM_INPUT_ITEMS,
+    MAX_LLM_INPUT_TEXT_BYTES, ProviderError, structured_prompt,
 };
 use asrv_storage::{
     JobFinish, JobLease, LlmTaskClass, NewSkillCandidate, NewSkillCandidateJob, SKILL_MINER,
@@ -20,7 +20,6 @@ use super::{
 };
 
 const TASK: LlmTaskClass = LlmTaskClass::SkillMiner;
-const MAX_INPUTS: usize = 128;
 const MAX_CANDIDATE_BYTES: usize = 16 * 1024;
 
 pub(crate) struct SkillCandidateMiner {
@@ -145,12 +144,19 @@ impl SkillCandidateMiner {
         lease: &JobLease,
         cluster: &SkillCluster,
     ) -> Result<Option<NewSkillCandidate>, EnrichmentError> {
-        let episodes = cluster.episodes.iter().take(MAX_INPUTS).collect::<Vec<_>>();
         let privacy_tier = cluster_privacy_tier(cluster);
-        let input_texts = episodes
-            .iter()
-            .map(|episode| episode_text(episode))
-            .collect::<Vec<_>>();
+        let mut episodes = Vec::new();
+        let mut input_texts = Vec::new();
+        let mut remaining_text_bytes = MAX_LLM_INPUT_TEXT_BYTES;
+        for episode in cluster.episodes.iter().take(MAX_LLM_INPUT_ITEMS) {
+            let text = episode_text(episode);
+            if text.len() > remaining_text_bytes {
+                break;
+            }
+            remaining_text_bytes -= text.len();
+            episodes.push(episode);
+            input_texts.push(text);
+        }
         let inputs = episodes
             .iter()
             .zip(&input_texts)
