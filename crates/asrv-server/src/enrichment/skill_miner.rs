@@ -53,6 +53,7 @@ pub(crate) struct SkillMiningResult {
 
 pub(crate) struct SkillCluster {
     pub group_scopes: Vec<LineageScope>,
+    /// Stable identity of the seed episode, distinct from its citation ref.
     pub seed_ref: String,
     pub support: SkillClusterSupport,
     pub episodes: Vec<SkillMiningEpisode>,
@@ -717,7 +718,7 @@ fn cluster_group(
             unsupported += 1;
             continue;
         }
-        let seed_ref = cluster[0].episode.reference.clone();
+        let seed_ref = cluster[0].episode.episode_id.clone();
         let episodes = cluster
             .into_iter()
             .map(|candidate| candidate.episode)
