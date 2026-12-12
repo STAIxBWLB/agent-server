@@ -4,9 +4,15 @@ use asrv_index::{EmbeddingNamespace, PrivacyTier};
 use asrv_providers::ProviderError;
 use asrv_storage::{
     AmemNote, EmbeddingOutcome, EmbeddingResult, EmbeddingStage, IndexItem, ItemKey, ItemScope,
-    JobLease, SkillCandidateStatus, SqliteStorageBackend, StorageBackend,
+    JobErrorClass, JobLease, SkillCandidateStatus, SqliteStorageBackend, StorageBackend,
 };
-use axum::{Json, Router, extract::State, routing::post};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::post,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -15,11 +21,28 @@ use super::*;
 
 async fn fake_llm_server(
     outside_ref: bool,
+    fail_on_request: Option<usize>,
 ) -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
     async fn complete(
-        State((requests, outside_ref)): State<(Arc<Mutex<Vec<Value>>>, bool)>,
+        State((requests, outside_ref, fail_on_request)): State<(
+            Arc<Mutex<Vec<Value>>>,
+            bool,
+            Option<usize>,
+        )>,
         Json(request): Json<Value>,
-    ) -> Json<Value> {
+    ) -> Response {
+        let request_number = {
+            let mut requests = requests.lock().unwrap();
+            requests.push(request.clone());
+            requests.len()
+        };
+        if fail_on_request == Some(request_number) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error":"fixture failure"})),
+            )
+                .into_response();
+        }
         let frame = request["messages"][1]["content"].as_str().unwrap();
         let values: Vec<Value> = serde_json::from_str(frame.lines().nth(1).unwrap()).unwrap();
         let refs = if outside_ref {
@@ -31,7 +54,6 @@ async fn fake_llm_server(
                 .map(|value| value["id"].as_str().unwrap().to_owned())
                 .collect()
         };
-        requests.lock().unwrap().push(request);
         Json(json!({
             "model":"served-model",
             "choices":[{
@@ -50,12 +72,13 @@ async fn fake_llm_server(
             }],
             "usage":{"prompt_tokens":11,"completion_tokens":7}
         }))
+        .into_response()
     }
 
     let requests = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
         .route("/v1/chat/completions", post(complete))
-        .with_state((Arc::clone(&requests), outside_ref));
+        .with_state((Arc::clone(&requests), outside_ref, fail_on_request));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -91,11 +114,21 @@ fn write_config(dir: &TempDir, endpoint: &str, llm_on_prem: bool) {
 }
 
 fn seed_cluster(storage: &dyn StorageBackend, tier: PrivacyTier, tasks: [&str; 3]) {
+    seed_cluster_entries_for_project(storage, "project", tier, tasks);
+    embed_seeded_entries(storage);
+}
+
+fn seed_cluster_entries_for_project(
+    storage: &dyn StorageBackend,
+    project: &str,
+    tier: PrivacyTier,
+    tasks: [&str; 3],
+) {
     let keys = (0..3)
         .map(|index| ItemKey {
             scope: ItemScope::Amem,
-            scope_id: "project".into(),
-            item_id: format!("entry-{index}"),
+            scope_id: project.into(),
+            item_id: format!("{project}-entry-{index}"),
         })
         .collect::<Vec<_>>();
     let hashes = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
@@ -118,7 +151,9 @@ fn seed_cluster(storage: &dyn StorageBackend, tier: PrivacyTier, tasks: [&str; 3
         })
         .collect::<Vec<_>>();
     storage.ingest_amem_notes(&items, &notes, 100).unwrap();
+}
 
+fn embed_seeded_entries(storage: &dyn StorageBackend) {
     let namespace = EmbeddingNamespace {
         model: "fixture-embed",
         version: "1",
@@ -169,7 +204,7 @@ fn lease_candidate_job(storage: &dyn StorageBackend) -> JobLease {
 #[tokio::test]
 async fn private_cluster_never_reaches_an_off_prem_skill_provider() {
     let dir = TempDir::new().unwrap();
-    let (endpoint, requests, server) = fake_llm_server(false).await;
+    let (endpoint, requests, server) = fake_llm_server(false, None).await;
     write_config(&dir, &endpoint, false);
     let storage: Arc<dyn StorageBackend> =
         Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
@@ -201,7 +236,7 @@ async fn private_cluster_never_reaches_an_off_prem_skill_provider() {
 #[tokio::test]
 async fn same_cluster_recipe_is_drafted_once_and_saved_with_exact_citations() {
     let dir = TempDir::new().unwrap();
-    let (endpoint, requests, server) = fake_llm_server(false).await;
+    let (endpoint, requests, server) = fake_llm_server(false, None).await;
     write_config(&dir, &endpoint, false);
     let storage: Arc<dyn StorageBackend> =
         Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
@@ -238,14 +273,18 @@ async fn same_cluster_recipe_is_drafted_once_and_saved_with_exact_citations() {
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].status, SkillCandidateStatus::Pending);
     assert_eq!(candidates[0].sources.len(), 3);
-    assert!(candidates[0].draft.contains("Incident refs: mem:entry-0"));
+    assert!(
+        candidates[0]
+            .draft
+            .contains("Incident refs: mem:project-entry-0")
+    );
     server.abort();
 }
 
 #[tokio::test]
 async fn unsupported_cluster_and_outside_citation_do_not_create_candidates() {
     let dir = TempDir::new().unwrap();
-    let (endpoint, requests, server) = fake_llm_server(true).await;
+    let (endpoint, requests, server) = fake_llm_server(true, None).await;
     write_config(&dir, &endpoint, false);
     let storage: Arc<dyn StorageBackend> =
         Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
@@ -267,7 +306,7 @@ async fn unsupported_cluster_and_outside_citation_do_not_create_candidates() {
     server.abort();
 
     let dir = TempDir::new().unwrap();
-    let (endpoint, requests, server) = fake_llm_server(true).await;
+    let (endpoint, requests, server) = fake_llm_server(true, None).await;
     write_config(&dir, &endpoint, false);
     let storage: Arc<dyn StorageBackend> =
         Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
@@ -292,5 +331,126 @@ async fn unsupported_cluster_and_outside_citation_do_not_create_candidates() {
     ));
     assert_eq!(requests.lock().unwrap().len(), 1);
     assert!(storage.list_skill_candidates(10).unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn unconfigured_skill_miner_makes_no_llm_requests() {
+    let dir = TempDir::new().unwrap();
+    let (endpoint, requests, server) = fake_llm_server(false, None).await;
+    write_config(&dir, &endpoint, true);
+    let config_path = dir.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config.as_object_mut().unwrap().remove("activeSkillMiner");
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let storage: Arc<dyn StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    seed_cluster(
+        storage.as_ref(),
+        PrivacyTier::Standard,
+        ["task-a", "task-b", "task-b"],
+    );
+
+    assert!(SkillCandidateMiner::load(dir.path()).unwrap().is_none());
+    assert!(requests.lock().unwrap().is_empty());
+    server.abort();
+}
+
+fn request_input_ids(request: &Value) -> Vec<String> {
+    let frame = request["messages"][1]["content"].as_str().unwrap();
+    let values: Vec<Value> = serde_json::from_str(frame.lines().nth(1).unwrap()).unwrap();
+    values
+        .iter()
+        .map(|value| value["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn completed_candidate_survives_later_llm_failure_and_retry_requests_only_unfinished_cluster()
+{
+    let dir = TempDir::new().unwrap();
+    let (endpoint, requests, server) = fake_llm_server(false, Some(2)).await;
+    write_config(&dir, &endpoint, true);
+    let config_path = dir.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["insightGroups"] = json!([["project:project"], ["project:project-two"]]);
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let storage: Arc<dyn StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    seed_cluster_entries_for_project(
+        storage.as_ref(),
+        "project",
+        PrivacyTier::Standard,
+        ["task-a", "task-b", "task-b"],
+    );
+    seed_cluster_entries_for_project(
+        storage.as_ref(),
+        "project-two",
+        PrivacyTier::Standard,
+        ["task-c", "task-d", "task-d"],
+    );
+    embed_seeded_entries(storage.as_ref());
+    let miner = worker(&dir);
+
+    assert_eq!(
+        miner
+            .scan(Arc::clone(&storage), dir.path().to_owned())
+            .await
+            .unwrap(),
+        2
+    );
+    let completed = lease_candidate_job(storage.as_ref());
+    miner
+        .run(&storage, dir.path().to_owned(), completed)
+        .await
+        .unwrap();
+    assert_eq!(storage.list_skill_candidates(10).unwrap().len(), 1);
+
+    let failed = lease_candidate_job(storage.as_ref());
+    assert!(matches!(
+        miner
+            .run(&storage, dir.path().to_owned(), failed.clone())
+            .await,
+        Err(EnrichmentError::Provider(_))
+    ));
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(storage.list_skill_candidates(10).unwrap().len(), 1);
+    assert!(
+        storage
+            .fail_job(
+                &failed,
+                crate::unix_seconds().unwrap(),
+                JobErrorClass::Transient
+            )
+            .unwrap()
+    );
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        miner
+            .scan(Arc::clone(&storage), dir.path().to_owned())
+            .await
+            .unwrap(),
+        1
+    );
+    let retry = lease_candidate_job(storage.as_ref());
+    miner
+        .run(&storage, dir.path().to_owned(), retry)
+        .await
+        .unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_ne!(
+        request_input_ids(&requests[0]),
+        request_input_ids(&requests[1])
+    );
+    assert_eq!(
+        request_input_ids(&requests[1]),
+        request_input_ids(&requests[2])
+    );
+    assert_eq!(storage.list_skill_candidates(10).unwrap().len(), 2);
     server.abort();
 }

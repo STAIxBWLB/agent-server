@@ -1416,4 +1416,27 @@ pub fn skill_candidates_persist_decisions_freshness_and_recipe_deduplication(fac
     let candidates = storage.list_skill_candidates(10).unwrap();
     assert!(candidates[0].stale);
     assert_eq!(candidates[0].status, SkillCandidateStatus::Rejected);
+
+    let replacement_hash = "f".repeat(64);
+    let replacement = IndexItem {
+        key: &keys[0],
+        machine_id: "fixture",
+        session_id: Some("session"),
+        content_sha256: &replacement_hash,
+        body: "failure one with changed content",
+        privacy_tier: PrivacyTier::Private,
+    };
+    let replacement_note = AmemNote {
+        authored_at: "2026-12-02T00:00:00Z",
+        kind: Some("fail"),
+        task: Some(tasks[0]),
+    };
+    storage
+        .ingest_amem_notes(&[replacement], &[replacement_note], 104)
+        .unwrap();
+    let candidates = storage.list_skill_candidates(10).unwrap();
+    assert!(
+        candidates[0].stale,
+        "changed source hash must be reported stale"
+    );
 }
