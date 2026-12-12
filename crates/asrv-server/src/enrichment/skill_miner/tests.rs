@@ -704,3 +704,132 @@ async fn offprem_provider_skips_arev_without_a_request() {
     assert!(bodies.lock().unwrap().is_empty());
     server.abort();
 }
+
+fn ingest_distinct_arev_descriptors(storage: &dyn StorageBackend, count: usize) {
+    for index in 0..count {
+        let packet = format!("batch-packet-{index}");
+        let at = format!("2026-12-05T00:00:{index:02}.000Z");
+        let record = record_row(
+            &packet,
+            Some(100 + index as u64),
+            &at,
+            &format!("issue:batch-case-{index}"),
+            "bugs",
+            "fixed",
+            &format!("src/batch_{index}.rs"),
+        );
+        let hash = format!("{:x}", Sha256::digest(packet.as_bytes()));
+        storage
+            .ingest_arev(
+                &ArevIngest {
+                    machine_id: "fixture",
+                    project_id: "project",
+                    source: "arev:project",
+                    reviews: &[ArevReview {
+                        packet_id: &packet,
+                        head_sha: "3333333333333333333333333333333333333333",
+                        record_id: &format!("record-{packet}"),
+                        pr: Some(100 + index as u64),
+                        verdict: "changes_requested",
+                        at: &at,
+                        content_sha256: &hash,
+                        row: &record,
+                    }],
+                    resolutions: &[],
+                    cursor: None,
+                },
+                103,
+            )
+            .unwrap();
+    }
+}
+
+/// Answers with the pinned model, except that while `fail_from` is set every
+/// request from that index on reports another model, which aborts the run.
+async fn fake_failing_batch_server(
+    fail_from: Arc<Mutex<Option<usize>>>,
+) -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
+    type Shared = (Arc<Mutex<Vec<Value>>>, Arc<Mutex<Option<usize>>>);
+    async fn embed(
+        State((bodies, fail_from)): State<Shared>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let input = body["input"].as_array().cloned().unwrap_or_default();
+        let index = {
+            let mut bodies = bodies.lock().unwrap();
+            bodies.push(body);
+            bodies.len() - 1
+        };
+        let failing = fail_from.lock().unwrap().is_some_and(|from| index >= from);
+        Json(json!({
+            "model": if failing { "resolved-other" } else { "fixture-embed" },
+            "data":input.iter().enumerate().map(|(index, _)| json!({
+                "index":index,"embedding":[1.0,0.0]
+            })).collect::<Vec<_>>()
+        }))
+    }
+
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/v1/embeddings", post(embed))
+        .with_state((Arc::clone(&bodies), fail_from));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (endpoint, bodies, server)
+}
+
+#[tokio::test]
+async fn descriptors_embed_in_worker_batches_and_resume_after_a_failed_batch() {
+    let dir = TempDir::new().unwrap();
+    let fail_from = Arc::new(Mutex::new(Some(1)));
+    let (endpoint, bodies, server) = fake_failing_batch_server(Arc::clone(&fail_from)).await;
+    write_config(&dir, &endpoint, true);
+    let storage: Arc<dyn StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    seed_storage(storage.as_ref(), true);
+    ingest_distinct_arev_descriptors(storage.as_ref(), 20);
+    let batch = crate::embed_worker::BATCH_SIZE as usize;
+    let sizes = |bodies: &Arc<Mutex<Vec<Value>>>| {
+        bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| body["input"].as_array().unwrap().len())
+            .collect::<Vec<_>>()
+    };
+
+    // 21 distinct descriptors: the first batch is stored, the second fails.
+    let result = mine_skill_clusters(Arc::clone(&storage), dir.path().to_owned()).await;
+    assert!(matches!(result, Err(SkillMiningError::Provider)));
+    assert_eq!(sizes(&bodies), [batch, 21 - batch]);
+    let namespace = EmbeddingNamespace {
+        model: "fixture-embed",
+        version: "1",
+        dimensions: 2,
+    };
+    let first: Vec<String> = bodies.lock().unwrap()[0]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|text| format!("{:x}", Sha256::digest(text.as_str().unwrap().as_bytes())))
+        .collect();
+    assert_eq!(
+        storage
+            .arev_descriptor_vectors(&namespace, &first)
+            .unwrap()
+            .len(),
+        batch
+    );
+
+    *fail_from.lock().unwrap() = None;
+    let resumed = mine_skill_clusters(Arc::clone(&storage), dir.path().to_owned())
+        .await
+        .unwrap();
+    assert_eq!(resumed.counts.arev_selected, 21);
+    assert_eq!(sizes(&bodies), [batch, 21 - batch, 21 - batch]);
+    assert!(sizes(&bodies).iter().all(|size| *size <= batch));
+    server.abort();
+}

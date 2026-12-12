@@ -261,8 +261,11 @@ pub(crate) async fn mine_skill_clusters(
                 entry.1 += 1;
             }
         }
-        if !missing.is_empty() {
-            let embedding_inputs = missing
+        // Embed in worker-sized batches under the per-call deadline, storing each
+        // batch before the next so a failed run resumes where it stopped.
+        let missing = missing.into_iter().collect::<Vec<_>>();
+        for batch in missing.chunks(crate::embed_worker::BATCH_SIZE as usize) {
+            let embedding_inputs = batch
                 .iter()
                 .map(|(_, (finding, _))| EmbeddingInput {
                     text: &finding.descriptor,
@@ -287,14 +290,12 @@ pub(crate) async fn mine_skill_clusters(
                 return Err(SkillMiningError::Provider);
             }
             let mut new_vectors = Vec::new();
-            for ((descriptor_sha256, (_, occurrences)), item) in
-                missing.into_iter().zip(outcome.items)
-            {
+            for ((descriptor_sha256, (_, occurrences)), item) in batch.iter().zip(outcome.items) {
                 match item {
                     EmbedItem::Written(vector) => {
                         descriptor_vectors.insert(descriptor_sha256.clone(), vector.clone());
                         new_vectors.push(ArevDescriptorVector {
-                            descriptor_sha256,
+                            descriptor_sha256: descriptor_sha256.clone(),
                             vector,
                         });
                     }

@@ -15,7 +15,7 @@ use crate::{ServerError, unix_seconds};
 // ponytail: one worker batch serves up to 16 items with a 20-second aggregate
 // deadline and a 10-second HTTP deadline per request. Slow providers need
 // smaller inputs or a separately tuned worker before raising these bounds.
-const BATCH_SIZE: u32 = 16;
+pub(crate) const BATCH_SIZE: u32 = 16;
 
 pub fn stage_embedding(
     data_dir: &Path,
