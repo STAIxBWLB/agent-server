@@ -172,6 +172,9 @@ impl Snapshot<'_> {
             })
             .filter(|projection| self.schema >= 22 || projection.table.name != "room_store_marker")
             .filter(|projection| self.schema >= 23 || !projection.table.name.starts_with("ahub_"))
+            .filter(|projection| {
+                self.schema >= 25 || projection.table.name != "arev_descriptor_vectors"
+            })
             .map(|mut projection| {
                 if self.schema == 13 && projection.table.name == "llm_usage" {
                     projection.query = "SELECT id,job_id,task_class,provider,model,prompt_tokens,

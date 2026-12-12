@@ -27,6 +27,7 @@ mod lineage;
 mod maintenance;
 mod proposals;
 mod search;
+mod skill_mining;
 mod usage;
 mod vault;
 
@@ -53,6 +54,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     );",
     include_str!("postgres/ahub.sql"),
     include_str!("postgres/amem_kind_task.sql"),
+    include_str!("postgres/arev_descriptor_vectors.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -539,6 +541,32 @@ impl StorageBackend for PostgresStorageBackend {
         now: i64,
     ) -> Result<crate::JobFinish> {
         self.write(|tx| enrichment::finish_hygiene(tx, lease, drafts, now))
+    }
+
+    fn skill_mining_inputs(
+        &self,
+        projects: &[String],
+        namespace: &EmbeddingNamespace<'_>,
+    ) -> Result<crate::SkillMiningInputs> {
+        let mut client = self.client()?;
+        skill_mining::inputs(&mut *client, projects, namespace)
+    }
+
+    fn arev_descriptor_vectors(
+        &self,
+        namespace: &EmbeddingNamespace<'_>,
+        descriptor_hashes: &[String],
+    ) -> Result<Vec<crate::ArevDescriptorVector>> {
+        let mut client = self.client()?;
+        skill_mining::descriptor_vectors(&mut *client, namespace, descriptor_hashes)
+    }
+
+    fn put_arev_descriptor_vectors(
+        &self,
+        namespace: &EmbeddingNamespace<'_>,
+        vectors: &[crate::ArevDescriptorVector],
+    ) -> Result<()> {
+        self.write(|tx| skill_mining::put_descriptor_vectors(tx, namespace, vectors))
     }
 
     fn ingest_vmem(&self, batch: VmemIngest<'_>, now: i64) -> Result<IngestReport> {

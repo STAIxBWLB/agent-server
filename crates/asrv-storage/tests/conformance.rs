@@ -110,6 +110,8 @@ macro_rules! advanced_cases {
             proposal_lifecycle_preserves_rejection_and_link_binding,
             rescreen_and_delete_remove_current_rows,
             hygiene_requires_times_and_preserves_pair_provenance,
+            skill_mining_inputs_include_fail_and_arev_ledger_rows,
+            arev_descriptor_vectors_are_isolated_by_namespace_and_hash,
             distill_completion_retains_capture_provenance,
             usage_round_trips_operational_metadata,
             inserts_proposal_with_binding_and_scope,

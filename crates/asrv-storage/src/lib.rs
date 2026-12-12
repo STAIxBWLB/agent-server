@@ -26,6 +26,7 @@ mod ops;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod proposals;
+mod skill_mining;
 pub mod sqlite;
 mod vault;
 mod vmem_enrichment;
@@ -64,6 +65,10 @@ pub use ops::{
 #[cfg(feature = "postgres")]
 pub use postgres::{PostgresStorageBackend, StorageError};
 pub use proposals::*;
+pub use skill_mining::{
+    ArevDescriptorVector, SkillMiningAmem, SkillMiningArevResolution, SkillMiningArevReview,
+    SkillMiningInputs,
+};
 pub use sqlite::SqliteStorageBackend;
 pub use vault::{VaultOwnershipError, VaultTakeover};
 pub use vmem_enrichment::{
@@ -273,6 +278,21 @@ pub trait StorageBackend: Send + Sync {
         drafts: &[NewProposal],
         now: i64,
     ) -> Result<JobFinish>;
+    fn skill_mining_inputs(
+        &self,
+        projects: &[String],
+        namespace: &EmbeddingNamespace<'_>,
+    ) -> Result<SkillMiningInputs>;
+    fn arev_descriptor_vectors(
+        &self,
+        namespace: &EmbeddingNamespace<'_>,
+        descriptor_hashes: &[String],
+    ) -> Result<Vec<ArevDescriptorVector>>;
+    fn put_arev_descriptor_vectors(
+        &self,
+        namespace: &EmbeddingNamespace<'_>,
+        vectors: &[ArevDescriptorVector],
+    ) -> Result<()>;
 
     fn ingest_vmem(&self, batch: VmemIngest<'_>, now: i64) -> Result<IngestReport>;
     fn ingest_cursors(&self, machine_id: &str) -> Result<Vec<IngestCursor>>;
