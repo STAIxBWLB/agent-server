@@ -19,6 +19,20 @@ WITH indexed_items AS (
 
 use crate::migrate::Table;
 
+/// Schemas before 24 have no amem `kind` and `task` columns.
+pub(super) fn item_ids(schema: u32) -> std::borrow::Cow<'static, str> {
+    if schema >= 24 {
+        ITEM_IDS.into()
+    } else {
+        ITEM_IDS
+            .replace(
+                "kind AS note_kind, task AS note_task",
+                "NULL AS note_kind, NULL AS note_task",
+            )
+            .into()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Projection {
     pub table: Table,
