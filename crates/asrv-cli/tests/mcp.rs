@@ -129,6 +129,10 @@ fn mcp_stdio() {
         .collect();
     assert_eq!(replies.len(), 7);
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(
+        replies[0]["result"]["capabilities"]["tools"]["listChanged"],
+        false
+    );
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 5);
     for tool in tools {

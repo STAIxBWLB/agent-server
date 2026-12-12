@@ -713,6 +713,22 @@ async fn mcp_http_auth_and_tool_dispatch() {
             assert!(body[field].as_str().is_some_and(|text| !text.is_empty()));
         }
     }
+    let (code, init) = call(
+        &app,
+        &token,
+        "POST",
+        "/v1/mcp",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-06-18","capabilities":{},
+            "clientInfo":{"name":"fixture","version":"1"}
+        }}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        init["result"]["capabilities"]["tools"]["listChanged"],
+        false
+    );
     let (code, reply) = call(&app, &token, "POST", "/v1/mcp", status).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(reply["id"], 7);
