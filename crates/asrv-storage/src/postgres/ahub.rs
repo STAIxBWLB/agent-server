@@ -112,14 +112,14 @@ pub(super) fn cursor(
         .map(|row| row.get(0)))
 }
 
-pub(super) fn digest_rows(db: &mut impl GenericClient, since: &str) -> Result<Vec<AhubDigestRow>> {
+pub(super) fn digest_rows(db: &mut impl GenericClient) -> Result<Vec<AhubDigestRow>> {
     Ok(db
         .query(
             "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,\"row\"
              FROM ahub_events
-             WHERE kind='task' OR (kind='usage' AND at::timestamptz >= $1::timestamptz)
+             WHERE kind IN ('task','usage')
              ORDER BY project_id,epoch,byte_offset",
-            &[&since],
+            &[],
         )?
         .into_iter()
         .map(|row| AhubDigestRow {

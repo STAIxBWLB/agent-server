@@ -21,7 +21,6 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const MAX_WINDOW_SECONDS: u64 = 365 * 24 * 60 * 60;
 const MAX_FAILURE_CLUSTERS: usize = 10;
-const MAX_SKILL_CANDIDATES: u32 = 100;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,8 +72,10 @@ pub struct UnknownMetadata {
     pub task_event_rows: u64,
     pub task_state_rows: u64,
     pub task_class_rows: u64,
+    pub task_timestamp_rows: u64,
     pub usage_provider_rows: u64,
     pub usage_model_rows: u64,
+    pub usage_timestamp_rows: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -125,7 +126,7 @@ pub struct StalledTask {
     pub class: Option<String>,
     pub last_event: Option<String>,
     pub last_updated_at: String,
-    pub machine_count: usize,
+    pub machine_id: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -169,7 +170,7 @@ struct UsageAccumulator {
 
 #[derive(Default)]
 struct TaskHistory {
-    machines: BTreeSet<String>,
+    unknown_timestamp: bool,
     latest_key: Option<(i128, String, i64)>,
     latest_at: Option<String>,
     latest_state: Option<String>,
@@ -212,10 +213,7 @@ pub(crate) fn build_digest(
         .format(&Rfc3339)
         .map_err(|_| DigestError::InvalidTime)?;
     let rows = storage
-        .ahub_digest_rows(&since)
-        .map_err(|_| DigestError::Storage)?;
-    let candidates = storage
-        .list_skill_candidates(MAX_SKILL_CANDIDATES)
+        .ahub_digest_rows()
         .map_err(|_| DigestError::Storage)?;
     let mut summaries = Vec::new();
     for group in groups {
@@ -233,6 +231,7 @@ pub(crate) fn build_digest(
             .iter()
             .filter(|row| project_set.contains(&row.project_id))
             .collect::<Vec<_>>();
+        let candidates = skill_candidates_for_group(storage, &scopes)?;
         summaries.push(build_group_digest(
             storage,
             &scopes,
@@ -248,6 +247,37 @@ pub(crate) fn build_digest(
         since,
         groups: summaries,
     })
+}
+
+fn skill_candidates_for_group(
+    storage: &dyn StorageBackend,
+    scopes: &[LineageScope],
+) -> Result<Vec<SkillCandidate>, DigestError> {
+    let group_sha256 = skill_candidate_group_sha256(scopes);
+    let mut candidates = Vec::new();
+    let mut after_id: Option<String> = None;
+    loop {
+        let page = storage
+            .list_skill_candidates_for_group(&group_sha256, after_id.as_deref())
+            .map_err(|_| DigestError::Storage)?;
+        if page.is_empty() {
+            break;
+        }
+        let page_len = page.len();
+        let next_id = page.last().expect("non-empty page").id.clone();
+        if after_id
+            .as_ref()
+            .is_some_and(|previous| next_id <= *previous)
+        {
+            return Err(DigestError::Storage);
+        }
+        candidates.extend(page);
+        if page_len < asrv_storage::MAX_SKILL_CANDIDATE_PAGE as usize {
+            break;
+        }
+        after_id = Some(next_id);
+    }
+    Ok(candidates)
 }
 
 fn build_group_digest(
@@ -267,11 +297,13 @@ fn build_group_digest(
     let mut unknown_states = 0;
     let mut unknown_classes = 0;
     let mut by_class = BTreeMap::<Option<String>, (u64, u64)>::new();
-    let mut task_histories = BTreeMap::<(String, i64), TaskHistory>::new();
+    let mut task_histories = BTreeMap::<(String, String, i64), TaskHistory>::new();
     let mut unknown_task_id_rows = 0;
+    let mut unknown_task_timestamp_rows = 0;
     let mut usage = BTreeMap::<(Option<String>, Option<String>), UsageAccumulator>::new();
     let mut unknown_usage_provider_rows = 0;
     let mut unknown_usage_model_rows = 0;
+    let mut unknown_usage_timestamp_rows = 0;
 
     for event in rows {
         let payload = serde_json::from_str::<Value>(&event.row).unwrap_or(Value::Null);
@@ -293,7 +325,7 @@ fn build_group_digest(
                 .and_then(Value::as_str)
                 .unwrap_or(&event.at);
             let row_time = parse_time(at).ok();
-            if row_time.is_none_or(|at| at >= since_time) {
+            if row_time.as_ref().is_some_and(|at| *at >= since_time) {
                 match (event_name.as_deref(), state.as_deref()) {
                     (Some("approved"), Some("approved")) | (Some("done"), Some("approved")) => {
                         completed += 1;
@@ -317,12 +349,14 @@ fn build_group_digest(
                 if class.is_none() {
                     unknown_classes += 1;
                 }
+            } else if row_time.is_none() {
+                unknown_task_timestamp_rows += 1;
+                unknown_outcomes += 1;
             }
             if let Some(task_id) = event.task_id {
                 let history = task_histories
-                    .entry((event.project_id.clone(), task_id))
+                    .entry((event.project_id.clone(), event.machine_id.clone(), task_id))
                     .or_default();
-                history.machines.insert(event.machine_id.clone());
                 if let Some(at) = row_time {
                     let key = (at.unix_timestamp_nanos(), event.epoch.clone(), event.offset);
                     if history.latest_key.as_ref().is_none_or(|old| key > *old) {
@@ -333,6 +367,8 @@ fn build_group_digest(
                         history.latest_class = class;
                         history.latest_event = event_name;
                     }
+                } else {
+                    history.unknown_timestamp = true;
                 }
             } else {
                 unknown_task_id_rows += 1;
@@ -342,7 +378,11 @@ fn build_group_digest(
                 .get("at")
                 .and_then(Value::as_str)
                 .unwrap_or(&event.at);
-            if parse_time(event_time).is_ok_and(|at| at < since_time) {
+            let Ok(event_at) = parse_time(event_time) else {
+                unknown_usage_timestamp_rows += 1;
+                continue;
+            };
+            if event_at < since_time {
                 continue;
             }
             let provider = payload
@@ -376,7 +416,11 @@ fn build_group_digest(
 
     let mut stalled_tasks = Vec::new();
     let mut unknown_current_task_states = unknown_task_id_rows;
-    for ((project, task_id), history) in task_histories {
+    for ((project, machine_id, task_id), history) in task_histories {
+        if history.unknown_timestamp {
+            unknown_current_task_states += 1;
+            continue;
+        }
         let Some(state) = history.latest_state.as_deref() else {
             unknown_current_task_states += 1;
             continue;
@@ -385,10 +429,7 @@ fn build_group_digest(
             unknown_current_task_states += 1;
             continue;
         };
-        if state == "in_progress"
-            && history.machines.len() > 1
-            && parse_time(&last_updated_at).is_ok_and(|at| at < since_time)
-        {
+        if state == "in_progress" && parse_time(&last_updated_at).is_ok_and(|at| at < since_time) {
             stalled_tasks.push(StalledTask {
                 project,
                 task_id,
@@ -396,7 +437,7 @@ fn build_group_digest(
                 class: history.latest_class,
                 last_event: history.latest_event,
                 last_updated_at,
-                machine_count: history.machines.len(),
+                machine_id,
             });
         }
     }
@@ -405,13 +446,10 @@ fn build_group_digest(
             .cmp(&right.last_updated_at)
             .then(left.project.cmp(&right.project))
             .then(left.task_id.cmp(&right.task_id))
+            .then(left.machine_id.cmp(&right.machine_id))
     });
 
-    let mut failure_clusters = candidates
-        .iter()
-        .filter(|candidate| skill_candidate_group_sha256(&candidate.group_scopes) == group_id)
-        .map(failure_cluster)
-        .collect::<Vec<_>>();
+    let mut failure_clusters = candidates.iter().map(failure_cluster).collect::<Vec<_>>();
     failure_clusters.sort_by(|left, right| {
         right
             .occurrences
@@ -498,8 +536,10 @@ fn build_group_digest(
             task_event_rows: unknown_events,
             task_state_rows: unknown_states,
             task_class_rows: unknown_classes,
+            task_timestamp_rows: unknown_task_timestamp_rows,
             usage_provider_rows: unknown_usage_provider_rows,
             usage_model_rows: unknown_usage_model_rows,
+            usage_timestamp_rows: unknown_usage_timestamp_rows,
         },
         usage,
         failure_clusters,
@@ -513,12 +553,17 @@ fn failure_cluster(candidate: &SkillCandidate) -> FailureCluster {
     let tasks = candidate
         .sources
         .iter()
-        .filter_map(|source| source.task.as_deref())
+        .filter_map(|source| {
+            source
+                .task
+                .as_deref()
+                .map(|task| (source.project.as_str(), task))
+        })
         .collect::<BTreeSet<_>>();
     let prs = candidate
         .sources
         .iter()
-        .filter_map(|source| source.pr)
+        .filter_map(|source| source.pr.map(|pr| (source.project.as_str(), pr)))
         .collect::<BTreeSet<_>>();
     FailureCluster {
         candidate_id: candidate.id.clone(),
@@ -555,17 +600,37 @@ pub(crate) async fn digest(
     query: Result<Query<DigestQuery>, QueryRejection>,
 ) -> Response {
     if auth != crate::auth::Authenticated::Owner {
-        return digest_error(StatusCode::FORBIDDEN, "owner_required");
+        return digest_error(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "The digest endpoint requires an owner bearer token.",
+            "Use an owner bearer token and retry the request.",
+        );
     }
     let Ok(Query(query)) = query else {
-        return digest_error(StatusCode::BAD_REQUEST, "invalid_digest_query");
+        return digest_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_digest_query",
+            "The digest query could not be parsed.",
+            "Use only the supported window query, such as ?window=7d.",
+        );
     };
     let window = query.window.as_deref().unwrap_or("7d");
     if window_seconds(window).is_none() {
-        return digest_error(StatusCode::BAD_REQUEST, "invalid_digest_query");
+        return digest_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_digest_query",
+            "The requested digest window is unsupported.",
+            "Supply a positive interval in hours, days or weeks, up to 365 days.",
+        );
     }
     let Ok(now) = crate::unix_seconds() else {
-        return digest_error(StatusCode::SERVICE_UNAVAILABLE, "digest_unavailable");
+        return digest_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "digest_unavailable",
+            "The server clock could not provide a digest timestamp.",
+            "Check the server clock and retry.",
+        );
     };
     let storage = Arc::clone(&state.storage);
     let data_dir = state.data_dir.clone();
@@ -577,16 +642,93 @@ pub(crate) async fn digest(
     .await
     {
         Ok(Ok(digest)) => Json(digest).into_response(),
-        Ok(Err(DigestError::InvalidWindow)) => {
-            digest_error(StatusCode::BAD_REQUEST, "invalid_digest_query")
-        }
-        Ok(Err(DigestError::InvalidGroups)) => {
-            digest_error(StatusCode::SERVICE_UNAVAILABLE, "invalid_insight_groups")
-        }
-        _ => digest_error(StatusCode::SERVICE_UNAVAILABLE, "digest_unavailable"),
+        Ok(Err(DigestError::InvalidWindow)) => digest_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_digest_query",
+            "The requested digest window is unsupported.",
+            "Supply a positive interval in hours, days or weeks, up to 365 days.",
+        ),
+        Ok(Err(DigestError::InvalidGroups)) => digest_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "invalid_insight_groups",
+            "The configured insight groups could not be loaded.",
+            "Correct insightGroups in config.json and retry.",
+        ),
+        Ok(Err(DigestError::Storage)) => digest_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "digest_unavailable",
+            "A digest storage query failed.",
+            "Check server storage health and retry.",
+        ),
+        _ => digest_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "digest_unavailable",
+            "The digest operation could not complete.",
+            "Check server health and retry.",
+        ),
     }
 }
 
-fn digest_error(status: StatusCode, code: &'static str) -> Response {
-    (status, Json(json!({"error":code}))).into_response()
+fn digest_error(
+    status: StatusCode,
+    code: &'static str,
+    cause: &'static str,
+    next_step: &'static str,
+) -> Response {
+    (
+        status,
+        Json(json!({"error":code,"cause":cause,"nextStep":next_step})),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asrv_storage::{
+        SkillCandidateKind, SkillCandidateProducer, SkillCandidateSource, SkillCandidateSourceKind,
+        SkillCandidateStatus,
+    };
+
+    #[test]
+    fn failure_cluster_counts_project_qualified_task_and_pr_support() {
+        let source = |project: &str, reference: &str, episode: &str| SkillCandidateSource {
+            kind: SkillCandidateSourceKind::Amem,
+            reference: reference.into(),
+            finding_id: None,
+            project: project.into(),
+            content_sha256: "a".repeat(64),
+            episode_id: episode.into(),
+            task: Some("task-41".into()),
+            pr: Some(17),
+        };
+        let candidate = SkillCandidate {
+            id: "b".repeat(64),
+            origin: "model-derived".into(),
+            producer: SkillCandidateProducer {
+                provider: "fixture".into(),
+                model: "fixture-model".into(),
+                version: "1".into(),
+                prompt_sha256: "c".repeat(64),
+                created_at: 1,
+            },
+            group_scopes: Vec::new(),
+            kind: SkillCandidateKind::Skill,
+            draft: "candidate".into(),
+            sources: vec![
+                source("project-one", "mem:one", "episode-one"),
+                source("project-one", "mem:two", "episode-two"),
+                source("project-two", "mem:three", "episode-three"),
+            ],
+            privacy_tier: "private".into(),
+            status: SkillCandidateStatus::Pending,
+            stale: false,
+            created_at: 1,
+            decided_at: None,
+        };
+
+        let cluster = failure_cluster(&candidate);
+        assert_eq!(cluster.task_count, 2);
+        assert_eq!(cluster.pull_request_count, 2);
+    }
 }

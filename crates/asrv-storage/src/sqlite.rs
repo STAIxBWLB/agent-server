@@ -438,6 +438,14 @@ impl StorageBackend for SqliteStorageBackend {
         skill_candidates::list(&*self.lock()?, limit)
     }
 
+    fn list_skill_candidates_for_group(
+        &self,
+        group_sha256: &str,
+        after_id: Option<&str>,
+    ) -> Result<Vec<crate::SkillCandidate>> {
+        skill_candidates::list_for_group(&*self.lock()?, group_sha256, after_id)
+    }
+
     fn decide_skill_candidate(
         &self,
         id: &str,
@@ -905,8 +913,8 @@ impl StorageBackend for SqliteStorageBackend {
         ahub::cursor(&*self.lock()?, machine_id, source)
     }
 
-    fn ahub_digest_rows(&self, since: &str) -> Result<Vec<crate::AhubDigestRow>> {
-        ahub::digest_rows(&*self.lock()?, since)
+    fn ahub_digest_rows(&self) -> Result<Vec<crate::AhubDigestRow>> {
+        ahub::digest_rows(&*self.lock()?)
     }
 
     fn ingest_adec(&self, batch: &crate::AdecIngest<'_>, now: i64) -> Result<IngestReport> {

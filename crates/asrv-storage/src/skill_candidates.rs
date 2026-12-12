@@ -5,6 +5,7 @@ use asrv_index::PrivacyTier;
 use serde::{Deserialize, Serialize};
 
 pub const SKILL_MINER: &str = "skill_miner";
+pub const MAX_SKILL_CANDIDATE_PAGE: u32 = 100;
 pub const MAX_SKILL_CANDIDATE_SOURCES: usize = 16;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

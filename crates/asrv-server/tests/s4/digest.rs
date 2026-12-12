@@ -84,8 +84,16 @@ fn event_row(
     row
 }
 
-fn seed_amem_and_candidates(storage: &dyn StorageBackend, project: &str) {
-    let ids = ["a".repeat(32), "b".repeat(32), "c".repeat(32)];
+fn seed_amem_and_candidates(
+    storage: &dyn StorageBackend,
+    project: &str,
+    candidate_count: usize,
+    base_time: i64,
+) {
+    let project_hash = format!("{:x}", Sha256::digest(project.as_bytes()));
+    let ids = (0..3)
+        .map(|index| format!("{}{:x}", &project_hash[..31], index))
+        .collect::<Vec<_>>();
     let tasks = ["task-a", "task-b", "task-b"];
     let keys = ids
         .iter()
@@ -124,59 +132,63 @@ fn seed_amem_and_candidates(storage: &dyn StorageBackend, project: &str) {
 
     let scopes = vec![LineageScope::parse(&format!("project:{project}")).unwrap()];
     let group_sha256 = skill_candidate_group_sha256(&scopes);
-    let recipe = "d".repeat(64);
-    storage
-        .queue_skill_candidate_job(
-            &NewSkillCandidateJob {
-                dedupe_key: format!("digest-{project}"),
-                group_scopes: scopes.clone(),
-                group_sha256: group_sha256.clone(),
-                seed_ref: format!("mem:{}", ids[0]),
-                cluster_sha256: "e".repeat(64),
-                recipe: recipe.clone(),
-            },
-            100,
-        )
-        .unwrap()
-        .unwrap();
-    let lease = storage
-        .lease_enrichment_job(100, Duration::from_secs(30), true, true, true, true)
-        .unwrap()
-        .unwrap();
-    storage
-        .finish_skill_candidate_job(
-            &lease,
-            Some(&NewSkillCandidate {
-                group_scopes: scopes,
-                group_sha256,
-                seed_ref: format!("mem:{}", ids[0]),
-                recipe,
-                kind: SkillCandidateKind::Skill,
-                draft: "Recurring failure candidate".into(),
-                sources: (0..3)
-                    .map(|index| SkillCandidateSource {
-                        kind: SkillCandidateSourceKind::Amem,
-                        reference: format!("mem:{}", ids[index]),
-                        finding_id: None,
-                        project: project.into(),
-                        content_sha256: hashes[index].clone(),
-                        episode_id: format!("{project}:episode-{index}"),
-                        task: Some(tasks[index].into()),
-                        pr: None,
-                    })
-                    .collect(),
-                privacy_tier: PrivacyTier::Private,
-                producer: SkillCandidateProducer {
-                    provider: "fixture".into(),
-                    model: "fixture-model".into(),
-                    version: "1".into(),
-                    prompt_sha256: "f".repeat(64),
-                    created_at: 101,
+    for index in 0..candidate_count {
+        let recipe = format!("{:064x}", index + 1);
+        let seed_ref = format!("mem:{}", ids[0]);
+        let now = base_time + index as i64 * 2;
+        storage
+            .queue_skill_candidate_job(
+                &NewSkillCandidateJob {
+                    dedupe_key: format!("digest-{project}-{index}"),
+                    group_scopes: scopes.clone(),
+                    group_sha256: group_sha256.clone(),
+                    seed_ref: seed_ref.clone(),
+                    cluster_sha256: "e".repeat(64),
+                    recipe: recipe.clone(),
                 },
-            }),
-            101,
-        )
-        .unwrap();
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        let lease = storage
+            .lease_enrichment_job(now, Duration::from_secs(30), true, true, true, true)
+            .unwrap()
+            .unwrap();
+        storage
+            .finish_skill_candidate_job(
+                &lease,
+                Some(&NewSkillCandidate {
+                    group_scopes: scopes.clone(),
+                    group_sha256: group_sha256.clone(),
+                    seed_ref,
+                    recipe,
+                    kind: SkillCandidateKind::Skill,
+                    draft: "Recurring failure candidate".into(),
+                    sources: (0..3)
+                        .map(|source_index| SkillCandidateSource {
+                            kind: SkillCandidateSourceKind::Amem,
+                            reference: format!("mem:{}", ids[source_index]),
+                            finding_id: None,
+                            project: project.into(),
+                            content_sha256: hashes[source_index].clone(),
+                            episode_id: format!("{project}:episode-{source_index}"),
+                            task: Some(tasks[source_index].into()),
+                            pr: None,
+                        })
+                        .collect(),
+                    privacy_tier: PrivacyTier::Private,
+                    producer: SkillCandidateProducer {
+                        provider: "fixture".into(),
+                        model: "fixture-model".into(),
+                        version: "1".into(),
+                        prompt_sha256: "f".repeat(64),
+                        created_at: now + 1,
+                    },
+                }),
+                now + 1,
+            )
+            .unwrap();
+    }
 
     let source = ProposalSourceRef {
         kind: ProposalTarget::Amem,
@@ -256,25 +268,62 @@ async fn digest_is_owner_only_group_fenced_and_preserves_unknown_metadata() {
         json!({"usage":{"inputTokens":6,"outputTokens":3,"totalTokens":9}}),
     );
     seed_row(backend.as_ref(), PROJECT, "machine-one", old_usage);
-    for (machine_id, epoch, offset) in [
-        ("machine-one", EPOCH, 600),
-        ("machine-two", "69e49638dfc77f63dfffdd05cbdd1119", 601),
-    ] {
-        seed_row(
-            backend.as_ref(),
+    seed_row(
+        backend.as_ref(),
+        PROJECT,
+        "machine-one",
+        event_row(
             PROJECT,
-            machine_id,
-            event_row(
-                PROJECT,
-                epoch,
-                offset,
-                &old_at,
-                "task",
-                Some(41),
-                json!({"event":"assigned","state":"in_progress","class":"implement"}),
-            ),
-        );
-    }
+            EPOCH,
+            502,
+            "not-a-time",
+            "task",
+            Some(99),
+            json!({"event":"assigned","state":"in_progress","class":"implement"}),
+        ),
+    );
+    seed_row(
+        backend.as_ref(),
+        PROJECT,
+        "machine-one",
+        event_row(
+            PROJECT,
+            EPOCH,
+            600,
+            &old_at,
+            "task",
+            Some(41),
+            json!({"event":"assigned","state":"in_progress","class":"implement"}),
+        ),
+    );
+    seed_row(
+        backend.as_ref(),
+        PROJECT,
+        "machine-two",
+        event_row(
+            "local:0123456789abcdef",
+            "69e49638dfc77f63dfffdd05cbdd1119",
+            601,
+            &current_at,
+            "task",
+            Some(41),
+            json!({"event":"done","state":"approved","class":"implement"}),
+        ),
+    );
+    seed_row(
+        backend.as_ref(),
+        PROJECT,
+        "machine-one",
+        event_row(
+            PROJECT,
+            EPOCH,
+            602,
+            "not-a-time",
+            "usage",
+            None,
+            json!({"usage":{"inputTokens":8,"outputTokens":2,"totalTokens":10}}),
+        ),
+    );
     seed_row(
         backend.as_ref(),
         OTHER_PROJECT,
@@ -289,7 +338,8 @@ async fn digest_is_owner_only_group_fenced_and_preserves_unknown_metadata() {
             json!({"provider":"other-provider","servedModel":"other-model","usage":{"totalTokens":2}}),
         ),
     );
-    seed_amem_and_candidates(backend.as_ref(), PROJECT);
+    seed_amem_and_candidates(backend.as_ref(), PROJECT, 1, 100);
+    seed_amem_and_candidates(backend.as_ref(), OTHER_PROJECT, 100, 1_000);
 
     let app = router(AppState {
         data_dir: dir.path().to_owned(),
@@ -314,6 +364,13 @@ async fn digest_is_owner_only_group_fenced_and_preserves_unknown_metadata() {
         .await
         .unwrap();
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let denied_body = axum::body::to_bytes(denied.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let denied_json: Value = serde_json::from_slice(&denied_body).unwrap();
+    assert_eq!(denied_json["error"], "owner_required");
+    assert!(denied_json["cause"].is_string());
+    assert!(denied_json["nextStep"].is_string());
 
     let response = app
         .clone()
@@ -332,12 +389,15 @@ async fn digest_is_owner_only_group_fenced_and_preserves_unknown_metadata() {
         .find(|group| group["projects"][0] == PROJECT)
         .unwrap();
     assert_eq!(group["throughput"]["completed"], Value::Null);
-    assert_eq!(group["throughput"]["knownCompleted"], 1);
+    assert_eq!(group["throughput"]["knownCompleted"], 2);
     assert_eq!(group["unknownMetadata"]["taskEventRows"], 1);
     assert_eq!(group["unknownMetadata"]["taskStateRows"], 1);
     assert_eq!(group["unknownMetadata"]["taskClassRows"], 1);
+    assert_eq!(group["unknownMetadata"]["taskTimestampRows"], 1);
     assert_eq!(group["unknownMetadata"]["usageProviderRows"], 1);
     assert_eq!(group["unknownMetadata"]["usageModelRows"], 1);
+    assert_eq!(group["unknownMetadata"]["usageTimestampRows"], 1);
+    assert_eq!(group["unknownCurrentTaskStates"], 2);
     assert_eq!(group["usage"][0]["provider"], Value::Null);
     assert_eq!(group["usage"][0]["servedModel"], Value::Null);
     assert_eq!(group["usage"][0]["totalTokens"], 9);
@@ -357,7 +417,7 @@ async fn digest_is_owner_only_group_fenced_and_preserves_unknown_metadata() {
     assert_eq!(group["consolidationProposals"][0]["margin"], Value::Null);
     assert_eq!(group["stalledTasks"].as_array().unwrap().len(), 1);
     assert_eq!(group["stalledTasks"][0]["taskId"], 41);
-    assert_eq!(group["stalledTasks"][0]["machineCount"], 2);
+    assert_eq!(group["stalledTasks"][0]["machineId"], "machine-one");
     assert!(
         group["usage"]
             .as_array()
@@ -370,10 +430,33 @@ async fn digest_is_owner_only_group_fenced_and_preserves_unknown_metadata() {
         .find(|group| group["projects"][0] == OTHER_PROJECT)
         .unwrap();
     assert_eq!(other["usage"][0]["provider"], "other-provider");
+    assert_eq!(other["failureClusters"].as_array().unwrap().len(), 10);
 
     let invalid = app
+        .clone()
         .oneshot(request(&owner, "/v1/insights/digest?window=0d"))
         .await
         .unwrap();
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    let invalid_body = axum::body::to_bytes(invalid.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let invalid_json: Value = serde_json::from_slice(&invalid_body).unwrap();
+    assert_eq!(invalid_json["error"], "invalid_digest_query");
+    assert!(invalid_json["cause"].is_string());
+    assert!(invalid_json["nextStep"].is_string());
+
+    std::fs::write(dir.path().join("config.json"), "{").unwrap();
+    let invalid_groups = app
+        .oneshot(request(&owner, "/v1/insights/digest?window=7d"))
+        .await
+        .unwrap();
+    assert_eq!(invalid_groups.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let invalid_groups_body = axum::body::to_bytes(invalid_groups.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let invalid_groups_json: Value = serde_json::from_slice(&invalid_groups_body).unwrap();
+    assert_eq!(invalid_groups_json["error"], "invalid_insight_groups");
+    assert!(invalid_groups_json["cause"].is_string());
+    assert!(invalid_groups_json["nextStep"].is_string());
 }

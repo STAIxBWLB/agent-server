@@ -213,7 +213,7 @@ pub fn ahub_replay_conflicts_on_incomparable_new_field_sets(factory: Factory) {
     assert_eq!(conflict(failure), AhubConflict::Row);
 }
 
-pub fn ahub_digest_rows_keep_task_history_and_window_usage(factory: Factory) {
+pub fn ahub_digest_rows_keep_task_history_and_usage_rows(factory: Factory) {
     let data = TempDir::new().unwrap();
     let storage = factory(&data);
     let storage: &dyn StorageBackend = storage.as_ref();
@@ -221,6 +221,7 @@ pub fn ahub_digest_rows_keep_task_history_and_window_usage(factory: Factory) {
     const OLD_USAGE_ROW: &str = r#"{"kind":"usage","at":"2025-01-01T00:00:00Z"}"#;
     const NEW_USAGE_ROW: &str = r#"{"kind":"usage","at":"2026-12-11T00:00:00Z"}"#;
     const OFFSET_USAGE_ROW: &str = r#"{"kind":"usage","at":"2026-12-10T23:30:00-01:00"}"#;
+    const BAD_USAGE_ROW: &str = r#"{"kind":"usage","at":"not-a-time"}"#;
     let task = AhubEvent {
         at: "2025-01-01T00:00:00Z",
         ..event_with_row(300, SHA_A, TASK_ROW)
@@ -243,7 +244,13 @@ pub fn ahub_digest_rows_keep_task_history_and_window_usage(factory: Factory) {
         task_id: None,
         ..event_with_row(303, SHA_A, OFFSET_USAGE_ROW)
     };
-    let events = [task, older_usage, recent_usage, offset_usage];
+    let bad_usage = AhubEvent {
+        at: "not-a-time",
+        kind: "usage",
+        task_id: None,
+        ..event_with_row(304, SHA_B, BAD_USAGE_ROW)
+    };
+    let events = [task, older_usage, recent_usage, offset_usage, bad_usage];
     storage
         .ingest_ahub(
             &AhubIngest {
@@ -257,11 +264,13 @@ pub fn ahub_digest_rows_keep_task_history_and_window_usage(factory: Factory) {
         )
         .unwrap();
 
-    let rows = storage.ahub_digest_rows("2026-12-11T00:00:00Z").unwrap();
-    assert_eq!(rows.len(), 3);
+    let rows = storage.ahub_digest_rows().unwrap();
+    assert_eq!(rows.len(), 5);
     assert_eq!(rows[0].kind, "task");
     assert_eq!(rows[0].row, TASK_ROW);
     assert_eq!(rows[1].kind, "usage");
-    assert_eq!(rows[1].row, NEW_USAGE_ROW);
-    assert_eq!(rows[2].row, OFFSET_USAGE_ROW);
+    assert_eq!(rows[1].row, OLD_USAGE_ROW);
+    assert_eq!(rows[2].row, NEW_USAGE_ROW);
+    assert_eq!(rows[3].row, OFFSET_USAGE_ROW);
+    assert_eq!(rows[4].row, BAD_USAGE_ROW);
 }

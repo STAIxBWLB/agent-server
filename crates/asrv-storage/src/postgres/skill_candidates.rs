@@ -300,6 +300,30 @@ pub(super) fn list(db: &mut impl GenericClient, limit: u32) -> Result<Vec<SkillC
         .collect()
 }
 
+pub(super) fn list_for_group(
+    db: &mut impl GenericClient,
+    group_sha256: &str,
+    after_id: Option<&str>,
+) -> Result<Vec<SkillCandidate>> {
+    let ids = db
+        .query(
+            "SELECT candidate_id FROM skill_candidates
+             WHERE group_sha256=$1 AND ($2::text IS NULL OR candidate_id>$2)
+             ORDER BY candidate_id LIMIT $3",
+            &[
+                &group_sha256,
+                &after_id,
+                &i64::from(crate::MAX_SKILL_CANDIDATE_PAGE),
+            ],
+        )?
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>();
+    ids.iter()
+        .map(|id| load_candidate(db, id)?.ok_or_else(|| invalid().into()))
+        .collect()
+}
+
 pub(super) fn decide(
     tx: &mut Transaction<'_>,
     id: &str,

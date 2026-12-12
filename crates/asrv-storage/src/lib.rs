@@ -67,8 +67,8 @@ pub use ops::{
 pub use postgres::{PostgresStorageBackend, StorageError};
 pub use proposals::*;
 pub use skill_candidates::{
-    MAX_SKILL_CANDIDATE_SOURCES, NewSkillCandidate, NewSkillCandidateJob, SKILL_MINER,
-    SkillCandidate, SkillCandidateJob, SkillCandidateKind, SkillCandidateProducer,
+    MAX_SKILL_CANDIDATE_PAGE, MAX_SKILL_CANDIDATE_SOURCES, NewSkillCandidate, NewSkillCandidateJob,
+    SKILL_MINER, SkillCandidate, SkillCandidateJob, SkillCandidateKind, SkillCandidateProducer,
     SkillCandidateSource, SkillCandidateSourceKind, SkillCandidateStatus,
     skill_candidate_group_sha256, skill_candidate_supports_rule,
 };
@@ -317,6 +317,11 @@ pub trait StorageBackend: Send + Sync {
         now: i64,
     ) -> Result<JobFinish>;
     fn list_skill_candidates(&self, limit: u32) -> Result<Vec<SkillCandidate>>;
+    fn list_skill_candidates_for_group(
+        &self,
+        group_sha256: &str,
+        after_id: Option<&str>,
+    ) -> Result<Vec<SkillCandidate>>;
     fn decide_skill_candidate(
         &self,
         id: &str,
@@ -451,8 +456,8 @@ pub trait StorageBackend: Send + Sync {
     fn ingest_ahub(&self, batch: &AhubIngest<'_>, now: i64) -> Result<IngestReport>;
     /// The upstream cursor last stored for `(machine_id, source)`.
     fn ahub_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>>;
-    /// Read task history and usage rows in the RFC3339 lower-bound window for the digest.
-    fn ahub_digest_rows(&self, since: &str) -> Result<Vec<AhubDigestRow>>;
+    /// Read task history and usage rows for digest-side timestamp filtering.
+    fn ahub_digest_rows(&self) -> Result<Vec<AhubDigestRow>>;
 
     /// Store content-free adec shadow rows and, when given, move the upstream cursor in
     /// the same write. Fails with `AdecConflict` on changed content or a moved cursor.

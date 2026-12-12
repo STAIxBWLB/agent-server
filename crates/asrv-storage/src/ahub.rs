@@ -21,8 +21,8 @@ pub struct AhubEvent<'a> {
     pub row: &'a str,
 }
 
-/// Stored ahub rows used by the deterministic digest. Task history is retained so the
-/// current task state can be reconstructed; usage rows are limited to the requested window.
+/// Stored task and usage rows used by the deterministic digest. Task history is retained so
+/// the current task state can be reconstructed; the server parses timestamps for windowing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AhubDigestRow {
     pub project_id: String,

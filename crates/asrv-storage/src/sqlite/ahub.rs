@@ -127,14 +127,14 @@ pub(super) fn cursor(db: &Connection, machine_id: &str, source: &str) -> Result<
         .optional()?)
 }
 
-pub(super) fn digest_rows(db: &Connection, since: &str) -> Result<Vec<AhubDigestRow>> {
+pub(super) fn digest_rows(db: &Connection) -> Result<Vec<AhubDigestRow>> {
     let mut statement = db.prepare(
         "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,row
          FROM ahub_events
-         WHERE kind='task' OR (kind='usage' AND julianday(at) >= julianday(?1))
+         WHERE kind IN ('task','usage')
          ORDER BY project_id,epoch,byte_offset",
     )?;
-    let rows = statement.query_map([since], |row| {
+    let rows = statement.query_map([], |row| {
         Ok(AhubDigestRow {
             project_id: row.get(0)?,
             machine_id: row.get(1)?,
