@@ -249,7 +249,7 @@ pub(super) fn finish(
         }
     }
     tx.execute(
-        "UPDATE jobs SET state='completed',leased_until=NULL,error_class=NULL,enrichment_error_class=NULL WHERE id=$1",
+        "UPDATE jobs SET state='completed',leased_until=NULL,error_class=NULL WHERE id=$1",
         &[&lease.id],
     )?;
     Ok(JobFinish::Completed)
