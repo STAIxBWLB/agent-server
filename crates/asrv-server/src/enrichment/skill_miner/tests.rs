@@ -10,7 +10,7 @@ use asrv_storage::{
     EmbeddingStage, IndexItem, ItemKey, ItemScope, LineageScope, SkillMiningArevResolution,
     SkillMiningArevReview, SkillMiningInputs, SqliteStorageBackend, StorageBackend,
 };
-use axum::{Json, Router, extract::State, routing::post};
+use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -220,10 +220,11 @@ fn vector_episode(
     namespace: &str,
 ) -> VectorEpisode {
     let reference = format!("mem:{id}");
+    let episode_id = format!("{project}:{id}");
     VectorEpisode {
         episode: SkillMiningEpisode {
             reference: reference.clone(),
-            episode_id: format!("{project}:{id}"),
+            episode_id: episode_id.clone(),
             project: project.into(),
             content_sha256: "a".repeat(64),
             at: format!("2026-12-{:02}T00:00:00.000Z", time + 1),
@@ -237,9 +238,17 @@ fn vector_episode(
         },
         at_nanos: time,
         sort_ref: reference,
+        sort_episode_id: episode_id,
         namespace_id: namespace.into(),
         vector: vec![1.0, 0.0],
     }
+}
+
+fn set_episode_order(candidate: &mut VectorEpisode, reference: &str, episode_id: &str) {
+    candidate.episode.reference = reference.into();
+    candidate.sort_ref = reference.into();
+    candidate.episode.episode_id = episode_id.into();
+    candidate.sort_episode_id = episode_id.into();
 }
 
 fn project_group(project: &str) -> BTreeSet<LineageScope> {
@@ -312,6 +321,31 @@ fn clustering_enforces_support_and_is_repeatable() {
 }
 
 #[test]
+fn equal_time_episodes_sort_by_citation_ref_then_episode_id() {
+    let group = project_group("project");
+    let mut review_z = vector_episode("project", "one", 1, Some("task-a"), None, "ns");
+    set_episode_order(&mut review_z, "review:z", "a-project:item");
+    let mut shared_z = vector_episode("project", "two", 1, Some("task-b"), None, "ns");
+    set_episode_order(&mut shared_z, "review:shared", "project:z");
+    let mut mem_a = vector_episode("project", "three", 1, Some("task-a"), None, "ns");
+    set_episode_order(&mut mem_a, "mem:a", "z-project:item");
+    let mut shared_a = vector_episode("project", "four", 1, Some("task-b"), None, "ns");
+    set_episode_order(&mut shared_a, "review:shared", "project:a");
+
+    let (clusters, _) = cluster_group(&group, vec![review_z, shared_z, mem_a, shared_a], 0.90);
+    assert_eq!(clusters.len(), 1);
+    assert_eq!(clusters[0].seed_ref, "mem:a");
+    assert_eq!(
+        clusters[0]
+            .episodes
+            .iter()
+            .map(|episode| episode.episode_id.as_str())
+            .collect::<Vec<_>>(),
+        ["z-project:item", "project:a", "project:z", "a-project:item"]
+    );
+}
+
+#[test]
 fn projects_from_separate_groups_never_share_support() {
     let groups = [project_group("alpha"), project_group("beta")];
     let candidates = vec![
@@ -367,6 +401,28 @@ async fn fake_embedding_server_with_model(
     let app = Router::new()
         .route("/v1/embeddings", post(embed))
         .with_state((Arc::clone(&bodies), response_model.to_owned()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (endpoint, bodies, server)
+}
+
+async fn fake_rejecting_embedding_server()
+-> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
+    async fn reject(
+        State(bodies): State<Arc<Mutex<Vec<Value>>>>,
+        Json(body): Json<Value>,
+    ) -> StatusCode {
+        bodies.lock().unwrap().push(body);
+        StatusCode::BAD_REQUEST
+    }
+
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/v1/embeddings", post(reject))
+        .with_state(Arc::clone(&bodies));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -488,6 +544,40 @@ fn seed_storage(storage: &dyn StorageBackend, on_prem: bool) {
         .unwrap();
 }
 
+fn ingest_duplicate_arev_descriptor(storage: &dyn StorageBackend) {
+    let record = record_row(
+        "packet-2",
+        Some(43),
+        "2026-12-04T00:00:00.000Z",
+        "issue:repeat",
+        "privacy",
+        "fixed",
+        "src/repeat.rs",
+    );
+    storage
+        .ingest_arev(
+            &ArevIngest {
+                machine_id: "fixture",
+                project_id: "project",
+                source: "arev:project",
+                reviews: &[ArevReview {
+                    packet_id: "packet-2",
+                    head_sha: "2222222222222222222222222222222222222222",
+                    record_id: "record-2",
+                    pr: Some(43),
+                    verdict: "changes_requested",
+                    at: "2026-12-04T00:00:00.000Z",
+                    content_sha256: &"e".repeat(64),
+                    row: &record,
+                }],
+                resolutions: &[],
+                cursor: None,
+            },
+            102,
+        )
+        .unwrap();
+}
+
 #[tokio::test]
 async fn onprem_embedding_uses_only_descriptor_and_reuses_cached_vector() {
     let dir = TempDir::new().unwrap();
@@ -546,6 +636,54 @@ async fn upstream_model_mismatch_is_rejected_before_descriptor_cache_write() {
             .unwrap()
             .is_empty()
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn duplicate_descriptors_are_embedded_once_and_shared_by_episodes() {
+    let dir = TempDir::new().unwrap();
+    let (endpoint, bodies, server) = fake_embedding_server().await;
+    write_config(&dir, &endpoint, true);
+    let storage: Arc<dyn StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    seed_storage(storage.as_ref(), true);
+    ingest_duplicate_arev_descriptor(storage.as_ref());
+
+    let result = mine_skill_clusters(Arc::clone(&storage), dir.path().to_owned())
+        .await
+        .unwrap();
+    assert_eq!(result.counts.arev_selected, 2);
+    assert_eq!(bodies.lock().unwrap().len(), 1);
+    assert_eq!(
+        bodies.lock().unwrap()[0]["input"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(result.clusters.len(), 1);
+    assert_eq!(result.clusters[0].support.prs, 2);
+
+    mine_skill_clusters(Arc::clone(&storage), dir.path().to_owned())
+        .await
+        .unwrap();
+    assert_eq!(bodies.lock().unwrap().len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn rejected_descriptors_are_counted_without_aborting_amem_mining() {
+    let dir = TempDir::new().unwrap();
+    let (endpoint, bodies, server) = fake_rejecting_embedding_server().await;
+    write_config(&dir, &endpoint, true);
+    let storage: Arc<dyn StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    seed_storage(storage.as_ref(), true);
+
+    let result = mine_skill_clusters(Arc::clone(&storage), dir.path().to_owned())
+        .await
+        .unwrap();
+    assert_eq!(result.counts.arev_selected, 1);
+    assert_eq!(result.counts.arev_embedding_failed, 1);
+    assert!(result.clusters.is_empty());
+    assert_eq!(bodies.lock().unwrap().len(), 1);
     server.abort();
 }
 

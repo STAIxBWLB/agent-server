@@ -94,6 +94,7 @@ struct VectorEpisode {
     episode: SkillMiningEpisode,
     at_nanos: i128,
     sort_ref: String,
+    sort_episode_id: String,
     namespace_id: String,
     vector: Vec<f32>,
 }
@@ -251,14 +252,19 @@ pub(crate) async fn mine_skill_clusters(
             descriptor_vectors.insert(vector.descriptor_sha256, vector.vector);
         }
 
-        let missing = selected
-            .iter()
-            .filter(|finding| !descriptor_vectors.contains_key(&finding.descriptor_sha256))
-            .collect::<Vec<_>>();
+        let mut missing = BTreeMap::<String, (&SelectedFinding, u64)>::new();
+        for finding in &selected {
+            if !descriptor_vectors.contains_key(&finding.descriptor_sha256) {
+                let entry = missing
+                    .entry(finding.descriptor_sha256.clone())
+                    .or_insert((finding, 0));
+                entry.1 += 1;
+            }
+        }
         if !missing.is_empty() {
             let embedding_inputs = missing
                 .iter()
-                .map(|finding| EmbeddingInput {
+                .map(|(_, (finding, _))| EmbeddingInput {
                     text: &finding.descriptor,
                     privacy_tier: PrivacyTier::Private,
                 })
@@ -268,25 +274,32 @@ pub(crate) async fn mine_skill_clusters(
                     .await
                     .map_err(|_| SkillMiningError::Provider)?
                     .map_err(|_| SkillMiningError::Provider)?;
-            if !upstream_model_matches(
-                stage.upstream_model.as_deref(),
-                outcome.upstream_model.as_deref(),
-            ) {
+            let has_vectors = outcome
+                .items
+                .iter()
+                .any(|item| matches!(item, EmbedItem::Written(_)));
+            if has_vectors
+                && !upstream_model_matches(
+                    stage.upstream_model.as_deref(),
+                    outcome.upstream_model.as_deref(),
+                )
+            {
                 return Err(SkillMiningError::Provider);
             }
             let mut new_vectors = Vec::new();
-            for (finding, item) in missing.into_iter().zip(outcome.items) {
+            for ((descriptor_sha256, (_, occurrences)), item) in
+                missing.into_iter().zip(outcome.items)
+            {
                 match item {
                     EmbedItem::Written(vector) => {
-                        descriptor_vectors
-                            .insert(finding.descriptor_sha256.clone(), vector.clone());
+                        descriptor_vectors.insert(descriptor_sha256.clone(), vector.clone());
                         new_vectors.push(ArevDescriptorVector {
-                            descriptor_sha256: finding.descriptor_sha256.clone(),
+                            descriptor_sha256,
                             vector,
                         });
                     }
-                    EmbedItem::SkippedOffPrem => counts.arev_skipped_off_prem += 1,
-                    EmbedItem::Failed(_) => counts.arev_embedding_failed += 1,
+                    EmbedItem::SkippedOffPrem => counts.arev_skipped_off_prem += occurrences,
+                    EmbedItem::Failed(_) => counts.arev_embedding_failed += occurrences,
                 }
             }
             if !new_vectors.is_empty() {
@@ -322,7 +335,8 @@ pub(crate) async fn mine_skill_clusters(
         };
         let episode = episode_from_amem(amem);
         amem_candidates.push(VectorEpisode {
-            sort_ref: episode.episode_id.clone(),
+            sort_ref: episode.reference.clone(),
+            sort_episode_id: episode.episode_id.clone(),
             episode,
             at_nanos,
             namespace_id: namespace_id.clone(),
@@ -337,7 +351,8 @@ pub(crate) async fn mine_skill_clusters(
             };
             let episode = episode_from_arev(finding);
             arev_candidates.push(VectorEpisode {
-                sort_ref: episode.episode_id.clone(),
+                sort_ref: episode.reference.clone(),
+                sort_episode_id: episode.episode_id.clone(),
                 episode,
                 at_nanos: finding.at_nanos,
                 namespace_id: namespace_id.clone(),
@@ -624,6 +639,7 @@ fn clone_vector_episode(candidate: &VectorEpisode) -> VectorEpisode {
         episode: clone_episode(&candidate.episode),
         at_nanos: candidate.at_nanos,
         sort_ref: candidate.sort_ref.clone(),
+        sort_episode_id: candidate.sort_episode_id.clone(),
         namespace_id: candidate.namespace_id.clone(),
         vector: candidate.vector.clone(),
     }
@@ -662,7 +678,11 @@ fn cluster_group(
     threshold: f64,
 ) -> (Vec<SkillCluster>, usize) {
     candidates.sort_by(|left, right| {
-        (left.at_nanos, &left.sort_ref).cmp(&(right.at_nanos, &right.sort_ref))
+        (left.at_nanos, &left.sort_ref, &left.sort_episode_id).cmp(&(
+            right.at_nanos,
+            &right.sort_ref,
+            &right.sort_episode_id,
+        ))
     });
     let mut clusters = Vec::<Vec<VectorEpisode>>::new();
     for candidate in candidates {
