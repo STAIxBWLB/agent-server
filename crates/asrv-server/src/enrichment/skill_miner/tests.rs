@@ -12,6 +12,7 @@ use asrv_storage::{
 };
 use axum::{Json, Router, extract::State, routing::post};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
@@ -324,15 +325,38 @@ fn projects_from_separate_groups_never_share_support() {
     assert_eq!(unsupported, 2);
 }
 
+#[test]
+fn descriptor_model_fence_requires_a_nonempty_matching_pin() {
+    assert!(require_upstream_model_pin(Some("fixture-embed")).is_ok());
+    assert!(require_upstream_model_pin(None).is_err());
+    assert!(require_upstream_model_pin(Some("  ")).is_err());
+    assert!(upstream_model_matches(
+        Some("fixture-embed"),
+        Some("fixture-embed")
+    ));
+    assert!(!upstream_model_matches(None, Some("fixture-embed")));
+    assert!(!upstream_model_matches(Some("fixture-embed"), None));
+    assert!(!upstream_model_matches(
+        Some("fixture-embed"),
+        Some("resolved-other")
+    ));
+}
+
 async fn fake_embedding_server() -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
+    fake_embedding_server_with_model("fixture-embed").await
+}
+
+async fn fake_embedding_server_with_model(
+    response_model: &str,
+) -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
     async fn embed(
-        State(bodies): State<Arc<Mutex<Vec<Value>>>>,
+        State((bodies, model)): State<(Arc<Mutex<Vec<Value>>>, String)>,
         Json(body): Json<Value>,
     ) -> Json<Value> {
         let input = body["input"].as_array().cloned().unwrap_or_default();
         bodies.lock().unwrap().push(body);
         Json(json!({
-            "model":"fixture-embed",
+            "model":model,
             "data":input.iter().enumerate().map(|(index, _)| json!({
                 "index":index,"embedding":[1.0,0.0]
             })).collect::<Vec<_>>()
@@ -342,7 +366,7 @@ async fn fake_embedding_server() -> (String, Arc<Mutex<Vec<Value>>>, tokio::task
     let bodies = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
         .route("/v1/embeddings", post(embed))
-        .with_state(Arc::clone(&bodies));
+        .with_state((Arc::clone(&bodies), response_model.to_owned()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -493,6 +517,35 @@ async fn onprem_embedding_uses_only_descriptor_and_reuses_cached_vector() {
         .await
         .unwrap();
     assert_eq!(bodies.lock().unwrap().len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn upstream_model_mismatch_is_rejected_before_descriptor_cache_write() {
+    let dir = TempDir::new().unwrap();
+    let (endpoint, bodies, server) = fake_embedding_server_with_model("resolved-other").await;
+    write_config(&dir, &endpoint, true);
+    let storage: Arc<dyn StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    seed_storage(storage.as_ref(), true);
+
+    let result = mine_skill_clusters(Arc::clone(&storage), dir.path().to_owned()).await;
+    assert!(matches!(result, Err(SkillMiningError::Provider)));
+    assert_eq!(bodies.lock().unwrap().len(), 1);
+
+    let descriptor = "privacy: issue repeat (src/repeat.rs)";
+    let hash = format!("{:x}", Sha256::digest(descriptor.as_bytes()));
+    let namespace = EmbeddingNamespace {
+        model: "fixture-embed",
+        version: "1",
+        dimensions: 2,
+    };
+    assert!(
+        storage
+            .arev_descriptor_vectors(&namespace, &[hash])
+            .unwrap()
+            .is_empty()
+    );
     server.abort();
 }
 

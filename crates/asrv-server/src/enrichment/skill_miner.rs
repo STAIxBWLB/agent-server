@@ -224,6 +224,9 @@ pub(crate) async fn mine_skill_clusters(
 
     let mut descriptor_vectors = BTreeMap::<String, Vec<f32>>::new();
     if provider.on_prem() {
+        if !selected.is_empty() {
+            require_upstream_model_pin(stage.upstream_model.as_deref())?;
+        }
         let hashes = selected
             .iter()
             .map(|finding| finding.descriptor_sha256.clone())
@@ -265,6 +268,12 @@ pub(crate) async fn mine_skill_clusters(
                     .await
                     .map_err(|_| SkillMiningError::Provider)?
                     .map_err(|_| SkillMiningError::Provider)?;
+            if !upstream_model_matches(
+                stage.upstream_model.as_deref(),
+                outcome.upstream_model.as_deref(),
+            ) {
+                return Err(SkillMiningError::Provider);
+            }
             let mut new_vectors = Vec::new();
             for (finding, item) in missing.into_iter().zip(outcome.items) {
                 match item {
@@ -377,6 +386,18 @@ fn load_threshold(data_dir: &Path) -> Result<f64, SkillMiningError> {
         return Err(SkillMiningError::Config);
     }
     Ok(threshold)
+}
+
+fn upstream_model_matches(expected: Option<&str>, actual: Option<&str>) -> bool {
+    matches!((expected, actual), (Some(expected), Some(actual)) if !expected.trim().is_empty() && expected == actual)
+}
+
+fn require_upstream_model_pin(model: Option<&str>) -> Result<(), SkillMiningError> {
+    if model.is_some_and(|model| !model.trim().is_empty()) {
+        Ok(())
+    } else {
+        Err(SkillMiningError::Provider)
+    }
 }
 
 fn select_arev_findings(
