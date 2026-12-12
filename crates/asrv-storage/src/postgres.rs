@@ -52,6 +52,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         created_at BIGINT NOT NULL
     );",
     include_str!("postgres/ahub.sql"),
+    include_str!("postgres/amem_kind_task.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -514,13 +515,13 @@ impl StorageBackend for PostgresStorageBackend {
         self.write(|tx| maintenance::reconcile(tx, manifest))
     }
 
-    fn ingest_amem_with_times(
+    fn ingest_amem_notes(
         &self,
         items: &[IndexItem<'_>],
-        authored: &[&str],
+        notes: &[crate::AmemNote<'_>],
         now: i64,
     ) -> Result<IngestReport> {
-        self.write(|tx| ingest::amem(tx, items, authored, now))
+        self.write(|tx| ingest::amem(tx, items, notes, now))
     }
 
     fn scan_amem_hygiene(&self, recipe: &str, after: i64, now: i64) -> Result<HygieneScan> {

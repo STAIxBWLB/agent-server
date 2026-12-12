@@ -4,10 +4,11 @@
 pub(super) const ITEM_IDS: &str = "
 WITH indexed_items AS (
     SELECT id AS old_id, 'amem' AS kind, project_id AS scope_id, entry_id AS item_id,
-           machine_id, session_id, authored_at, content_sha256, privacy_tier, inserted_at_seq, -id AS fts_id
+           machine_id, session_id, authored_at, content_sha256, privacy_tier, inserted_at_seq, -id AS fts_id,
+           kind AS note_kind, task AS note_task
     FROM amem_entries
     UNION ALL
-    SELECT id,'vmem',vault_id,stem,machine_id,NULL,NULL,content_sha256,privacy_tier,0,id FROM vmem_notes
+    SELECT id,'vmem',vault_id,stem,machine_id,NULL,NULL,content_sha256,privacy_tier,0,id,NULL,NULL FROM vmem_notes
 ), item_ids AS (
     SELECT row_number() OVER (ORDER BY kind,old_id) AS id, * FROM indexed_items
 ), dropped_stages AS (
@@ -17,6 +18,20 @@ WITH indexed_items AS (
 ";
 
 use crate::migrate::Table;
+
+/// Schemas before 24 have no amem `kind` and `task` columns.
+pub(super) fn item_ids(schema: u32) -> std::borrow::Cow<'static, str> {
+    if schema >= 24 {
+        ITEM_IDS.into()
+    } else {
+        ITEM_IDS
+            .replace(
+                "kind AS note_kind, task AS note_task",
+                "NULL AS note_kind, NULL AS note_task",
+            )
+            .into()
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Projection {
@@ -47,9 +62,9 @@ pub(crate) const PROJECTIONS: &[Projection] = &[
     table!("machines","machine_id,last_seen_at","SELECT machine_id,last_seen_at FROM machines"),
     table!("cursors","machine_id,stream,scope_id,position","SELECT machine_id,stream,scope_id,position FROM cursors"),
     table!("fingerprints","machine_id,scope_id,digest","SELECT machine_id,vault_id,fingerprint FROM vmem_bundle_fingerprints"),
-    table!("items","id,kind,scope_id,item_id,machine_id,session_id,authored_at,content_sha256,privacy_tier,inserted_at_seq,body",
+    table!("items","id,kind,scope_id,item_id,machine_id,session_id,authored_at,content_sha256,privacy_tier,inserted_at_seq,note_kind,note_task,body",
         "SELECT i.id,i.kind,i.scope_id,i.item_id,i.machine_id,i.session_id,i.authored_at,i.content_sha256,i.privacy_tier,
-                i.inserted_at_seq,CAST(f.body AS BLOB)
+                i.inserted_at_seq,i.note_kind,i.note_task,CAST(f.body AS BLOB)
          FROM item_ids i LEFT JOIN fts_items f ON f.rowid=i.fts_id",identity),
     table!("jobs","id,dedupe_key,kind,state,available_at,leased_until,attempts,max_attempts,error_class",
         "SELECT j.id,j.dedupe_key,j.kind,j.state,j.available_at,j.leased_until,j.attempts,j.max_attempts,

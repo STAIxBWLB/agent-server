@@ -80,9 +80,20 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
         })
         .unwrap();
     storage
-        .ingest_amem_with_times(
+        .ingest_amem_notes(
             &[item(&a, "fixture evidence"), item(&b, "fixture evidence")],
-            &["2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"],
+            &[
+                crate::AmemNote {
+                    authored_at: "2026-01-01T00:00:00Z",
+                    kind: Some("fail"),
+                    task: Some("task-1"),
+                },
+                crate::AmemNote {
+                    authored_at: "2026-01-02T00:00:00Z",
+                    kind: Some("decision"),
+                    task: None,
+                },
+            ],
             102,
         )
         .unwrap();
@@ -395,6 +406,25 @@ fn copies_canonical_rows_and_matches_read_apis() {
         assert!(table.rows > 0, "expected fixture rows for {}", table.table);
     }
 
+    let mut client = ::postgres::Client::connect(&url, ::postgres::NoTls).unwrap();
+    let notes: Vec<(Option<String>, Option<String>)> = client
+        .query(
+            &format!(
+                "SELECT note_kind,note_task FROM \"{schema}\".items WHERE kind='amem' ORDER BY item_id"
+            ),
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            (Some("fail".into()), Some("task-1".into())),
+            (Some("decision".into()), None)
+        ]
+    );
     let postgres = PostgresStorageBackend::connect(&url, &schema).unwrap();
     assert!(sqlite.room_store_marked().unwrap());
     assert!(postgres.room_store_marked().unwrap());

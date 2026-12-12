@@ -52,15 +52,13 @@ impl Import<'_, '_> {
         }
         if name == "items" {
             cols.push_str(",document,cjk_document,cjk_text,cjk_exact");
-            args.extend(
-                [
-                    "to_tsvector('simple',$12)",
-                    "strip(to_tsvector('simple',$13))",
-                    "$14",
-                    "$15",
-                ]
-                .map(str::to_owned),
-            );
+            // The body is the last projected column; the derived columns follow it.
+            args.extend([
+                format!("to_tsvector('simple',${})", fields + 1),
+                format!("strip(to_tsvector('simple',${}))", fields + 2),
+                format!("${}", fields + 3),
+                format!("${}", fields + 4),
+            ]);
         }
         let clause = if table.identity {
             " OVERRIDING SYSTEM VALUE"

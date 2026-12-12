@@ -190,7 +190,11 @@ impl Snapshot<'_> {
         let name = projection.table.name;
         let mut statement = self
             .transaction
-            .prepare(&format!("{} {}", tables::ITEM_IDS, projection.query))
+            .prepare(&format!(
+                "{} {}",
+                tables::item_ids(self.schema),
+                projection.query
+            ))
             .map_err(|_| MigrationError::Copy(name))?;
         let fields = statement.column_count();
         let mut rows = statement

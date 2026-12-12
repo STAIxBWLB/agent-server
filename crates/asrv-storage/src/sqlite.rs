@@ -102,6 +102,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     ares::TAKEOVER_SCHEMA,
     ROOM_STORE_MARKER_SCHEMA,
     ahub::SCHEMA,
+    hygiene::KIND_TASK_SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -377,13 +378,13 @@ impl StorageBackend for SqliteStorageBackend {
         index_maintenance::reconcile(&mut db, manifest)
     }
 
-    fn ingest_amem_with_times(
+    fn ingest_amem_notes(
         &self,
         items: &[IndexItem<'_>],
-        authored: &[&str],
+        notes: &[crate::AmemNote<'_>],
         now: i64,
     ) -> Result<IngestReport> {
-        ingest::ingest_amem(&mut *self.lock()?, items, authored, now)
+        ingest::ingest_amem(&mut *self.lock()?, items, notes, now)
     }
 
     fn scan_amem_hygiene(&self, recipe: &str, after: i64, now: i64) -> Result<crate::HygieneScan> {

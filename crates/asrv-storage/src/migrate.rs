@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{postgres::import, sqlite::export};
 
-pub(crate) const SQLITE_SCHEMA: u32 = 23;
+pub(crate) const SQLITE_SCHEMA: u32 = 24;
 const TARGET_SCHEMA: &str = "asrv";
 const SECRET_LIMIT: u64 = 4096;
 
