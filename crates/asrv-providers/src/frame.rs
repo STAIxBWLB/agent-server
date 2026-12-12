@@ -1,12 +1,11 @@
 //! Framing for note and transcript text.
 
-use crate::{LlmInput, ProviderError};
+use crate::{LlmInput, MAX_LLM_INPUT_TEXT_BYTES, ProviderError};
 use serde::Serialize;
 
 const OPEN: &str = "<asrv-untrusted-data>";
 const CLOSE: &str = "</asrv-untrusted-data>";
-pub(crate) const MAX_ITEMS: usize = 128;
-const MAX_TEXT_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_ITEMS: usize = crate::MAX_LLM_INPUT_ITEMS;
 
 #[derive(Serialize)]
 struct Data<'a> {
@@ -18,7 +17,7 @@ pub(crate) fn frame_items(input: &[&LlmInput<'_>]) -> Result<String, ProviderErr
     if input.is_empty() || input.len() > MAX_ITEMS {
         return Err(ProviderError::InvalidInput);
     }
-    let mut remaining = MAX_TEXT_BYTES;
+    let mut remaining = MAX_LLM_INPUT_TEXT_BYTES;
     let mut ids = std::collections::HashSet::new();
     let mut data = Vec::with_capacity(input.len());
     for item in input {

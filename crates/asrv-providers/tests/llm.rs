@@ -453,6 +453,11 @@ fn structured_prompt_names_every_artifact_field() {
             &["assertion"],
             &["subject", "relation", "value", "validFrom", "evidenceQuote"],
         ),
+        (
+            LlmTaskClass::SkillMiner,
+            &["skill", "rule"],
+            &["text", "observedDate", "recheckCondition"],
+        ),
     ];
     for (task, kinds, fields) in table {
         let prompt = structured_prompt(*task);
@@ -475,4 +480,8 @@ fn structured_prompt_names_every_artifact_field() {
         }
     }
     assert!(structured_prompt(LlmTaskClass::VmemEnrich).contains("infer_link with target"));
+    assert!(
+        structured_prompt(LlmTaskClass::SkillMiner)
+            .contains("at least three and at most sixteen exact input IDs")
+    );
 }

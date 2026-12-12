@@ -246,7 +246,7 @@ mod tests {
                     .is_none()
             );
             let lease = storage
-                .lease_enrichment_job(time, Duration::from_secs(60), true, true, true)
+                .lease_enrichment_job(time, Duration::from_secs(60), true, true, true, false)
                 .unwrap()
                 .unwrap();
             assert_eq!(

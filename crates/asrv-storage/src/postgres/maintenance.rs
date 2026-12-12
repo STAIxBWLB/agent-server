@@ -24,6 +24,11 @@ pub(super) fn delete(tx: &mut Transaction<'_>, request: &IndexDelete) -> Result<
         &[&kind,&request.scope,&request.item_id],
     )?;
     if request.target == ProposalTarget::Amem {
+        super::skill_candidates::purge_amem_sources(
+            tx,
+            &request.scope,
+            request.item_id.as_deref(),
+        )?;
         tx.execute(
             "DELETE FROM reconciliations WHERE project_id=$1",
             &[&request.scope],
@@ -90,6 +95,9 @@ pub(super) fn reconcile(tx: &mut Transaction<'_>, manifest: &AmemReconcile) -> R
         }
         remove(tx, row.get(0))?;
     }
+    for item in &manifest.screened_entry_ids {
+        super::skill_candidates::purge_amem_sources(tx, &manifest.project_id, Some(item))?;
+    }
     tx.execute(
         "UPDATE reconciliations SET finished=true WHERE machine_id=$1 AND project_id=$2",
         &[&manifest.machine_id, &manifest.project_id],
@@ -126,6 +134,9 @@ pub(super) fn rescreen(tx: &mut Transaction<'_>, policy: &ScreenPolicy) -> Resul
                 },
                 policy,
             ) {
+                if row.get::<_, &str>(1) == "amem" {
+                    super::skill_candidates::purge_amem_sources(tx, scope, Some(item))?;
+                }
                 remove(tx, after)?;
                 report.removed += 1;
                 report.drops.secret += drops.secret;

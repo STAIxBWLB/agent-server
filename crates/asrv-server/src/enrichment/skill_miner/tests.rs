@@ -244,6 +244,40 @@ fn vector_episode(
     }
 }
 
+fn review_vector_episode(
+    packet: &str,
+    finding_id: &str,
+    pr: u64,
+    time: i128,
+    vector: Vec<f32>,
+) -> VectorEpisode {
+    let project = "project";
+    let reference = format!("review:{packet}");
+    let episode_id = format!("review:{project}:{pr}:{packet}:{finding_id}");
+    VectorEpisode {
+        episode: SkillMiningEpisode {
+            reference: reference.clone(),
+            episode_id: episode_id.clone(),
+            project: project.into(),
+            content_sha256: "a".repeat(64),
+            at: format!("2026-12-{:02}T00:00:00.000Z", time + 1),
+            task: None,
+            pr: Some(pr),
+            privacy_tier: PrivacyTier::Private,
+            text: format!("compliance: {} (src/file.rs)", finding_id.replace(':', " ")),
+            source: SkillMiningSource::Arev {
+                packet_id: packet.into(),
+                finding_id: finding_id.into(),
+            },
+        },
+        at_nanos: time,
+        sort_ref: reference,
+        sort_episode_id: episode_id,
+        namespace_id: "ns".into(),
+        vector,
+    }
+}
+
 fn set_episode_order(candidate: &mut VectorEpisode, reference: &str, episode_id: &str) {
     candidate.episode.reference = reference.into();
     candidate.sort_ref = reference.into();
@@ -321,6 +355,36 @@ fn clustering_enforces_support_and_is_repeatable() {
 }
 
 #[test]
+fn same_review_packet_can_seed_distinct_supported_clusters() {
+    let group = project_group("project");
+    let (clusters, unsupported) = cluster_group(
+        &group,
+        vec![
+            review_vector_episode("shared-packet", "bugs:first", 7, 1, vec![1.0, 0.0]),
+            review_vector_episode("packet-a", "bugs:first", 8, 2, vec![1.0, 0.0]),
+            review_vector_episode("packet-b", "bugs:first", 9, 3, vec![1.0, 0.0]),
+            review_vector_episode("shared-packet", "bugs:second", 7, 4, vec![0.0, 1.0]),
+            review_vector_episode("packet-c", "bugs:second", 10, 5, vec![0.0, 1.0]),
+            review_vector_episode("packet-d", "bugs:second", 11, 6, vec![0.0, 1.0]),
+        ],
+        0.90,
+    );
+
+    assert_eq!(unsupported, 0);
+    assert_eq!(clusters.len(), 2);
+    assert_eq!(
+        clusters
+            .iter()
+            .map(|cluster| cluster.seed_ref.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "review:project:7:shared-packet:bugs:first",
+            "review:project:7:shared-packet:bugs:second"
+        ]
+    );
+}
+
+#[test]
 fn equal_time_episodes_sort_by_citation_ref_then_episode_id() {
     let group = project_group("project");
     let mut review_z = vector_episode("project", "one", 1, Some("task-a"), None, "ns");
@@ -334,7 +398,7 @@ fn equal_time_episodes_sort_by_citation_ref_then_episode_id() {
 
     let (clusters, _) = cluster_group(&group, vec![review_z, shared_z, mem_a, shared_a], 0.90);
     assert_eq!(clusters.len(), 1);
-    assert_eq!(clusters[0].seed_ref, "mem:a");
+    assert_eq!(clusters[0].seed_ref, "z-project:item");
     assert_eq!(
         clusters[0]
             .episodes

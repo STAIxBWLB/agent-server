@@ -5,6 +5,7 @@ pub enum LlmTaskClass {
     DistillSession,
     AmemHygiene,
     VmemEnrich,
+    SkillMiner,
 }
 
 impl LlmTaskClass {
@@ -13,6 +14,7 @@ impl LlmTaskClass {
             "distill_session" => Some(Self::DistillSession),
             "amem_hygiene" => Some(Self::AmemHygiene),
             "vmem_enrich" => Some(Self::VmemEnrich),
+            "skill_miner" => Some(Self::SkillMiner),
             _ => None,
         }
     }
@@ -22,6 +24,7 @@ impl LlmTaskClass {
             Self::DistillSession => "distill_session",
             Self::AmemHygiene => "amem_hygiene",
             Self::VmemEnrich => "vmem_enrich",
+            Self::SkillMiner => "skill_miner",
         }
     }
 }

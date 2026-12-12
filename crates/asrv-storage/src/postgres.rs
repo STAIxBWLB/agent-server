@@ -27,6 +27,7 @@ mod lineage;
 mod maintenance;
 mod proposals;
 mod search;
+mod skill_candidates;
 mod skill_mining;
 mod usage;
 mod vault;
@@ -55,6 +56,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("postgres/ahub.sql"),
     include_str!("postgres/amem_kind_task.sql"),
     include_str!("postgres/arev_descriptor_vectors.sql"),
+    include_str!("postgres/llm_skill_miner.sql"),
+    include_str!("postgres/skill_candidates.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -371,7 +374,7 @@ impl StorageBackend for PostgresStorageBackend {
                JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='r'),0),
              count(*) FILTER(WHERE state='queued'),count(*) FILTER(WHERE state='leased'),
              count(*) FILTER(WHERE state='failed'),count(*) FILTER(WHERE state='dead_letter'),
-             count(*) FILTER(WHERE state='dead_letter' AND kind IN ('vmem_enrich','amem_hygiene','distill_session') AND attempts>=$2) FROM jobs",
+             count(*) FILTER(WHERE state='dead_letter' AND kind IN ('vmem_enrich','amem_hygiene','distill_session','skill_miner') AND attempts>=$2) FROM jobs",
              &[&self.schema, &i64::from(crate::MAX_TOTAL_ATTEMPTS)],
         )?;
         Ok(Stats {
@@ -543,6 +546,44 @@ impl StorageBackend for PostgresStorageBackend {
         self.write(|tx| enrichment::finish_hygiene(tx, lease, drafts, now))
     }
 
+    fn queue_skill_candidate_job(
+        &self,
+        job: &NewSkillCandidateJob,
+        now: i64,
+    ) -> Result<Option<i64>> {
+        self.write(|tx| skill_candidates::queue(tx, job, now))
+    }
+
+    fn skill_candidate_job_input(
+        &self,
+        lease: &JobLease,
+        now: i64,
+    ) -> Result<Option<SkillCandidateJob>> {
+        skill_candidates::input(&mut *self.client()?, lease, now)
+    }
+
+    fn finish_skill_candidate_job(
+        &self,
+        lease: &JobLease,
+        candidate: Option<&NewSkillCandidate>,
+        now: i64,
+    ) -> Result<JobFinish> {
+        self.write(|tx| skill_candidates::finish(tx, lease, candidate, now))
+    }
+
+    fn list_skill_candidates(&self, limit: u32) -> Result<Vec<SkillCandidate>> {
+        skill_candidates::list(&mut *self.client()?, limit)
+    }
+
+    fn decide_skill_candidate(
+        &self,
+        id: &str,
+        status: SkillCandidateStatus,
+        now: i64,
+    ) -> Result<Option<SkillCandidate>> {
+        self.write(|tx| skill_candidates::decide(tx, id, status, now))
+    }
+
     fn skill_mining_inputs(
         &self,
         projects: &[String],
@@ -706,6 +747,7 @@ impl StorageBackend for PostgresStorageBackend {
         allow_vmem: bool,
         allow_hygiene: bool,
         allow_distill: bool,
+        allow_skill_miner: bool,
     ) -> Result<Option<JobLease>> {
         jobs::lease(
             &mut *self.client()?,
@@ -714,6 +756,7 @@ impl StorageBackend for PostgresStorageBackend {
             allow_vmem,
             allow_hygiene,
             allow_distill,
+            allow_skill_miner,
         )
     }
 
@@ -925,7 +968,7 @@ mod tests {
             .batch_execute(include_str!("postgres/proposal_lifecycle.sql"))
             .unwrap();
         client.batch_execute(
-            "DROP TABLE capture_sources, distill_jobs;
+            "DROP TABLE skill_candidates, skill_candidate_jobs, capture_sources, distill_jobs;
              ALTER TABLE items DROP COLUMN cjk_document, DROP COLUMN cjk_text, DROP COLUMN cjk_exact;
              ALTER TABLE llm_usage DROP COLUMN recorded_at;
              UPDATE schema_version SET version=4",

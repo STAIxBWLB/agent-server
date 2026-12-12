@@ -32,6 +32,7 @@ pub struct LlmConfig {
     active_vmem_enrichment: Option<String>,
     active_amem_hygiene: Option<String>,
     active_distill_session: Option<String>,
+    active_skill_miner: Option<String>,
     batch_provider: Option<String>,
 }
 
@@ -61,6 +62,7 @@ impl LlmConfig {
                 &self.active_vmem_enrichment,
                 &self.active_amem_hygiene,
                 &self.active_distill_session,
+                &self.active_skill_miner,
             ]
             .into_iter()
             .flatten()
@@ -94,6 +96,10 @@ impl LlmConfig {
 
     pub fn distill_session(&self) -> Result<Option<LlmProviderPair>, ProviderError> {
         self.worker_pair(self.active_distill_session.as_deref())
+    }
+
+    pub fn skill_miner(&self) -> Result<Option<LlmProviderPair>, ProviderError> {
+        self.worker_pair(self.active_skill_miner.as_deref())
     }
 
     fn worker_pair(&self, name: Option<&str>) -> Result<Option<LlmProviderPair>, ProviderError> {
@@ -231,6 +237,16 @@ pub enum GeneratedArtifact {
         valid_from: Option<String>,
         evidence_quote: String,
     },
+    Skill {
+        text: String,
+        observed_date: String,
+        recheck_condition: String,
+    },
+    Rule {
+        text: String,
+        observed_date: String,
+        recheck_condition: String,
+    },
 }
 
 #[derive(Debug)]
@@ -285,9 +301,32 @@ impl GeneratedArtifact {
                     && valid_from.as_ref().is_none_or(|date| bounded(date, 32))
                     && bounded(evidence_quote, MAX_FIELD_BYTES)
             }
+            (
+                LlmTaskClass::SkillMiner,
+                Skill {
+                    text,
+                    observed_date,
+                    recheck_condition,
+                }
+                | Rule {
+                    text,
+                    observed_date,
+                    recheck_condition,
+                },
+            ) => {
+                bounded(text, MAX_FIELD_BYTES)
+                    && valid_observed_date(observed_date)
+                    && bounded(recheck_condition, 1024)
+            }
             _ => false,
         }
     }
+}
+
+fn valid_observed_date(value: &str) -> bool {
+    time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+        .ok()
+        .is_some_and(|format| time::Date::parse(value, &format).is_ok())
 }
 
 #[derive(Serialize)]
@@ -366,6 +405,8 @@ pub fn structured_prompt(task: LlmTaskClass) -> String {
                 "For note hygiene, compare both indexed notes, cite both exact input IDs and return at most one artifact. Use kind consolidate with text (the merged note) for redundant notes, kind supersedes with text (the evidence) where one state replaces another, or kind contradicts with text (the competing evidence, choosing no winner). Return an empty items array if none applies.",
             LlmTaskClass::VmemEnrich =>
                 "For vault enrichment, artifact must be kind summary with text (one to three sentences), kind infer_link with target (an existing note stem) and rationale, or kind assertion with subject, relation, value, optional validFrom, and evidenceQuote. For an assertion, subject must match ^s:[a-z0-9][a-z0-9-]{0,63}$ and relation must match ^[a-z0-9][a-z0-9-]{0,63}$. If supplied, validFrom must be a real calendar date at YYYY, YYYY-MM, or YYYY-MM-DD precision. Copy evidenceQuote literally so it occurs exactly once in the source, and use at most 2048 UTF-8 bytes for it and 1024 for value.",
+            LlmTaskClass::SkillMiner =>
+                "For one recurring failure cluster, return at most one artifact: kind skill with text for a reusable SKILL.md snippet, or kind rule with text for an AGENTS.md rule. Each artifact also has observedDate as a real YYYY-MM-DD date and recheckCondition describing when to verify the rule again. Include the observed date and incident references in the draft text. sourceRefs must list at least three and at most sixteen exact input IDs that support the same cluster, and must span at least two distinct tasks or at least two distinct PRs. Return an empty items array when no source set meets both thresholds. Do not claim a cause or outcome absent from the evidence.",
         }
     )
 }
@@ -649,7 +690,12 @@ impl LlmProvider {
             .filter(|content| content.len() <= MAX_OUTPUT_BYTES)
             .ok_or(ProviderError::Response)?;
         let output: Output = serde_json::from_str(content).map_err(|_| ProviderError::Response)?;
-        if output.items.len() > MAX_RESULTS
+        let max_results = if task == LlmTaskClass::SkillMiner {
+            1
+        } else {
+            MAX_RESULTS
+        };
+        if output.items.len() > max_results
             || output.items.iter().any(|item| {
                 !item.artifact.valid(task)
                     || item.source_refs.is_empty()

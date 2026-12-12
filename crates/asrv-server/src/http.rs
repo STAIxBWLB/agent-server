@@ -524,6 +524,14 @@ fn router(state: AppState) -> Router {
         )
         .route("/v1/lineage", get(crate::lineage::get_lineage))
         .route(
+            "/v1/insights/skill-candidates",
+            get(crate::skill_candidate_routes::list),
+        )
+        .route(
+            "/v1/insights/skill-candidates/{id}",
+            post(crate::skill_candidate_routes::decide).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/v1/search",
             post(crate::search::search).layer(DefaultBodyLimit::max(8192)),
         )
@@ -794,6 +802,7 @@ async fn work_loop(
     let mut hygiene_after = 0;
     let mut hygiene_skipped = 0usize;
     let mut last_hygiene_skipped = 0usize;
+    let mut last_skill_scan: Option<Instant> = None;
     loop {
         tokio::select! {
             biased;
@@ -890,6 +899,15 @@ async fn work_loop(
         .and_then(Result::ok)
         .flatten();
         let allow_distill = distiller.is_some();
+        let skill_miner_dir = data_dir.clone();
+        let skill_miner = tokio::task::spawn_blocking(move || {
+            crate::enrichment::skill_candidates::SkillCandidateMiner::load(&skill_miner_dir)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
+        let allow_skill_miner = skill_miner.is_some();
         let _policy_guard = policy.read().await;
         let Ok(_dispatch_guard) = dispatch_lock(data_dir.clone(), true).await else {
             if !dispatch_lock_failed {
@@ -906,6 +924,18 @@ async fn work_loop(
             continue;
         };
         dispatch_lock_failed = false;
+        if let Some(worker) = &skill_miner
+            && last_skill_scan.is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+        {
+            if worker
+                .scan(Arc::clone(&storage), data_dir.clone())
+                .await
+                .is_err()
+            {
+                log::emit(log::Level::Warn, "skill_miner.scan_failed", &[]);
+            }
+            last_skill_scan = Some(Instant::now());
+        }
         let Ok(Some(job)) = tokio::task::spawn_blocking(move || {
             read_storage
                 .lease_enrichment_job(
@@ -914,6 +944,7 @@ async fn work_loop(
                     allow_vmem,
                     allow_hygiene,
                     allow_distill,
+                    allow_skill_miner,
                 )
                 .ok()
                 .flatten()
@@ -932,6 +963,7 @@ async fn work_loop(
                 &job.kind,
                 enricher.as_ref().map(|worker| worker.job_lease()),
                 hygiene.as_ref().map(|worker| worker.job_lease()),
+                skill_miner.as_ref().map(|worker| worker.job_lease()),
             )
         };
         let outcome = dispatch_leased(&storage, &job, slow, || async {
@@ -961,6 +993,12 @@ async fn work_loop(
                 let worker = distiller.expect("distill leases require a loaded provider");
                 worker
                     .run(&storage, job.clone())
+                    .await
+                    .map_err(enrichment_failure)
+            } else if job.kind == asrv_storage::SKILL_MINER {
+                let worker = skill_miner.expect("skill miner leases require a configured provider");
+                worker
+                    .run(&storage, data_dir.clone(), job.clone())
                     .await
                     .map_err(enrichment_failure)
             } else {
@@ -1034,11 +1072,18 @@ fn enrichment_failure(error: crate::enrichment::vmem_enrich::EnrichmentError) ->
 }
 
 /// Only LLM-backed jobs wait on a slow provider, so only they get its longer lease.
-fn slow_lease(kind: &str, vmem: Option<Duration>, hygiene: Option<Duration>) -> Option<Duration> {
+fn slow_lease(
+    kind: &str,
+    vmem: Option<Duration>,
+    hygiene: Option<Duration>,
+    skill_miner: Option<Duration>,
+) -> Option<Duration> {
     let slow = if kind == asrv_storage::VMEM_ENRICH {
         vmem
     } else if kind == asrv_storage::AMEM_HYGIENE {
         hygiene
+    } else if kind == asrv_storage::SKILL_MINER {
+        skill_miner
     } else {
         None
     };
@@ -1506,19 +1551,29 @@ mod tests {
 
     #[test]
     fn slow_lease_matches_each_job_kind_to_its_own_worker() {
-        let (vmem, hygiene) = (Duration::from_secs(120), Duration::from_secs(300));
-        let pick = |kind| slow_lease(kind, Some(vmem), Some(hygiene));
+        let (vmem, hygiene, skill_miner) = (
+            Duration::from_secs(120),
+            Duration::from_secs(300),
+            Duration::from_secs(240),
+        );
+        let pick = |kind| slow_lease(kind, Some(vmem), Some(hygiene), Some(skill_miner));
         assert_eq!(pick(asrv_storage::VMEM_ENRICH), Some(vmem));
         assert_eq!(pick(asrv_storage::AMEM_HYGIENE), Some(hygiene));
+        assert_eq!(pick(asrv_storage::SKILL_MINER), Some(skill_miner));
         assert_eq!(pick(EMBED_BATCH), None);
         assert_eq!(pick("unknown"), None);
         // A worker lease no longer than the default needs no extension.
         assert_eq!(
-            slow_lease(asrv_storage::VMEM_ENRICH, Some(JOB_LEASE), Some(hygiene)),
+            slow_lease(
+                asrv_storage::VMEM_ENRICH,
+                Some(JOB_LEASE),
+                Some(hygiene),
+                None
+            ),
             None
         );
         assert_eq!(
-            slow_lease(asrv_storage::AMEM_HYGIENE, Some(vmem), None),
+            slow_lease(asrv_storage::AMEM_HYGIENE, Some(vmem), None, None),
             None
         );
     }
@@ -2006,6 +2061,10 @@ mod capture_tests;
 #[cfg(test)]
 #[path = "../tests/s3/proposals.rs"]
 mod proposal_tests;
+
+#[cfg(test)]
+#[path = "../tests/s4/skill_candidates.rs"]
+mod skill_candidate_tests;
 
 #[cfg(test)]
 #[path = "../tests/s4/index_maintenance.rs"]

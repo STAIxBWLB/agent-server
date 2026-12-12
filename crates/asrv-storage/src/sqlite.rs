@@ -16,6 +16,7 @@ mod capture;
 mod migration_tests;
 mod proposals;
 pub mod rooms;
+mod skill_candidates;
 mod skill_mining;
 mod vault;
 mod vmem_enrichment;
@@ -105,6 +106,8 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     ahub::SCHEMA,
     hygiene::KIND_TASK_SCHEMA,
     skill_mining::SCHEMA,
+    llm::SKILL_MINER_TASK,
+    skill_candidates::SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -195,9 +198,9 @@ impl StorageBackend for SqliteStorageBackend {
                     COUNT(*) FILTER (WHERE state = 'leased'),
                     COUNT(*) FILTER (WHERE state = 'failed'),
                     COUNT(*) FILTER (WHERE state = 'dead_letter'),
-                    COUNT(*) FILTER (WHERE state = 'dead_letter' AND kind IN (?1, ?2, ?4) AND attempts >= ?3)
+                    COUNT(*) FILTER (WHERE state = 'dead_letter' AND kind IN (?1, ?2, ?4, ?5) AND attempts >= ?3)
              FROM jobs",
-            params![crate::VMEM_ENRICH, crate::AMEM_HYGIENE, crate::MAX_TOTAL_ATTEMPTS, crate::DISTILL_SESSION],
+            params![crate::VMEM_ENRICH, crate::AMEM_HYGIENE, crate::MAX_TOTAL_ATTEMPTS, crate::DISTILL_SESSION, crate::SKILL_MINER],
             |row| {
                 // SQLite COUNT returns a nonnegative signed integer.
                 Ok(Stats {
@@ -404,6 +407,44 @@ impl StorageBackend for SqliteStorageBackend {
         now: i64,
     ) -> Result<crate::JobFinish> {
         hygiene::finish(&mut *self.lock()?, lease, drafts, now)
+    }
+
+    fn queue_skill_candidate_job(
+        &self,
+        job: &crate::NewSkillCandidateJob,
+        now: i64,
+    ) -> Result<Option<i64>> {
+        skill_candidates::queue(&mut *self.lock()?, job, now)
+    }
+
+    fn skill_candidate_job_input(
+        &self,
+        lease: &JobLease,
+        now: i64,
+    ) -> Result<Option<crate::SkillCandidateJob>> {
+        skill_candidates::input(&*self.lock()?, lease, now)
+    }
+
+    fn finish_skill_candidate_job(
+        &self,
+        lease: &JobLease,
+        candidate: Option<&crate::NewSkillCandidate>,
+        now: i64,
+    ) -> Result<crate::JobFinish> {
+        skill_candidates::finish(&mut *self.lock()?, lease, candidate, now)
+    }
+
+    fn list_skill_candidates(&self, limit: u32) -> Result<Vec<crate::SkillCandidate>> {
+        skill_candidates::list(&*self.lock()?, limit)
+    }
+
+    fn decide_skill_candidate(
+        &self,
+        id: &str,
+        status: crate::SkillCandidateStatus,
+        now: i64,
+    ) -> Result<Option<crate::SkillCandidate>> {
+        skill_candidates::decide(&mut *self.lock()?, id, status, now)
     }
 
     fn skill_mining_inputs(
@@ -642,6 +683,7 @@ impl StorageBackend for SqliteStorageBackend {
         allow_vmem: bool,
         allow_hygiene: bool,
         allow_distill: bool,
+        allow_skill_miner: bool,
     ) -> Result<Option<JobLease>> {
         let seconds = i64::try_from(lease_for.as_secs())?;
         if seconds == 0 || lease_for.subsec_nanos() != 0 {
@@ -674,6 +716,7 @@ impl StorageBackend for SqliteStorageBackend {
                     SELECT id FROM jobs WHERE state IN ('queued', 'failed') AND available_at <= ?1
                     AND (?3 OR kind <> ?4) AND (?6 OR kind <> ?7)
                     AND (?8 OR kind <> ?9)
+                    AND (?10 OR kind <> ?11)
                     ORDER BY CASE
                         WHEN kind = ?5 THEN 0
                         WHEN kind = ?4 AND attempts > 0 THEN 2
@@ -689,7 +732,9 @@ impl StorageBackend for SqliteStorageBackend {
                     allow_hygiene,
                     crate::AMEM_HYGIENE,
                     allow_distill,
-                    crate::DISTILL_SESSION
+                    crate::DISTILL_SESSION,
+                    allow_skill_miner,
+                    crate::SKILL_MINER
                 ],
                 |row| {
                     Ok(JobLease {
@@ -713,7 +758,7 @@ impl StorageBackend for SqliteStorageBackend {
                     THEN 'transient' ELSE error_class END,
                 state = CASE WHEN state IN ('queued', 'failed') AND attempts >= ?1
                     THEN 'dead_letter' ELSE state END
-             WHERE kind IN (?2, ?3, ?4) AND ((max_attempts > ?1 AND attempts < ?1)
+             WHERE kind IN (?2, ?3, ?4, ?5) AND ((max_attempts > ?1 AND attempts < ?1)
                 OR (max_attempts > attempts AND attempts >= ?1)
                 OR (state IN ('queued', 'failed') AND attempts >= ?1)
                 OR (state = 'dead_letter' AND error_class IS NULL AND enrichment_error_class IS NULL))",
@@ -722,6 +767,7 @@ impl StorageBackend for SqliteStorageBackend {
                 crate::VMEM_ENRICH,
                 crate::AMEM_HYGIENE,
                 crate::DISTILL_SESSION,
+                crate::SKILL_MINER,
             ],
         )?;
         Ok(changed as u64)
@@ -802,11 +848,11 @@ impl StorageBackend for SqliteStorageBackend {
         let connection = self.lock()?;
         let changed = connection.execute(
             "UPDATE jobs SET state = 'queued', available_at = ?2,
-                max_attempts = CASE WHEN kind IN (?4, ?5, ?7) THEN min(attempts + ?3, ?6)
+                max_attempts = CASE WHEN kind IN (?4, ?5, ?7, ?8) THEN min(attempts + ?3, ?6)
                     ELSE attempts + ?3 END,
                 error_class = NULL, enrichment_error_class = NULL
              WHERE id = ?1 AND state = 'dead_letter'
-               AND (kind NOT IN (?4, ?5, ?7) OR attempts < ?6)",
+               AND (kind NOT IN (?4, ?5, ?7, ?8) OR attempts < ?6)",
             params![
                 id,
                 now,
@@ -815,6 +861,7 @@ impl StorageBackend for SqliteStorageBackend {
                 crate::AMEM_HYGIENE,
                 crate::MAX_TOTAL_ATTEMPTS,
                 crate::DISTILL_SESSION,
+                crate::SKILL_MINER,
             ],
         )?;
         if changed == 1 {
