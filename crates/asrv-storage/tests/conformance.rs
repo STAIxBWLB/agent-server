@@ -25,6 +25,10 @@ pub struct RawJobs {
 const INSERT_LEGACY: &str =
     "INSERT INTO jobs(dedupe_key, kind, state, available_at, leased_until, attempts, max_attempts)
      VALUES ($1, $2, $3, 0, $4, $5, $6)";
+const READ_NOTE_SQLITE: &str = "SELECT kind, task FROM amem_entries WHERE entry_id = ?1";
+#[cfg(feature = "postgres")]
+const READ_NOTE_POSTGRES: &str =
+    "SELECT note_kind, note_task FROM items WHERE kind = 'amem' AND item_id = $1";
 const READ_JOB: &str =
     "SELECT state, attempts, max_attempts, error_class FROM jobs WHERE dedupe_key = $1";
 
@@ -167,6 +171,15 @@ mod sqlite_backend {
         advanced_cases!(sqlite, true);
     }
 
+    #[test]
+    fn amem_kind_and_task_backfill_without_reembedding() {
+        crate::advanced::amem_kind_and_task_backfill_without_reembedding(sqlite, |data, id| {
+            connection(data)
+                .query_row(READ_NOTE_SQLITE, [id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+        });
+    }
+
     mod arev {
         use super::sqlite;
         backend_tests!(
@@ -286,6 +299,17 @@ mod postgres_backend {
     mod advanced {
         use super::{enabled, postgres};
         advanced_cases!(postgres, enabled());
+    }
+
+    #[test]
+    fn amem_kind_and_task_backfill_without_reembedding() {
+        if !enabled() {
+            return;
+        }
+        crate::advanced::amem_kind_and_task_backfill_without_reembedding(postgres, |data, id| {
+            let row = client(data).query_one(READ_NOTE_POSTGRES, &[&id]).unwrap();
+            (row.get(0), row.get(1))
+        });
     }
 
     mod arev {

@@ -133,10 +133,10 @@ pub(super) fn machine(db: &mut impl ::postgres::GenericClient, id: &str, seen: i
 pub(super) fn amem(
     tx: &mut Transaction<'_>,
     items: &[IndexItem<'_>],
-    authored: &[&str],
+    notes: &[crate::AmemNote<'_>],
     now: i64,
 ) -> Result<IngestReport> {
-    if !authored.is_empty() && authored.len() != items.len() {
+    if !notes.is_empty() && notes.len() != items.len() {
         return Err(invalid("authored timestamps do not align with amem items"));
     }
     let mut report = IngestReport::default();
@@ -149,17 +149,21 @@ pub(super) fn amem(
             report.blocked_purged += 1;
             continue;
         }
-        let at = authored.get(i).copied();
+        let note = notes.get(i);
+        let at = note.map(|note| note.authored_at);
+        let note_kind = note.and_then(|note| note.kind);
+        let note_task = note.and_then(|note| note.task);
         let privacy = tier(item.privacy_tier);
         let id = if let Some(old) = prior(tx, item)? {
             if !old.attributed || old.sha != item.content_sha256 {
                 return Err(IndexError::Conflict(item.key.clone()).into());
             }
             if old.tier == privacy {
-                if let Some(at) = at {
+                if note.is_some() {
                     tx.execute(
-                        "UPDATE items SET authored_at=$2 WHERE id=$1 AND authored_at IS NULL",
-                        &[&old.id, &at],
+                        "UPDATE items SET authored_at=coalesce(authored_at,$2),
+                             note_kind=coalesce(note_kind,$3),note_task=coalesce(note_task,$4) WHERE id=$1",
+                        &[&old.id, &at, &note_kind, &note_task],
                     )?;
                 }
                 report.deduped += 1;
@@ -172,13 +176,19 @@ pub(super) fn amem(
                 return Err(IndexError::Conflict(item.key.clone()).into());
             }
             tx.execute(
-                "UPDATE items SET privacy_tier=$2,authored_at=coalesce(authored_at,$3) WHERE id=$1",
-                &[&old.id, &privacy, &at],
+                "UPDATE items SET privacy_tier=$2,authored_at=coalesce(authored_at,$3),
+                     note_kind=coalesce(note_kind,$4),note_task=coalesce(note_task,$5) WHERE id=$1",
+                &[&old.id, &privacy, &at, &note_kind, &note_task],
             )?;
             clear_vectors(tx, old.id)?;
             old.id
         } else {
-            save(tx, item, at)?
+            let id = save(tx, item, at)?;
+            tx.execute(
+                "UPDATE items SET note_kind=$2,note_task=$3 WHERE id=$1",
+                &[&id, &note_kind, &note_task],
+            )?;
+            id
         };
         machine(tx, item.machine_id, now)?;
         report.queued_embeddings += pending(tx, id)?;

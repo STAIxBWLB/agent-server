@@ -30,6 +30,12 @@ CREATE TRIGGER delete_amem_hygiene BEFORE DELETE ON amem_entries BEGIN
 END;
 ";
 
+/// Authored amem `kind` and `task`, filled on insert and by backfill.
+pub(super) const KIND_TASK_SCHEMA: &str = "
+ALTER TABLE amem_entries ADD COLUMN kind TEXT;
+ALTER TABLE amem_entries ADD COLUMN task TEXT;
+";
+
 const NEIGHBOURS: usize = 8;
 const MIN_SIMILARITY: f64 = 0.90;
 

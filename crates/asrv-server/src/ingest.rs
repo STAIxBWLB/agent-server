@@ -7,7 +7,7 @@ use asrv_index::{
     DropCounts, IndexError, ScreenItem, ScreenOutcome, ScreenPolicy, screen_identifier, screen_item,
 };
 use asrv_storage::{
-    IndexItem, IngestRevisionConflict, ItemKey, ItemScope, PrivacyTier, VmemIngest,
+    AmemNote, IndexItem, IngestRevisionConflict, ItemKey, ItemScope, PrivacyTier, VmemIngest,
 };
 use axum::{
     Extension, Json,
@@ -318,13 +318,17 @@ pub(crate) async fn ingest_amem(
                 privacy_tier: item.privacy_tier.into(),
             })
             .collect();
-        let authored: Vec<_> = accepted
+        let notes: Vec<_> = accepted
             .iter()
-            .map(|(_, _, item)| item.entry["at"].as_str().expect("validated authored time"))
+            .map(|(_, _, item)| AmemNote {
+                authored_at: item.entry["at"].as_str().expect("validated authored time"),
+                kind: item.entry["kind"].as_str(),
+                task: item.entry["task"].as_str(),
+            })
             .collect();
         let report = state
             .storage
-            .ingest_amem_with_times(&items, &authored, unix_seconds()?)?;
+            .ingest_amem_notes(&items, &notes, unix_seconds()?)?;
         counts.uploaded = report.uploaded;
         counts.deduped = report.deduped;
         counts.queued_embeddings = report.queued_embeddings;

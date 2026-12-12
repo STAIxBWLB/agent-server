@@ -1033,3 +1033,103 @@ pub fn distill_completion_retains_capture_provenance(factory: Factory) {
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].draft.source_refs[0].sha256, sha);
 }
+
+/// `(kind, task)` of one amem entry, read with the raw driver.
+pub type NoteFields = (Option<String>, Option<String>);
+
+pub fn amem_kind_and_task_backfill_without_reembedding(
+    factory: Factory,
+    read: fn(&tempfile::TempDir, &str) -> NoteFields,
+) {
+    use asrv_storage::{AmemNote, EmbeddingNamespace};
+
+    let dir = tempdir().unwrap();
+    let storage = factory(&dir);
+    let sha = "c".repeat(64);
+    let key = |id: char| ItemKey {
+        scope: ItemScope::Amem,
+        scope_id: "project".into(),
+        item_id: id.to_string().repeat(32),
+    };
+    let (stored, legacy, raised) = (key('a'), key('b'), key('d'));
+    let item = |key, tier| IndexItem {
+        key,
+        machine_id: "fixture",
+        session_id: Some("session"),
+        content_sha256: &sha,
+        body: "fixture evidence",
+        privacy_tier: tier,
+    };
+    let note = |kind, task| AmemNote {
+        authored_at: "2026-01-01T00:00:00Z",
+        kind,
+        task,
+    };
+    let some = |kind: &str, task: &str| (Some(kind.to_owned()), Some(task.to_owned()));
+
+    let first = storage
+        .ingest_amem_notes(
+            &[item(&stored, PrivacyTier::Private)],
+            &[note(Some("fail"), Some("task-1"))],
+            100,
+        )
+        .unwrap();
+    assert_eq!(first.uploaded, 1);
+    assert_eq!(read(&dir, &stored.item_id), some("fail", "task-1"));
+
+    // Entries stored before the columns existed carry NULL.
+    storage
+        .ingest_amem(
+            &[
+                item(&legacy, PrivacyTier::Private),
+                item(&raised, PrivacyTier::Standard),
+            ],
+            100,
+        )
+        .unwrap();
+    assert_eq!(read(&dir, &legacy.item_id), (None, None));
+    let namespace = EmbeddingNamespace {
+        model: "emb-fixture",
+        version: "1",
+        dimensions: 2,
+    };
+    super::core::write_active_vectors(storage.as_ref(), &namespace, |_| &[1.0, 0.0]);
+
+    let repush = storage
+        .ingest_amem_notes(
+            &[
+                item(&stored, PrivacyTier::Private),
+                item(&legacy, PrivacyTier::Private),
+            ],
+            &[
+                note(Some("decision"), Some("task-9")),
+                note(Some("finding"), None),
+            ],
+            101,
+        )
+        .unwrap();
+    assert_eq!(
+        (repush.uploaded, repush.deduped, repush.queued_embeddings),
+        (0, 2, 0)
+    );
+    assert_eq!(read(&dir, &stored.item_id), some("fail", "task-1"));
+    assert_eq!(read(&dir, &legacy.item_id), (Some("finding".into()), None));
+    storage
+        .ingest_amem_notes(
+            &[item(&legacy, PrivacyTier::Private)],
+            &[note(Some("contract"), Some("task-2"))],
+            102,
+        )
+        .unwrap();
+    assert_eq!(read(&dir, &legacy.item_id), some("finding", "task-2"));
+
+    let raise = storage
+        .ingest_amem_notes(
+            &[item(&raised, PrivacyTier::Private)],
+            &[note(Some("preference"), Some("task-3"))],
+            103,
+        )
+        .unwrap();
+    assert_eq!((raise.uploaded, raise.deduped), (1, 0));
+    assert_eq!(read(&dir, &raised.item_id), some("preference", "task-3"));
+}

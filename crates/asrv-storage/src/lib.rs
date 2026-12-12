@@ -7,6 +7,14 @@ mod arev;
 mod capture;
 pub use capture::*;
 
+/// Authored amem fields stored beside an indexed entry.
+#[derive(Clone, Copy, Debug)]
+pub struct AmemNote<'a> {
+    pub authored_at: &'a str,
+    pub kind: Option<&'a str>,
+    pub task: Option<&'a str>,
+}
+
 mod embedding;
 mod hygiene;
 mod index_maintenance;
@@ -237,6 +245,24 @@ pub trait StorageBackend: Send + Sync {
         &self,
         items: &[IndexItem<'_>],
         authored: &[&str],
+        now: i64,
+    ) -> Result<IngestReport> {
+        let notes: Vec<_> = authored
+            .iter()
+            .map(|authored_at| AmemNote {
+                authored_at,
+                kind: None,
+                task: None,
+            })
+            .collect();
+        self.ingest_amem_notes(items, &notes, now)
+    }
+    /// Ingest amem items with their authored fields. A deduplicated or
+    /// tier-raised entry fills a stored NULL field and never overwrites one.
+    fn ingest_amem_notes(
+        &self,
+        items: &[IndexItem<'_>],
+        notes: &[AmemNote<'_>],
         now: i64,
     ) -> Result<IngestReport>;
     fn scan_amem_hygiene(&self, recipe: &str, after: i64, now: i64) -> Result<HygieneScan>;
