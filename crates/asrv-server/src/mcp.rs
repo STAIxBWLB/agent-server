@@ -284,7 +284,7 @@ where
                 && message["params"]["capabilities"].is_object() =>
         {
             json!({
-                "protocolVersion":PROTOCOL,"capabilities":{"tools":{}},
+                "protocolVersion":PROTOCOL,"capabilities":{"tools":{"listChanged":false}},
                 "serverInfo":{"name":"asrv","version":env!("CARGO_PKG_VERSION")}
             })
         }
