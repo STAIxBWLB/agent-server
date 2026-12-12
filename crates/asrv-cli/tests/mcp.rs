@@ -185,3 +185,114 @@ fn oversized_line_is_drained_and_ping_still_answers() {
     assert_eq!(replies[1], json!({"jsonrpc":"2.0","id":42,"result":{}}));
     assert_eq!(replies[2], json!({"jsonrpc":"2.0","id":43,"result":{}}));
 }
+
+fn stateless(id: u64, method: &str, mut params: Value) -> Value {
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{}
+    });
+    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+}
+
+#[test]
+fn mcp_stdio_stateless() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        assert_eq!(first.trim_end(), "GET /v1/status HTTP/1.1");
+        loop {
+            let mut header = String::new();
+            assert!(reader.read_line(&mut header).unwrap() > 0);
+            if header == "\r\n" {
+                break;
+            }
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+            )
+            .unwrap();
+    });
+    let mut child = cli(home.path())
+        .args(["mcp", "--endpoint", &endpoint])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut old_version = stateless(7, "tools/list", json!({}));
+    old_version["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2025-06-18");
+    let mut no_caps = stateless(8, "tools/list", json!({}));
+    no_caps["params"]["_meta"]
+        .as_object_mut()
+        .unwrap()
+        .remove("io.modelcontextprotocol/clientCapabilities");
+    for message in [
+        stateless(1, "server/discover", json!({})),
+        stateless(2, "tools/list", json!({})),
+        stateless(
+            3,
+            "tools/call",
+            json!({"name":"asrv_status","arguments":{}}),
+        ),
+        stateless(4, "initialize", json!({})),
+        stateless(5, "ping", json!({})),
+        json!({"jsonrpc":"2.0","id":6,"method":"server/discover","params":{}}),
+        old_version,
+        no_caps,
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/list","params":{"_meta":{"progressToken":1}}}),
+    ] {
+        writeln!(input, "{message}").unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 9);
+    let info = json!({"io.modelcontextprotocol/serverInfo":{"name":"asrv","version":env!("CARGO_PKG_VERSION")}});
+    let discover = &replies[0]["result"];
+    assert_eq!(discover["resultType"], "complete");
+    assert_eq!(discover["supportedVersions"], json!(["2026-07-28"]));
+    assert_eq!(
+        discover["capabilities"],
+        json!({"tools":{"listChanged":false}})
+    );
+    assert_eq!(discover["ttlMs"], 0);
+    assert_eq!(discover["cacheScope"], "private");
+    assert_eq!(discover["_meta"], info);
+    let list = &replies[1]["result"];
+    assert_eq!(list["resultType"], "complete");
+    assert_eq!(list["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(list["cacheScope"], "private");
+    assert_eq!(list["_meta"], info);
+    let call = &replies[2]["result"];
+    assert_eq!(call["resultType"], "complete");
+    assert_eq!(call["isError"], false);
+    assert_eq!(call["content"][0]["text"], "{\"ok\":true}");
+    assert_eq!(call["_meta"], info);
+    assert!(call.get("ttlMs").is_none());
+    assert_eq!(replies[3]["error"]["code"], -32601);
+    assert_eq!(replies[4]["error"]["code"], -32601);
+    assert_eq!(replies[5]["error"]["code"], -32602);
+    assert_eq!(replies[6]["error"]["code"], -32022);
+    assert_eq!(
+        replies[6]["error"]["data"],
+        json!({"supported":["2026-07-28"],"requested":"2025-06-18"})
+    );
+    assert_eq!(replies[7]["error"]["code"], -32602);
+    assert!(replies[8]["result"].get("resultType").is_none());
+    assert_eq!(replies[8]["result"]["tools"].as_array().unwrap().len(), 5);
+    server.join().unwrap();
+}

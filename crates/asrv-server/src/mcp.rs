@@ -14,6 +14,9 @@ use serde_json::{Map, Value, json};
 use tower::ServiceExt;
 
 const PROTOCOL: &str = "2025-06-18";
+const STATELESS: &str = "2026-07-28";
+const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 pub const MAX_MESSAGE: usize = 64 * 1024;
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 
@@ -250,6 +253,56 @@ fn error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
+/// A request follows the stateless 2026-07-28 revision when it is
+/// `server/discover` or carries the protocol version in `params._meta`.
+fn is_stateless(message: &Value) -> bool {
+    message["method"] == "server/discover"
+        || message["params"]["_meta"]
+            .as_object()
+            .is_some_and(|meta| meta.contains_key(META_VERSION))
+}
+
+/// Checks the stateless `_meta` and returns the JSON-RPC error when it is invalid.
+fn stateless_meta_error(id: Value, message: &Value) -> Option<Value> {
+    let meta = &message["params"]["_meta"];
+    let Some(version) = meta[META_VERSION].as_str() else {
+        return Some(error(
+            id,
+            -32602,
+            "Send _meta with a string io.modelcontextprotocol/protocolVersion",
+        ));
+    };
+    if !meta[META_CAPABILITIES].is_object() {
+        return Some(error(
+            id,
+            -32602,
+            "Send _meta with an object io.modelcontextprotocol/clientCapabilities",
+        ));
+    }
+    if version != STATELESS {
+        return Some(json!({"jsonrpc":"2.0","id":id,"error":{
+            "code":-32022,"message":"Unsupported protocol version",
+            "data":{"supported":[STATELESS],"requested":version}
+        }}));
+    }
+    None
+}
+
+fn server_meta() -> Value {
+    json!({"io.modelcontextprotocol/serverInfo":{"name":"asrv","version":env!("CARGO_PKG_VERSION")}})
+}
+
+fn complete(mut result: Value, cache: bool) -> Value {
+    let object = result.as_object_mut().expect("object result");
+    object.insert("resultType".into(), json!("complete"));
+    if cache {
+        object.insert("ttlMs".into(), json!(0));
+        object.insert("cacheScope".into(), json!("private"));
+    }
+    object.insert("_meta".into(), server_meta());
+    result
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Invocation {
@@ -277,6 +330,27 @@ where
     // Notifications never dispatch a tool or return a JSON-RPC reply.
     let id = id?;
     let method = message["method"].as_str().expect("validated method");
+    if is_stateless(&message) {
+        if let Some(failure) = stateless_meta_error(id.clone(), &message) {
+            return Some(failure);
+        }
+        let result = match method {
+            "server/discover" => complete(
+                json!({
+                    "supportedVersions":[STATELESS],
+                    "capabilities":{"tools":{"listChanged":false}},
+                }),
+                true,
+            ),
+            "tools/list" => complete(json!({"tools":Tool::ALL.map(Tool::descriptor)}), true),
+            "tools/call" => match tool_call(id.clone(), &message, call).await {
+                Ok(result) => complete(result, false),
+                Err(failure) => return Some(failure),
+            },
+            _ => return Some(error(id, -32601, "Method not found")),
+        };
+        return Some(json!({"jsonrpc":"2.0","id":id,"result":result}));
+    }
     let result = match method {
         "initialize"
             if message["params"]["protocolVersion"].is_string()
@@ -291,39 +365,96 @@ where
         "initialize" => return Some(error(id, -32602, "Invalid initialize parameters")),
         "ping" => json!({}),
         "tools/list" => json!({"tools":Tool::ALL.map(Tool::descriptor)}),
-        "tools/call" => {
-            let invocation = serde_json::from_value::<Invocation>(message["params"].clone()).ok();
-            let request = invocation.and_then(|args| {
-                Tool::ALL
-                    .into_iter()
-                    .find(|tool| tool.name() == args.name)?
-                    .request(args.arguments)
-            });
-            let Some(request) = request else {
-                return Some(error(
-                    id,
-                    -32602,
-                    "Check the tool name and arguments against tools/list",
-                ));
-            };
-            match call(request).await {
-                Ok(value) => json!({
-                    "content":[{"type":"text","text":value.to_string()}],
-                    "isError":false,
-                }),
-                Err(failure) => {
-                    let details = json!(failure);
-                    json!({
-                        "content":[{"type":"text","text":details.to_string()}],
-                        "structuredContent":details,
-                        "isError":true,
-                    })
-                }
-            }
-        }
+        "tools/call" => match tool_call(id.clone(), &message, call).await {
+            Ok(result) => result,
+            Err(failure) => return Some(failure),
+        },
         _ => return Some(error(id, -32601, "Method not found")),
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+async fn tool_call<F, Fut>(id: Value, message: &Value, call: F) -> Result<Value, Value>
+where
+    F: FnOnce(ApiCall) -> Fut,
+    Fut: Future<Output = Result<Value, ApiFailure>>,
+{
+    let invocation = serde_json::from_value::<Invocation>(message["params"].clone()).ok();
+    let request = invocation.and_then(|args| {
+        Tool::ALL
+            .into_iter()
+            .find(|tool| tool.name() == args.name)?
+            .request(args.arguments)
+    });
+    let Some(request) = request else {
+        return Err(error(
+            id,
+            -32602,
+            "Check the tool name and arguments against tools/list",
+        ));
+    };
+    Ok(match call(request).await {
+        Ok(value) => json!({
+            "content":[{"type":"text","text":value.to_string()}],
+            "isError":false,
+        }),
+        Err(failure) => {
+            let details = json!(failure);
+            json!({
+                "content":[{"type":"text","text":details.to_string()}],
+                "structuredContent":details,
+                "isError":true,
+            })
+        }
+    })
+}
+
+/// Decodes an `Mcp-Name` header, which may be sent as `=?base64?...?=`.
+fn header_name(value: &str) -> Option<String> {
+    use base64::Engine as _;
+    match value
+        .strip_prefix("=?base64?")
+        .and_then(|rest| rest.strip_suffix("?="))
+    {
+        Some(encoded) => base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok()),
+        None => Some(value.to_owned()),
+    }
+}
+
+/// Checks the stateless HTTP headers against the body.
+fn stateless_header_error(headers: &HeaderMap, message: &Value) -> Option<Value> {
+    let id = message.get("id").cloned().unwrap_or(Value::Null);
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let mismatch = |name: &str| {
+        Some(error(
+            id.clone(),
+            -32020,
+            &format!("The {name} header is missing or does not match the request body"),
+        ))
+    };
+    if text("mcp-protocol-version") != message["params"]["_meta"][META_VERSION].as_str() {
+        return mismatch("MCP-Protocol-Version");
+    }
+    if text("mcp-method") != message["method"].as_str() {
+        return mismatch("Mcp-Method");
+    }
+    if message["method"] == "tools/call"
+        && text("mcp-name").and_then(header_name).as_deref() != message["params"]["name"].as_str()
+    {
+        return mismatch("Mcp-Name");
+    }
+    None
+}
+
+fn stateless_status(reply: &Value) -> StatusCode {
+    match reply["error"]["code"].as_i64() {
+        Some(-32601) => StatusCode::NOT_FOUND,
+        Some(-32602 | -32022 | -32020 | -32600) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::OK,
+    }
 }
 
 pub(crate) async fn http(
@@ -340,6 +471,21 @@ pub(crate) async fn http(
             "Connect directly with an MCP client outside the browser.",
         );
     }
+    let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+        return (StatusCode::BAD_REQUEST, Json(parse_error())).into_response();
+    };
+    if is_stateless(&message) {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        if let Some(failure) = stateless_meta_error(id, &message)
+            .or_else(|| stateless_header_error(&headers, &message))
+        {
+            return (stateless_status(&failure), Json(failure)).into_response();
+        }
+        return match dispatch(message, |call| forward(api, headers, call)).await {
+            Some(reply) => (stateless_status(&reply), Json(reply)).into_response(),
+            None => StatusCode::ACCEPTED.into_response(),
+        };
+    }
     if headers
         .get("mcp-protocol-version")
         .is_some_and(|version| version != PROTOCOL)
@@ -351,9 +497,6 @@ pub(crate) async fn http(
             "Initialize again and send MCP-Protocol-Version: 2025-06-18.",
         );
     }
-    let Ok(message) = serde_json::from_slice(&body) else {
-        return (StatusCode::BAD_REQUEST, Json(parse_error())).into_response();
-    };
     match dispatch(message, |call| forward(api, headers, call)).await {
         Some(reply) => Json(reply).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
