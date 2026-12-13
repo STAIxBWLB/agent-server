@@ -1,6 +1,7 @@
 mod access_jwt;
 mod auth;
 pub mod broker;
+pub mod digest;
 mod embed_worker;
 mod enrichment;
 mod http;

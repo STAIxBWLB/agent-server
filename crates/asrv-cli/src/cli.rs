@@ -115,6 +115,8 @@ pub enum Command {
     Rescreen(crate::api_client::ConnectionArgs),
     /// Trace attested relationships between indexed references.
     Lineage(crate::lineage::LineageCommand),
+    /// Summarize activity across configured insight groups.
+    Digest(crate::digest::DigestCommand),
     /// Search indexed content.
     Search(crate::search::SearchCommand),
     /// Read model-derived proposals.

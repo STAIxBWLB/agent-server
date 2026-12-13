@@ -619,6 +619,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/jobs", get(crate::jobs_routes::list))
         .route("/v1/jobs/{id}/retry", post(crate::jobs_routes::retry))
         .route("/v1/usage/summary", get(crate::jobs_routes::usage_summary))
+        .route("/v1/insights/digest", get(crate::digest::digest))
         .route(
             "/v1/vmem/{vault}/enrichment-delta",
             get(crate::search::delta),
@@ -2085,3 +2086,7 @@ mod adec_ingest_tests;
 #[cfg(test)]
 #[path = "../tests/s4/ahub_ingest.rs"]
 mod ahub_ingest_tests;
+
+#[cfg(test)]
+#[path = "../tests/s4/digest.rs"]
+mod digest_tests;

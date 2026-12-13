@@ -345,6 +345,33 @@ pub(super) fn list(db: &Connection, limit: u32) -> Result<Vec<SkillCandidate>> {
         .collect()
 }
 
+pub(super) fn list_for_group(
+    db: &Connection,
+    group_sha256: &str,
+    after_id: Option<&str>,
+) -> Result<Vec<SkillCandidate>> {
+    let ids = {
+        let mut statement = db.prepare(
+            "SELECT candidate_id FROM skill_candidates
+             WHERE group_sha256=?1 AND (?2 IS NULL OR candidate_id>?2)
+             ORDER BY candidate_id LIMIT ?3",
+        )?;
+        statement
+            .query_map(
+                params![
+                    group_sha256,
+                    after_id,
+                    i64::from(crate::MAX_SKILL_CANDIDATE_PAGE)
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    ids.iter()
+        .map(|id| load_candidate(db, id)?.ok_or_else(|| invalid().into()))
+        .collect()
+}
+
 pub(super) fn decide(
     db: &mut Connection,
     id: &str,

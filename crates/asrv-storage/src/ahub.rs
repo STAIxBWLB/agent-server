@@ -21,6 +21,20 @@ pub struct AhubEvent<'a> {
     pub row: &'a str,
 }
 
+/// Stored task and usage rows used by the deterministic digest. Task history is retained so
+/// the current task state can be reconstructed; the server parses timestamps for windowing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AhubDigestRow {
+    pub project_id: String,
+    pub machine_id: String,
+    pub epoch: String,
+    pub offset: i64,
+    pub at: String,
+    pub kind: String,
+    pub task_id: Option<i64>,
+    pub row: String,
+}
+
 /// Move the stored upstream cursor from `expected` to `next` in the same write.
 pub struct AhubCursorAdvance<'a> {
     pub expected: Option<&'a str>,

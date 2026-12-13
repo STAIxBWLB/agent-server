@@ -212,3 +212,65 @@ pub fn ahub_replay_conflicts_on_incomparable_new_field_sets(factory: Factory) {
     let failure = ingest_one(storage, &incoming, 2).err().unwrap();
     assert_eq!(conflict(failure), AhubConflict::Row);
 }
+
+pub fn ahub_digest_rows_keep_task_history_and_usage_rows(factory: Factory) {
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    let storage: &dyn StorageBackend = storage.as_ref();
+    const TASK_ROW: &str = r#"{"kind":"task","at":"2025-01-01T00:00:00Z"}"#;
+    const OLD_USAGE_ROW: &str = r#"{"kind":"usage","at":"2025-01-01T00:00:00Z"}"#;
+    const NEW_USAGE_ROW: &str = r#"{"kind":"usage","at":"2026-12-11T00:00:00Z"}"#;
+    const OFFSET_USAGE_ROW: &str = r#"{"kind":"usage","at":"2026-12-10T23:30:00-01:00"}"#;
+    const BAD_USAGE_ROW: &str = r#"{"kind":"usage","at":"not-a-time"}"#;
+    let task = AhubEvent {
+        at: "2025-01-01T00:00:00Z",
+        ..event_with_row(300, SHA_A, TASK_ROW)
+    };
+    let older_usage = AhubEvent {
+        at: "2025-01-01T00:00:00Z",
+        kind: "usage",
+        task_id: None,
+        ..event_with_row(301, SHA_B, OLD_USAGE_ROW)
+    };
+    let recent_usage = AhubEvent {
+        at: "2026-12-11T00:00:00Z",
+        kind: "usage",
+        task_id: None,
+        ..event_with_row(302, SHA_C, NEW_USAGE_ROW)
+    };
+    let offset_usage = AhubEvent {
+        at: "2026-12-10T23:30:00-01:00",
+        kind: "usage",
+        task_id: None,
+        ..event_with_row(303, SHA_A, OFFSET_USAGE_ROW)
+    };
+    let bad_usage = AhubEvent {
+        at: "not-a-time",
+        kind: "usage",
+        task_id: None,
+        ..event_with_row(304, SHA_B, BAD_USAGE_ROW)
+    };
+    let events = [task, older_usage, recent_usage, offset_usage, bad_usage];
+    storage
+        .ingest_ahub(
+            &AhubIngest {
+                machine_id: "m1",
+                project_id: "local:demo",
+                source: "ahub:local:demo",
+                events: &events,
+                cursor: None,
+            },
+            9,
+        )
+        .unwrap();
+
+    let rows = storage.ahub_digest_rows().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0].kind, "task");
+    assert_eq!(rows[0].row, TASK_ROW);
+    assert_eq!(rows[1].kind, "usage");
+    assert_eq!(rows[1].row, OLD_USAGE_ROW);
+    assert_eq!(rows[2].row, NEW_USAGE_ROW);
+    assert_eq!(rows[3].row, OFFSET_USAGE_ROW);
+    assert_eq!(rows[4].row, BAD_USAGE_ROW);
+}

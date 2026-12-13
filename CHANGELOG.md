@@ -4,6 +4,7 @@
 
 - Accept agent-hub event exports from v0.58.0 or later, including the optional `event`, `state`, `class`, `provider` and `servedModel` fields introduced in v0.62.0. Upgrade the asrv server first, then the asrv CLI collector, then agent-hub.
 - When a replay at the same project, epoch and offset differs only by these fields, SQLite and PostgreSQL promote a stored row only when the incoming field set is a compatible strict superset. Older replays keep the fuller stored row and count as deduped; all other differences remain `entry_conflict`.
+- Add owner-only `GET /v1/insights/digest` and `asrv digest` summaries for configured insight groups, with shared CLI report output by default and structured JSON through `--json`.
 
 ## 0.5.1
 

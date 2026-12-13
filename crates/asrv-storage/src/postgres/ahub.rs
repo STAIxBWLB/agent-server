@@ -1,7 +1,7 @@
 use ::postgres::{GenericClient, Transaction};
 
 use crate::{
-    AhubConflict, AhubIngest, IngestReport, Result,
+    AhubConflict, AhubDigestRow, AhubIngest, IngestReport, Result,
     ahub::{AhubReplay, classify_ahub_replay, validate},
 };
 
@@ -110,4 +110,27 @@ pub(super) fn cursor(
             &[&machine_id, &source],
         )?
         .map(|row| row.get(0)))
+}
+
+pub(super) fn digest_rows(db: &mut impl GenericClient) -> Result<Vec<AhubDigestRow>> {
+    Ok(db
+        .query(
+            "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,\"row\"
+             FROM ahub_events
+             WHERE kind IN ('task','usage')
+             ORDER BY project_id,epoch,byte_offset",
+            &[],
+        )?
+        .into_iter()
+        .map(|row| AhubDigestRow {
+            project_id: row.get(0),
+            machine_id: row.get(1),
+            epoch: row.get(2),
+            offset: row.get(3),
+            at: row.get(4),
+            kind: row.get(5),
+            task_id: row.get(6),
+            row: row.get(7),
+        })
+        .collect())
 }

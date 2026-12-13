@@ -575,6 +575,14 @@ impl StorageBackend for PostgresStorageBackend {
         skill_candidates::list(&mut *self.client()?, limit)
     }
 
+    fn list_skill_candidates_for_group(
+        &self,
+        group_sha256: &str,
+        after_id: Option<&str>,
+    ) -> Result<Vec<SkillCandidate>> {
+        skill_candidates::list_for_group(&mut *self.client()?, group_sha256, after_id)
+    }
+
     fn decide_skill_candidate(
         &self,
         id: &str,
@@ -810,6 +818,10 @@ impl StorageBackend for PostgresStorageBackend {
 
     fn ahub_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {
         ahub::cursor(&mut *self.client()?, machine_id, source)
+    }
+
+    fn ahub_digest_rows(&self) -> Result<Vec<AhubDigestRow>> {
+        ahub::digest_rows(&mut *self.client()?)
     }
 
     fn ingest_adec(&self, batch: &AdecIngest<'_>, now: i64) -> Result<IngestReport> {

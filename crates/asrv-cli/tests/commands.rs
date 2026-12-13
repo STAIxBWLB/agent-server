@@ -18,6 +18,79 @@ fn run(data_dir: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn digest_command_requests_default_window_and_renders_report_or_json() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    let data = tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let body = r#"{"generatedAt":"2026-12-12T00:00:00Z","window":"7d","since":"2026-12-05T00:00:00Z","groups":[{"id":"group-hash","scopes":["project:fixture"],"projects":["fixture"],"throughput":{"completed":4,"knownCompleted":4,"cancelled":1,"knownCancelled":1,"byClass":[{"class":"implement","completed":4,"cancelled":1}]},"unknownMetadata":{"taskEventRows":0,"taskStateRows":0,"taskClassRows":0,"taskTimestampRows":0,"usageProviderRows":0,"usageModelRows":0,"usageTimestampRows":0},"usage":[],"failureClusters":[],"consolidationProposals":[],"stalledTasks":[],"unknownCurrentTaskStates":0}]}"#;
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            assert_eq!(
+                line.trim_end(),
+                "GET /v1/insights/digest?window=7d HTTP/1.1"
+            );
+            loop {
+                line.clear();
+                request.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line.is_empty());
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let text = run(data.path(), &["digest", "--endpoint", &endpoint]);
+    assert!(text.status.success(), "{:?}", text.stderr);
+    let rendered = String::from_utf8(text.stdout).unwrap();
+    assert!(rendered.contains("asrv digest"), "{rendered}");
+    assert!(rendered.contains("Throughput"), "{rendered}");
+    assert!(rendered.contains("Completed"), "{rendered}");
+    assert!(rendered.contains('4'), "{rendered}");
+
+    let json = run(data.path(), &["digest", "--endpoint", &endpoint, "--json"]);
+    assert!(json.status.success(), "{:?}", json.stderr);
+    let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(report["groups"][0]["throughput"]["knownCompleted"], 4);
+    server.join().unwrap();
+
+    let unused_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    unused_listener.set_nonblocking(true).unwrap();
+    let unused_endpoint = format!("http://{}", unused_listener.local_addr().unwrap());
+    let invalid = run(
+        data.path(),
+        &["digest", "--endpoint", &unused_endpoint, "--window", "0d"],
+    );
+    assert!(!invalid.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("--window must be a positive duration")
+    );
+    assert_eq!(
+        unused_listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn non_loopback_without_auth_fails_with_token_creation_hint() {
     let dir = tempdir().unwrap();
     let output = run(dir.path(), &["serve", "--host", "0.0.0.0", "--port", "0"]);

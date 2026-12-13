@@ -67,6 +67,8 @@ Set the optional top-level `batchProvider` to a named provider with `onPrem: fal
 
 Skill candidate drafting is disabled by default. Set `activeSkillMiner` to a provider in `llmProviders` to enable it. The worker mines only supported clusters inside configured `insightGroups`, uses the strictest source privacy tier for provider eligibility, and keeps one draft per group, cluster seed and prompt/model recipe. Private or PII clusters require an on-prem provider. Review candidates through owner-authenticated `GET /v1/insights/skill-candidates` and record a decision with `POST /v1/insights/skill-candidates/{id}` and `{"status":"accepted"}` or `{"status":"rejected"}`. The list reports `stale: true` when a cited source is missing or its hash changed. A decision only updates the candidate status; it does not edit a `SKILL.md`, an `AGENTS.md`, or a proposal.
 
+Use `asrv digest [--window 7d]` with an owner bearer key to summarize each configured project insight group. The window accepts hours, days or weeks up to 365 days. Default output uses the shared CLI report format; add `--json` for the structured response. Throughput counts task transitions into `approved` or `cancelled`; task history without an event or state is unknown. Missing v0.62.0 metadata stays `null` or `unknown`, never zero. The digest lists supported T4a failure clusters, pending amem consolidation proposals and stalled tasks whose latest state is `in_progress` and whose last task event predates the window. Task IDs are scoped by project and collector machine; the export does not link the same task across machines, so each machine's tasks are reported independently with its machine ID. Unparseable task and usage timestamps are counted as unknown and are not assigned to the requested window. Agent-hub exports token counts but no billed currency, so `spendUsd` is unknown. Consolidation proposal records do not persist a margin, so their margin is also reported as unknown.
+
 ### Model-derived proposals
 
 Use `asrv proposals list --target vmem --scope VAULT --token-file FILE` to list pending proposals. For amem, set `--target amem` and pass the project ID as `--scope`. Add `--json` for the complete proposal records. Each page defaults to 20 items and can contain up to 50. Pass the returned `nextAfterId` as `--after-id` for the next page.
@@ -188,6 +190,7 @@ Start only `asrv-pg` and check health, status and representative queries. Preser
 - `asrv token revoke` revokes one bearer key by ID.
 - `asrv storage migrate` copies a SQLite schema 13 through 21 snapshot to PostgreSQL and verifies the manifest. Available in the PostgreSQL-enabled image.
 - `asrv backup` writes an online SQLite snapshot to a new path given by `--out FILE`.
+- `asrv digest` summarizes task throughput, usage, skill candidates, pending consolidation proposals and stalled tasks by collector machine within configured insight groups. Use `--window 7d` to change the interval and `--json` for structured output.
 - `asrv health` probes the public health endpoint.
 - `asrv status` reports storage and queue counts using an owner token supplied by `--token-file FILE`.
 - `asrv index rebuild` queues a background embedding rebuild.
