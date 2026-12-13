@@ -237,6 +237,7 @@ pub fn screen_ahub(row: &AhubRow, policy: &ScreenPolicy) -> Result<(), asrv_inde
     text.extend(row.turn_id.as_deref());
     text.extend(row.provider.as_deref());
     text.extend(row.served_model.as_deref());
+    text.extend(row.adec_id.as_deref());
     match screen_item(
         ScreenItem {
             text: &text,

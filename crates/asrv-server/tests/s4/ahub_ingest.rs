@@ -259,6 +259,19 @@ async fn ahub_v062_provider_and_served_model_are_screened() {
 }
 
 #[tokio::test]
+async fn ahub_adec_id_is_screened() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    let policy = asrv_index::ScreenPolicy::new(&[], &[id]).unwrap();
+    let (app, token) = app_with_policy(dir.path(), policy);
+    let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":adec_rows()});
+    let (status, counts) = call(&app, &token, "POST", "/v1/ingest/ahub", Some(bundle)).await;
+    assert_eq!(status, StatusCode::OK, "{counts}");
+    assert_eq!(counts["droppedPii"], 1, "{counts}");
+    assert_eq!(counts["uploaded"], 2);
+}
+
+#[tokio::test]
 async fn ahub_ingest_refuses_text_foreign_projects_bad_epochs_and_other_machines() {
     let dir = tempfile::tempdir().unwrap();
     let (app, token) = app(dir.path());
