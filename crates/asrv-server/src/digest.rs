@@ -239,6 +239,7 @@ pub(crate) fn build_digest(
             &group_rows,
             &candidates,
             &since,
+            generated_time,
         )?);
     }
     Ok(DigestResponse {
@@ -287,6 +288,7 @@ fn build_group_digest(
     rows: &[&AhubDigestRow],
     candidates: &[SkillCandidate],
     since: &str,
+    generated_time: OffsetDateTime,
 ) -> Result<InsightGroupDigest, DigestError> {
     let group_id = skill_candidate_group_sha256(scopes);
     let since_time = parse_time(since)?;
@@ -325,7 +327,10 @@ fn build_group_digest(
                 .and_then(Value::as_str)
                 .unwrap_or(&event.at);
             let row_time = parse_time(at).ok();
-            if row_time.as_ref().is_some_and(|at| *at >= since_time) {
+            if row_time
+                .as_ref()
+                .is_some_and(|at| *at >= since_time && *at <= generated_time)
+            {
                 match (event_name.as_deref(), state.as_deref()) {
                     (Some("approved"), Some("approved")) | (Some("done"), Some("approved")) => {
                         completed += 1;
@@ -353,6 +358,8 @@ fn build_group_digest(
                 unknown_task_timestamp_rows += 1;
                 unknown_outcomes += 1;
             }
+            // Task history uses every valid row so a future-dated event can still
+            // determine the latest state. Only the throughput window is bounded above.
             if let Some(task_id) = event.task_id {
                 let history = task_histories
                     .entry((event.project_id.clone(), event.machine_id.clone(), task_id))
@@ -382,7 +389,7 @@ fn build_group_digest(
                 unknown_usage_timestamp_rows += 1;
                 continue;
             };
-            if event_at < since_time {
+            if event_at < since_time || event_at > generated_time {
                 continue;
             }
             let provider = payload

@@ -7,6 +7,7 @@ use asrv_storage::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tower::ServiceExt;
@@ -459,4 +460,72 @@ async fn digest_is_owner_only_group_fenced_and_preserves_unknown_metadata() {
     assert_eq!(invalid_groups_json["error"], "invalid_insight_groups");
     assert!(invalid_groups_json["cause"].is_string());
     assert!(invalid_groups_json["nextStep"].is_string());
+}
+
+#[test]
+fn digest_excludes_future_window_rows_but_uses_latest_task_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = SqliteStorageBackend::open(dir.path()).unwrap();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let generated_time = OffsetDateTime::from_unix_timestamp(now).unwrap();
+    let old_at = at(generated_time - time::Duration::days(8));
+    let future_at = at(generated_time + time::Duration::days(1));
+
+    seed_row(
+        &storage,
+        PROJECT,
+        "machine-one",
+        event_row(
+            PROJECT,
+            EPOCH,
+            801,
+            &old_at,
+            "task",
+            Some(77),
+            json!({"event":"assigned","state":"in_progress","class":"implement"}),
+        ),
+    );
+    seed_row(
+        &storage,
+        PROJECT,
+        "machine-one",
+        event_row(
+            PROJECT,
+            EPOCH,
+            802,
+            &future_at,
+            "task",
+            Some(77),
+            json!({"event":"done","state":"approved","class":"implement"}),
+        ),
+    );
+    seed_row(
+        &storage,
+        PROJECT,
+        "machine-one",
+        event_row(
+            PROJECT,
+            EPOCH,
+            803,
+            &future_at,
+            "usage",
+            None,
+            json!({
+                "provider":"future-provider",
+                "servedModel":"future-model",
+                "usage":{"totalTokens":100}
+            }),
+        ),
+    );
+
+    let groups = vec![BTreeSet::from([LineageScope::parse(&format!(
+        "project:{PROJECT}"
+    ))
+    .unwrap()])];
+    let digest = crate::digest::build_digest(&storage, &groups, "7d", now).unwrap();
+    let group = &digest.groups[0];
+
+    assert_eq!(group.throughput.known_completed, 0);
+    assert!(group.stalled_tasks.is_empty());
+    assert!(group.usage.is_empty());
 }
