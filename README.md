@@ -2,7 +2,7 @@
 
 Optional container-first central archive, hybrid vector recall, asynchronous enrichment, and cross-project insight server for the agent tool family (`ahub`, `amem`, `vmem`, `acon`, `ares`, `adec`, `arev`), built as a Rust workspace whose core indexing crate (`crates/asrv-index`) can support local shared indexing.
 
-Status: `0.5.1` ships screened amem and vmem ingest, agent-review, agent-decide, agent-research and agent-hub collectors, capture session distillation, hybrid search with CJK lexical matching, lineage, reviewed amem and vmem export, server-side amem hygiene proposals, MCP and Agent Console integration, a separable background worker with dead-letter and usage APIs, controls for indexed data, credentials and backups, one owning machine per vault and per study, an optional agent-hub encrypted room relay, and an optional PostgreSQL backend with verified migration from SQLite. The plan of record and delivery phases live in issue #1.
+Status: `0.6.0` ships screened amem and vmem ingest, agent-review, agent-decide, agent-research and agent-hub collectors, capture session distillation, hybrid search with CJK lexical matching, lineage, an owner-only activity digest, optional skill candidate drafts, reviewed amem and vmem export, server-side amem hygiene proposals, MCP and Agent Console integration, a separable background worker with dead-letter and usage APIs, controls for indexed data, credentials and backups, one owning machine per vault and per study, an optional agent-hub encrypted room relay, and an optional PostgreSQL backend with verified migration from SQLite. The plan of record and delivery phases live in issue #1.
 
 ## Install and release
 
@@ -166,7 +166,7 @@ Use `pg_dump` and the PostgreSQL restore tooling for database backups. `asrv bac
 
 ### Cut over from SQLite to PostgreSQL
 
-The source must be at SQLite schema 13 through 21. Upgrade a 0.2.0 archive first: stop the 0.2.0 instance, back the archive up, then start 0.3.0 `asrv serve` once on the SQLite driver against the existing data directory (its `--data-dir`, `ASRV_HOME` or Compose volume mount), not the default `./data`. The commands below mount `ASRV_DATA_DIR` at `/data` and target the bundled `asrv-postgres` service: export `ASRV_DATA_DIR` to the upgraded directory and leave `ASRV_STORAGE_URL` unset for every command, including the PostgreSQL-backed startup. Stop asrv and any other writers to the SQLite database. Preserve a backup of the database, auth registry and config. Start only the target PostgreSQL service. Use a fresh database with an empty asrv schema, and keep PostgreSQL credentials in the Compose secret.
+The source must be at SQLite schema 13 through 27. Upgrade a 0.2.0 archive first: stop the 0.2.0 instance, back the archive up, then start 0.3.0 `asrv serve` once on the SQLite driver against the existing data directory (its `--data-dir`, `ASRV_HOME` or Compose volume mount), not the default `./data`. The commands below mount `ASRV_DATA_DIR` at `/data` and target the bundled `asrv-postgres` service: export `ASRV_DATA_DIR` to the upgraded directory and leave `ASRV_STORAGE_URL` unset for every command, including the PostgreSQL-backed startup. Stop asrv and any other writers to the SQLite database. Preserve a backup of the database, auth registry and config. Start only the target PostgreSQL service. Use a fresh database with an empty asrv schema, and keep PostgreSQL credentials in the Compose secret.
 
 ```sh
 docker compose --env-file .env.example stop asrv asrv-tunnel asrv-pg
@@ -188,7 +188,7 @@ Start only `asrv-pg` and check health, status and representative queries. Preser
 - `asrv token create` initializes the owner principal. Use `--out FILE` to write the raw token to a new file with mode `0600`.
 - `asrv token rotate` adds a successor bearer key.
 - `asrv token revoke` revokes one bearer key by ID.
-- `asrv storage migrate` copies a SQLite schema 13 through 21 snapshot to PostgreSQL and verifies the manifest. Available in the PostgreSQL-enabled image.
+- `asrv storage migrate` copies a SQLite schema 13 through 27 snapshot to PostgreSQL and verifies the manifest. Available in the PostgreSQL-enabled image.
 - `asrv backup` writes an online SQLite snapshot to a new path given by `--out FILE`.
 - `asrv digest` summarizes task throughput, usage, skill candidates, pending consolidation proposals and stalled tasks by collector machine within configured insight groups. Use `--window 7d` to change the interval and `--json` for structured output.
 - `asrv health` probes the public health endpoint.
