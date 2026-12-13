@@ -6,7 +6,56 @@ Status: `0.6.0` ships screened amem and vmem ingest, agent-review, agent-decide,
 
 ## Install and release
 
-Install published releases with `asuite install asrv`. Releases contain `asrv-vVERSION-TARGET.tar.gz` and the matching `asrv-vVERSION-TARGET.sha256` for Linux and macOS on Arm64 and x86-64. The archives contain `asrv` and `LICENSE` at their root. The packaging workflow also includes the MCP skill at `skills/asrv/SKILL.md` and the Agent Console plugin at `console/plugin.ts`. Linux archives use the Debian Bookworm glibc baseline. Compose uses the matching multi-architecture version of `ghcr.io/staixbwlb/agent-server`.
+Choose one CLI installation method. Server deployment and endpoint configuration are separate.
+
+### Standalone install
+
+Download the `.tar.gz` and matching `.sha256` from the [latest release](https://github.com/STAIxBWLB/agent-server/releases/latest) into an empty directory. Pick the same tag and target for both files. Use `aarch64` for Arm64 or `x86_64` for Intel/AMD, followed by `-apple-darwin` on macOS or `-unknown-linux-gnu` on Linux.
+
+Run this in that directory with `shasum` available. It stops on a checksum failure and leaves an existing executable or symlink in place. To upgrade a standalone copy, move the old executable to a backup outside `PATH` and rerun this block with the new archive. If the command is a Suite launcher, use `asuite update asrv` instead.
+
+```sh
+sh <<'SH'
+  set -eu
+  set -- asrv-v*.tar.gz
+  if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+    echo "Download exactly one asrv-v*.tar.gz archive and its .sha256 file into this directory" >&2
+    exit 1
+  fi
+  stem=${1%.tar.gz}
+  shasum -a 256 -c "$stem.sha256" || exit 1
+  tar -xzf "$1" asrv
+  mkdir -p "$HOME/.local/bin"
+  dest="$HOME/.local/bin/asrv"
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    echo "Check the existing $dest before installing" >&2
+    exit 1
+  fi
+  install -m 755 asrv "$dest"
+  export PATH="$HOME/.local/bin:$PATH"
+  asrv --help
+SH
+```
+
+Add `$HOME/.local/bin` to `PATH` in your shell profile. In the current shell, run `export PATH="$HOME/.local/bin:$PATH"`.
+
+### Install with asuite
+
+With [Agent Suite](https://github.com/STAIxBWLB/agent-suite#install) on macOS or Linux, preview the selection, then install and check which executable your shell finds.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+asuite install asrv --dry-run
+asuite install asrv
+command -v asrv
+asrv version
+```
+
+Keep `$HOME/.local/bin` on `PATH`. Compare `asrv version` with the active version in `asuite list`. Suite preserves an existing standalone executable even if it has the same path as the intended launcher. If the installer reports that it kept your file, back up that standalone file outside PATH and rerun `asuite install asrv` with the destination free. Verify the version again. Use `asuite update asrv` for the managed copy.
+
+### Release contents
+
+Releases contain `asrv-vVERSION-TARGET.tar.gz` and the matching `asrv-vVERSION-TARGET.sha256` for Linux and macOS on Arm64 and x86-64. The archives contain `asrv` and `LICENSE` at their root. The packaging workflow also includes the MCP skill at `skills/asrv/SKILL.md` and the Agent Console plugin at `console/plugin.ts`. Linux archives use the Debian Bookworm glibc baseline. Compose uses the matching multi-architecture version of `ghcr.io/staixbwlb/agent-server`.
 
 For a release, update the workspace version, Compose default image tag, README status and [CHANGELOG.md](CHANGELOG.md) together. The Release workflow's manual dispatch rehearses packaging and OCI assembly without publishing. A matching stable version tag pushed to the canonical repository publishes the checked assets.
 
