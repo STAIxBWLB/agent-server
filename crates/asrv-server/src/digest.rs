@@ -178,6 +178,14 @@ struct TaskHistory {
     latest_event: Option<String>,
 }
 
+struct TaskTransition {
+    at: OffsetDateTime,
+    epoch: String,
+    offset: i64,
+    state: Option<String>,
+    class: Option<String>,
+}
+
 /// Parse the documented `1h`, `7d` and similar windows. The longest accepted interval is one year.
 pub fn window_seconds(window: &str) -> Option<u64> {
     let unit = window.chars().last()?;
@@ -299,6 +307,7 @@ fn build_group_digest(
     let mut unknown_classes = 0;
     let mut by_class = BTreeMap::<Option<String>, (u64, u64)>::new();
     let mut task_histories = BTreeMap::<(String, String, i64), TaskHistory>::new();
+    let mut task_transitions = BTreeMap::<(String, String, i64), Vec<TaskTransition>>::new();
     let mut unknown_task_id_rows = 0;
     let mut unknown_task_timestamp_rows = 0;
     let mut usage = BTreeMap::<(Option<String>, Option<String>), UsageAccumulator>::new();
@@ -326,21 +335,10 @@ fn build_group_digest(
                 .and_then(Value::as_str)
                 .unwrap_or(&event.at);
             let row_time = parse_time(at).ok();
-            if row_time
+            let in_window = row_time
                 .as_ref()
-                .is_some_and(|at| *at >= since_time && *at <= generated_time)
-            {
-                match (event_name.as_deref(), state.as_deref()) {
-                    (Some("approved"), Some("approved")) | (Some("done"), Some("approved")) => {
-                        completed += 1;
-                        by_class.entry(class.clone()).or_default().0 += 1;
-                    }
-                    (Some("cancelled"), Some("cancelled")) => {
-                        cancelled += 1;
-                        by_class.entry(class.clone()).or_default().1 += 1;
-                    }
-                    _ => {}
-                }
+                .is_some_and(|at| *at >= since_time && *at <= generated_time);
+            if in_window {
                 if event_name.is_none() {
                     unknown_events += 1;
                 }
@@ -353,6 +351,23 @@ fn build_group_digest(
                 if class.is_none() {
                     unknown_classes += 1;
                 }
+                // Without a task ID, prior state cannot be reconstructed. Preserve
+                // the explicit terminal-event handling for these rows.
+                if event.task_id.is_none() {
+                    match (event_name.as_deref(), state.as_deref()) {
+                        (Some("approved"), Some("approved"))
+                        | (Some("done"), Some("approved"))
+                        | (Some("merged outside the hub"), Some("approved")) => {
+                            completed += 1;
+                            by_class.entry(class.clone()).or_default().0 += 1;
+                        }
+                        (Some("cancelled"), Some("cancelled")) => {
+                            cancelled += 1;
+                            by_class.entry(class.clone()).or_default().1 += 1;
+                        }
+                        _ => {}
+                    }
+                }
             } else if row_time.is_none() {
                 unknown_task_timestamp_rows += 1;
                 unknown_outcomes += 1;
@@ -360,6 +375,18 @@ fn build_group_digest(
             // Task history uses every valid row so a future-dated event can still
             // determine the latest state. Only the throughput window is bounded above.
             if let Some(task_id) = event.task_id {
+                if let Some(at) = row_time {
+                    task_transitions
+                        .entry((event.project_id.clone(), event.machine_id.clone(), task_id))
+                        .or_default()
+                        .push(TaskTransition {
+                            at,
+                            epoch: event.epoch.clone(),
+                            offset: event.offset,
+                            state: state.clone(),
+                            class: class.clone(),
+                        });
+                }
                 let history = task_histories
                     .entry((event.project_id.clone(), event.machine_id.clone(), task_id))
                     .or_default();
@@ -408,15 +435,42 @@ fn build_group_digest(
             let usage_row = payload.get("usage");
             let input = token_value(usage_row, "inputTokens");
             let output = token_value(usage_row, "outputTokens");
-            let total = token_value(usage_row, "totalTokens").or_else(|| match (input, output) {
-                (Some(input), Some(output)) => input.checked_add(output),
-                _ => None,
-            });
+            let total = token_value(usage_row, "totalTokens");
             let bucket = usage.entry((provider, model)).or_default();
             bucket.events += 1;
             bucket.input.add(input);
             bucket.output.add(output);
             bucket.total.add(total);
+        }
+    }
+
+    for (_, mut transitions) in task_transitions {
+        transitions.sort_by(|left, right| {
+            left.at
+                .unix_timestamp_nanos()
+                .cmp(&right.at.unix_timestamp_nanos())
+                .then(left.epoch.cmp(&right.epoch))
+                .then(left.offset.cmp(&right.offset))
+        });
+        let mut previous_state: Option<String> = None;
+        for transition in transitions {
+            let state_changed = transition.state.as_deref() != previous_state.as_deref();
+            if state_changed && transition.at >= since_time && transition.at <= generated_time {
+                match transition.state.as_deref() {
+                    Some("approved") => {
+                        completed += 1;
+                        by_class.entry(transition.class.clone()).or_default().0 += 1;
+                    }
+                    Some("cancelled") => {
+                        cancelled += 1;
+                        by_class.entry(transition.class.clone()).or_default().1 += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(state) = transition.state {
+                previous_state = Some(state);
+            }
         }
     }
 

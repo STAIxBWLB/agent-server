@@ -464,6 +464,122 @@ async fn digest_is_owner_only_group_fenced_and_preserves_unknown_metadata() {
 }
 
 #[test]
+fn digest_counts_task_state_transitions_including_external_merge_adoptions() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = SqliteStorageBackend::open(dir.path()).unwrap();
+    let generated_time = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
+        + time::Duration::milliseconds(500);
+    let started_at = at(generated_time - time::Duration::hours(1));
+    let completed_at = at(generated_time - time::Duration::minutes(30));
+    let repeated_at = at(generated_time - time::Duration::minutes(10));
+
+    for (offset, time, task_id, extras) in [
+        (
+            901,
+            started_at.as_str(),
+            81,
+            json!({"event":"assigned","state":"in_progress","class":"implement"}),
+        ),
+        (
+            902,
+            completed_at.as_str(),
+            81,
+            json!({"event":"merged outside the hub","state":"approved","class":"implement"}),
+        ),
+        (
+            903,
+            repeated_at.as_str(),
+            81,
+            json!({"event":"updated","state":"approved","class":"implement"}),
+        ),
+        (
+            904,
+            started_at.as_str(),
+            82,
+            json!({"event":"assigned","state":"in_progress","class":"test"}),
+        ),
+        (
+            905,
+            completed_at.as_str(),
+            82,
+            json!({"event":"status changed","state":"approved","class":"test"}),
+        ),
+        (
+            906,
+            started_at.as_str(),
+            83,
+            json!({"event":"assigned","state":"in_progress","class":"review"}),
+        ),
+        (
+            907,
+            completed_at.as_str(),
+            83,
+            json!({"event":"cancelled","state":"cancelled","class":"review"}),
+        ),
+    ] {
+        seed_row(
+            &storage,
+            PROJECT,
+            "machine-one",
+            event_row(PROJECT, EPOCH, offset, time, "task", Some(task_id), extras),
+        );
+    }
+
+    let groups = vec![BTreeSet::from([LineageScope::parse(&format!(
+        "project:{PROJECT}"
+    ))
+    .unwrap()])];
+    let digest = crate::digest::build_digest(&storage, &groups, "7d", generated_time).unwrap();
+    let group = &digest.groups[0];
+
+    assert_eq!(group.throughput.completed, Some(2));
+    assert_eq!(group.throughput.known_completed, 2);
+    assert_eq!(group.throughput.cancelled, Some(1));
+    assert_eq!(group.throughput.known_cancelled, 1);
+    assert_eq!(group.throughput.by_class.len(), 3);
+    assert_eq!(group.unknown_metadata.task_event_rows, 0);
+    assert_eq!(group.unknown_metadata.task_state_rows, 0);
+}
+
+#[test]
+fn digest_keeps_unreported_total_tokens_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = SqliteStorageBackend::open(dir.path()).unwrap();
+    let generated_time = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let usage_at = at(generated_time - time::Duration::minutes(30));
+    seed_row(
+        &storage,
+        PROJECT,
+        "machine-one",
+        event_row(
+            PROJECT,
+            EPOCH,
+            1_001,
+            &usage_at,
+            "usage",
+            None,
+            json!({
+                "provider":"jcode",
+                "servedModel":"reported-model",
+                "usage":{"inputTokens":12,"outputTokens":5}
+            }),
+        ),
+    );
+
+    let groups = vec![BTreeSet::from([LineageScope::parse(&format!(
+        "project:{PROJECT}"
+    ))
+    .unwrap()])];
+    let digest = crate::digest::build_digest(&storage, &groups, "7d", generated_time).unwrap();
+    let usage = &digest.groups[0].usage[0];
+
+    assert_eq!(usage.input_tokens, Some(12));
+    assert_eq!(usage.output_tokens, Some(5));
+    assert_eq!(usage.total_tokens, None);
+    assert_eq!(usage.total_token_unknown_rows, 1);
+}
+
+#[test]
 fn digest_uses_fractional_now_and_future_task_state() {
     let dir = tempfile::tempdir().unwrap();
     let storage = SqliteStorageBackend::open(dir.path()).unwrap();
