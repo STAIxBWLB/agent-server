@@ -12,7 +12,7 @@ Choose one CLI installation method. Server deployment and endpoint configuration
 
 Download the `.tar.gz` and matching `.sha256` from the [latest release](https://github.com/STAIxBWLB/agent-server/releases/latest) into an empty directory. Pick the same tag and target for both files. Use `aarch64` for Arm64 or `x86_64` for Intel/AMD, followed by `-apple-darwin` on macOS or `-unknown-linux-gnu` on Linux.
 
-Run this in that directory with `shasum` available. It stops on a checksum failure and leaves an existing executable or symlink in place.
+Run this in that directory with `shasum` available. It stops on a checksum failure and leaves an existing executable or symlink in place. To upgrade a standalone copy, move the old executable to a backup outside `PATH` and rerun this block with the new archive. If the command is a Suite launcher, use `asuite update asrv` instead.
 
 ```sh
 sh <<'SH'
@@ -44,6 +44,7 @@ Add `$HOME/.local/bin` to `PATH` in your shell profile. In the current shell, ru
 With [Agent Suite](https://github.com/STAIxBWLB/agent-suite#install) on macOS or Linux, preview the selection, then install and check which executable your shell finds.
 
 ```sh
+export PATH="$HOME/.local/bin:$PATH"
 asuite install asrv --dry-run
 asuite install asrv
 command -v asrv
