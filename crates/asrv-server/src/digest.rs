@@ -199,13 +199,12 @@ pub(crate) fn build_digest(
     storage: &dyn StorageBackend,
     groups: &[BTreeSet<LineageScope>],
     window: &str,
-    now: i64,
+    generated_time: OffsetDateTime,
 ) -> Result<DigestResponse, DigestError> {
     let seconds = window_seconds(window).ok_or(DigestError::InvalidWindow)?;
-    let since_time = OffsetDateTime::from_unix_timestamp(now - seconds as i64)
-        .map_err(|_| DigestError::InvalidTime)?;
-    let generated_time =
-        OffsetDateTime::from_unix_timestamp(now).map_err(|_| DigestError::InvalidTime)?;
+    let since_time = generated_time
+        .checked_sub(time::Duration::seconds(seconds as i64))
+        .ok_or(DigestError::InvalidTime)?;
     let since = since_time
         .format(&Rfc3339)
         .map_err(|_| DigestError::InvalidTime)?;
@@ -631,20 +630,13 @@ pub(crate) async fn digest(
             "Supply a positive interval in hours, days or weeks, up to 365 days.",
         );
     }
-    let Ok(now) = crate::unix_seconds() else {
-        return digest_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "digest_unavailable",
-            "The server clock could not provide a digest timestamp.",
-            "Check the server clock and retry.",
-        );
-    };
+    let generated_time = OffsetDateTime::now_utc();
     let storage = Arc::clone(&state.storage);
     let data_dir = state.data_dir.clone();
     let window = window.to_owned();
     match tokio::task::spawn_blocking(move || {
         let groups = crate::lineage::load_groups(&data_dir).ok_or(DigestError::InvalidGroups)?;
-        build_digest(storage.as_ref(), &groups, &window, now)
+        build_digest(storage.as_ref(), &groups, &window, generated_time)
     })
     .await
     {

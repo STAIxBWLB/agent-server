@@ -237,7 +237,8 @@ async fn digest_is_owner_only_group_fenced_and_preserves_unknown_metadata() {
     .unwrap();
     let backend = Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
     let storage: Arc<dyn StorageBackend> = backend.clone();
-    let now = OffsetDateTime::now_utc();
+    let clock = OffsetDateTime::now_utc();
+    let now = OffsetDateTime::from_unix_timestamp(clock.unix_timestamp()).unwrap();
     let current_at = at(now);
     let old_at = at(now - time::Duration::days(8));
 
@@ -463,13 +464,14 @@ async fn digest_is_owner_only_group_fenced_and_preserves_unknown_metadata() {
 }
 
 #[test]
-fn digest_excludes_future_window_rows_but_uses_latest_task_state() {
+fn digest_uses_fractional_now_and_future_task_state() {
     let dir = tempfile::tempdir().unwrap();
     let storage = SqliteStorageBackend::open(dir.path()).unwrap();
-    let now = OffsetDateTime::now_utc().unix_timestamp();
-    let generated_time = OffsetDateTime::from_unix_timestamp(now).unwrap();
+    let generated_time = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
+        + time::Duration::milliseconds(750);
     let old_at = at(generated_time - time::Duration::days(8));
-    let future_at = at(generated_time + time::Duration::days(1));
+    let current_at = at(generated_time - time::Duration::milliseconds(250));
+    let future_at = at(generated_time + time::Duration::milliseconds(125));
 
     seed_row(
         &storage,
@@ -507,6 +509,38 @@ fn digest_excludes_future_window_rows_but_uses_latest_task_state() {
             PROJECT,
             EPOCH,
             803,
+            &current_at,
+            "task",
+            Some(78),
+            json!({"event":"done","state":"approved","class":"implement"}),
+        ),
+    );
+    seed_row(
+        &storage,
+        PROJECT,
+        "machine-one",
+        event_row(
+            PROJECT,
+            EPOCH,
+            804,
+            &current_at,
+            "usage",
+            None,
+            json!({
+                "provider":"current-provider",
+                "servedModel":"current-model",
+                "usage":{"totalTokens":9}
+            }),
+        ),
+    );
+    seed_row(
+        &storage,
+        PROJECT,
+        "machine-one",
+        event_row(
+            PROJECT,
+            EPOCH,
+            805,
             &future_at,
             "usage",
             None,
@@ -522,10 +556,19 @@ fn digest_excludes_future_window_rows_but_uses_latest_task_state() {
         "project:{PROJECT}"
     ))
     .unwrap()])];
-    let digest = crate::digest::build_digest(&storage, &groups, "7d", now).unwrap();
+    let digest = crate::digest::build_digest(&storage, &groups, "7d", generated_time).unwrap();
     let group = &digest.groups[0];
 
-    assert_eq!(group.throughput.known_completed, 0);
+    assert_eq!(digest.generated_at, at(generated_time));
+    assert_eq!(group.throughput.known_completed, 1);
+    assert_eq!(group.throughput.completed, Some(1));
     assert!(group.stalled_tasks.is_empty());
-    assert!(group.usage.is_empty());
+    assert_eq!(group.usage.len(), 1);
+    assert_eq!(group.usage[0].provider.as_deref(), Some("current-provider"));
+    assert_eq!(
+        group.usage[0].served_model.as_deref(),
+        Some("current-model")
+    );
+    assert_eq!(group.usage[0].events, 1);
+    assert_eq!(group.usage[0].total_tokens, Some(9));
 }
