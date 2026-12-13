@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Accept agent-hub event exports from v0.58.0 or later, including the optional `event`, `state`, `class`, `provider` and `servedModel` fields introduced in v0.62.0. Upgrade the asrv server first, then the asrv CLI collector, then agent-hub.
+- When a replay at the same project, epoch and offset differs only by these fields, SQLite and PostgreSQL promote a stored row only when the incoming field set is a compatible strict superset. Older replays keep the fuller stored row and count as deduped; all other differences remain `entry_conflict`.
+
 ## 0.5.1
 
 - Answer MCP `server/discover` and serve stateless MCP `2026-07-28` requests for `tools/list` and `tools/call`, over stdio and `POST /v1/mcp`. A request is stateless when its `_meta` names a protocol version; without one, `tools/list` and `tools/call` behave as before, as do clients that start with `initialize`. `server/discover` is always stateless. An unsupported version returns `-32022`, a non-string version or missing `clientCapabilities` returns `-32602`, and over HTTP a header that does not match a supported version or the method and tool name in the body returns `-32020` with status 400.

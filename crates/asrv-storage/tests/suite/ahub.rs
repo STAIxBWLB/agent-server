@@ -1,4 +1,6 @@
-use asrv_storage::{AhubConflict, AhubCursorAdvance, AhubEvent, AhubIngest, StorageBackend};
+use asrv_storage::{
+    AhubConflict, AhubCursorAdvance, AhubEvent, AhubIngest, IngestReport, Result, StorageBackend,
+};
 use tempfile::TempDir;
 
 use crate::Factory;
@@ -6,8 +8,13 @@ use crate::Factory;
 const EPOCH: &str = "59e49638dfc77f63dfffdd05cbdd1119";
 const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const SHA_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
 fn event(offset: u64, sha: &'static str) -> AhubEvent<'static> {
+    event_with_row(offset, sha, "{}")
+}
+
+fn event_with_row(offset: u64, sha: &'static str, row: &'static str) -> AhubEvent<'static> {
     AhubEvent {
         epoch: EPOCH,
         offset,
@@ -18,8 +25,33 @@ fn event(offset: u64, sha: &'static str) -> AhubEvent<'static> {
         pii: offset == 0,
         private: false,
         content_sha256: sha,
-        row: "{}",
+        row,
     }
+}
+
+fn usage_event(offset: u64, sha: &'static str, row: &'static str) -> AhubEvent<'static> {
+    AhubEvent {
+        kind: "usage",
+        task_id: None,
+        ..event_with_row(offset, sha, row)
+    }
+}
+
+fn ingest_one(
+    storage: &dyn StorageBackend,
+    event: &AhubEvent<'_>,
+    now: i64,
+) -> Result<IngestReport> {
+    storage.ingest_ahub(
+        &AhubIngest {
+            machine_id: "m1",
+            project_id: "local:demo",
+            source: "ahub:local:demo",
+            events: std::slice::from_ref(event),
+            cursor: None,
+        },
+        now,
+    )
 }
 
 fn conflict(error: Box<dyn std::error::Error + Send + Sync>) -> AhubConflict {
@@ -79,7 +111,7 @@ pub fn ahub_events_dedupe_and_cursor_advances_only_from_its_expected_value(facto
     assert_eq!(conflict(stale), AhubConflict::Cursor);
 
     // A changed row at the same stream position is refused and leaves the cursor.
-    let changed = [event(0, SHA_B)];
+    let changed = [event_with_row(0, SHA_B, r#"{"changed":true}"#)];
     let error = storage
         .ingest_ahub(
             &batch(
@@ -110,4 +142,73 @@ pub fn ahub_events_dedupe_and_cursor_advances_only_from_its_expected_value(facto
         ..batch(&events, None)
     };
     assert!(storage.ingest_ahub(&other, 5).is_err());
+}
+
+const BASE_ROW: &str = r#"{"schema":"agent-hub.events-export/v1","projectId":"local:demo","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":200,"at":"2026-12-11T04:37:56.446Z","kind":"task","taskId":7,"pii":false,"private":false}"#;
+const ENRICHED_ROW: &str = r#"{"schema":"agent-hub.events-export/v1","projectId":"local:demo","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":200,"at":"2026-12-11T04:37:56.446Z","kind":"task","taskId":7,"event":"done","state":"approved","class":"implement","pii":false,"private":false}"#;
+const CHANGED_EVENT_ROW: &str = r#"{"schema":"agent-hub.events-export/v1","projectId":"local:demo","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":200,"at":"2026-12-11T04:37:56.446Z","kind":"task","taskId":7,"event":"planned","state":"approved","class":"implement","pii":false,"private":false}"#;
+const CHANGED_BASE_ROW: &str = r#"{"schema":"agent-hub.events-export/v1","projectId":"local:demo","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":200,"at":"2026-12-11T04:37:56.446Z","kind":"task","taskId":8,"event":"done","state":"approved","class":"implement","pii":false,"private":false}"#;
+const INCOMPARABLE_STORED_ROW: &str = r#"{"schema":"agent-hub.events-export/v1","projectId":"local:demo","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":201,"at":"2026-12-11T04:37:56.446Z","kind":"task","taskId":7,"event":"done","pii":false,"private":false}"#;
+const INCOMPARABLE_INCOMING_ROW: &str = r#"{"schema":"agent-hub.events-export/v1","projectId":"local:demo","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":201,"at":"2026-12-11T04:37:56.446Z","kind":"task","taskId":7,"state":"approved","pii":false,"private":false}"#;
+const BASE_USAGE_ROW: &str = r#"{"schema":"agent-hub.events-export/v1","projectId":"local:demo","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":202,"at":"2026-12-11T04:37:56.446Z","kind":"usage","usage":{"inputTokens":12},"pii":false,"private":false}"#;
+const ENRICHED_USAGE_ROW: &str = r#"{"schema":"agent-hub.events-export/v1","projectId":"local:demo","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":202,"at":"2026-12-11T04:37:56.446Z","kind":"usage","usage":{"inputTokens":12},"provider":"synthetic-provider","servedModel":"synthetic-model-1","pii":false,"private":false}"#;
+const CHANGED_USAGE_ROW: &str = r#"{"schema":"agent-hub.events-export/v1","projectId":"local:demo","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":202,"at":"2026-12-11T04:37:56.446Z","kind":"usage","usage":{"inputTokens":12},"provider":"synthetic-provider","servedModel":"synthetic-model-2","pii":false,"private":false}"#;
+
+pub fn ahub_replay_promotes_new_fields_and_dedupes_older_rows(factory: Factory) {
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    let storage: &dyn StorageBackend = storage.as_ref();
+    let old = event_with_row(200, SHA_A, BASE_ROW);
+    assert_eq!(ingest_one(storage, &old, 1).unwrap().uploaded, 1);
+
+    let enriched = event_with_row(200, SHA_B, ENRICHED_ROW);
+    let report = ingest_one(storage, &enriched, 2).unwrap();
+    assert_eq!((report.uploaded, report.deduped), (0, 1));
+
+    // A replay from an older hub keeps the richer stored row and counts as deduped.
+    assert_eq!(ingest_one(storage, &old, 3).unwrap().deduped, 1);
+
+    // The enriched row and its hash replaced the prior row: changing an overlapping
+    // event field now conflicts instead of being treated as another enrichment.
+    let changed = event_with_row(200, SHA_C, CHANGED_EVENT_ROW);
+    let failure = ingest_one(storage, &changed, 4).err().unwrap();
+    assert_eq!(conflict(failure), AhubConflict::Row);
+
+    let old_usage = usage_event(202, SHA_A, BASE_USAGE_ROW);
+    assert_eq!(ingest_one(storage, &old_usage, 5).unwrap().uploaded, 1);
+    let enriched_usage = usage_event(202, SHA_B, ENRICHED_USAGE_ROW);
+    assert_eq!(ingest_one(storage, &enriched_usage, 6).unwrap().deduped, 1);
+    assert_eq!(ingest_one(storage, &old_usage, 7).unwrap().deduped, 1);
+    let changed_model = usage_event(202, SHA_C, CHANGED_USAGE_ROW);
+    let failure = ingest_one(storage, &changed_model, 8).err().unwrap();
+    assert_eq!(conflict(failure), AhubConflict::Row);
+}
+
+pub fn ahub_replay_conflicts_on_remaining_row_and_shared_field_differences(factory: Factory) {
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    let storage: &dyn StorageBackend = storage.as_ref();
+    let old = event_with_row(200, SHA_A, BASE_ROW);
+    ingest_one(storage, &old, 1).unwrap();
+
+    let changed_base = event_with_row(200, SHA_B, CHANGED_BASE_ROW);
+    let failure = ingest_one(storage, &changed_base, 2).err().unwrap();
+    assert_eq!(conflict(failure), AhubConflict::Row);
+
+    let richer = event_with_row(200, SHA_B, ENRICHED_ROW);
+    ingest_one(storage, &richer, 3).unwrap();
+    let changed_value = event_with_row(200, SHA_C, CHANGED_EVENT_ROW);
+    let failure = ingest_one(storage, &changed_value, 4).err().unwrap();
+    assert_eq!(conflict(failure), AhubConflict::Row);
+}
+
+pub fn ahub_replay_conflicts_on_incomparable_new_field_sets(factory: Factory) {
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    let storage: &dyn StorageBackend = storage.as_ref();
+    let stored = event_with_row(201, SHA_A, INCOMPARABLE_STORED_ROW);
+    ingest_one(storage, &stored, 1).unwrap();
+    let incoming = event_with_row(201, SHA_B, INCOMPARABLE_INCOMING_ROW);
+    let failure = ingest_one(storage, &incoming, 2).err().unwrap();
+    assert_eq!(conflict(failure), AhubConflict::Row);
 }

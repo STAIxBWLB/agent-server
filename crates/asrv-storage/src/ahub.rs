@@ -44,6 +44,46 @@ pub enum AhubConflict {
     Cursor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AhubReplay {
+    KeepStored,
+    ReplaceStored,
+    Conflict,
+}
+
+const REPLAY_FIELDS: &[&str] = &["event", "state", "class", "provider", "servedModel"];
+
+/// Classify a hash-mismatched replay across the v0.62.0 export enrichment.
+///
+/// The event identity and all existing fields must be unchanged. Optional fields may
+/// only grow in one direction; an incoming strict superset enriches the stored row,
+/// while an older subset keeps the already richer stored row.
+pub(crate) fn classify_ahub_replay(stored: &str, incoming: &str) -> AhubReplay {
+    let (Ok(serde_json::Value::Object(mut stored)), Ok(serde_json::Value::Object(mut incoming))) =
+        (serde_json::from_str(stored), serde_json::from_str(incoming))
+    else {
+        return AhubReplay::Conflict;
+    };
+
+    let mut stored_only = false;
+    let mut incoming_only = false;
+    for field in REPLAY_FIELDS {
+        match (stored.remove(*field), incoming.remove(*field)) {
+            (Some(old), Some(new)) if old != new => return AhubReplay::Conflict,
+            (Some(_), None) => stored_only = true,
+            (None, Some(_)) => incoming_only = true,
+            _ => {}
+        }
+    }
+    if stored != incoming || stored_only && incoming_only {
+        AhubReplay::Conflict
+    } else if incoming_only {
+        AhubReplay::ReplaceStored
+    } else {
+        AhubReplay::KeepStored
+    }
+}
+
 impl std::fmt::Display for AhubConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {

@@ -1,6 +1,9 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::{AhubConflict, AhubIngest, IngestReport, Result, ahub::validate};
+use crate::{
+    AhubConflict, AhubIngest, IngestReport, Result,
+    ahub::{AhubReplay, classify_ahub_replay, validate},
+};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE ahub_events (
@@ -51,17 +54,34 @@ pub(super) fn ingest(
     }
     for event in batch.events {
         let offset = event.offset as i64;
-        let prior: Option<String> = tx
+        let prior: Option<(String, String)> = tx
             .query_row(
-                "SELECT content_sha256 FROM ahub_events
+                "SELECT content_sha256, row FROM ahub_events
                  WHERE project_id=?1 AND epoch=?2 AND byte_offset=?3",
                 params![batch.project_id, event.epoch, offset],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
         match prior {
-            Some(sha) if sha == event.content_sha256 => report.deduped += 1,
-            Some(_) => return Err(AhubConflict::Row.into()),
+            Some((sha, _)) if sha == event.content_sha256 => report.deduped += 1,
+            Some((_, prior_row)) => match classify_ahub_replay(&prior_row, event.row) {
+                AhubReplay::KeepStored => report.deduped += 1,
+                AhubReplay::ReplaceStored => {
+                    tx.execute(
+                        "UPDATE ahub_events SET content_sha256=?1, row=?2
+                         WHERE project_id=?3 AND epoch=?4 AND byte_offset=?5",
+                        params![
+                            event.content_sha256,
+                            event.row,
+                            batch.project_id,
+                            event.epoch,
+                            offset
+                        ],
+                    )?;
+                    report.deduped += 1;
+                }
+                AhubReplay::Conflict => return Err(AhubConflict::Row.into()),
+            },
             None => {
                 tx.execute(
                     "INSERT INTO ahub_events VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
