@@ -290,6 +290,77 @@ async fn ahub_adec_explicit_nulls_read_as_absent() {
     assert_eq!(body["error"], "invalid_ahub_bundle");
 }
 
+/// #115 AC6 over HTTP: a stored `adecApplied: false` refuses `true`, a changed `adecId`
+/// alone is refused, the unchanged original still dedupes, and explicit null behaves
+/// exactly like omission, including a flag without an ID.
+#[tokio::test]
+async fn ahub_adec_http_replay_conflicts_and_dedupes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token) = app(dir.path());
+    let push = |rows: Vec<serde_json::Value>| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":rows});
+            call(&app, &token, "POST", "/v1/ingest/ahub", Some(bundle)).await
+        }
+    };
+    let mut original = adec_rows()[0].clone();
+    original["adecApplied"] = json!(false);
+    let (status, counts) = push(vec![original.clone()]).await;
+    assert_eq!(status, StatusCode::OK, "{counts}");
+    assert_eq!(counts["uploaded"], 1);
+
+    let mut applied = original.clone();
+    applied["adecApplied"] = json!(true);
+    let mut changed_id = original.clone();
+    changed_id["adecId"] = json!("fedcba9876543210fedcba9876543210");
+    for changed in [applied, changed_id] {
+        let (status, body) = push(vec![changed]).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "entry_conflict");
+    }
+    let (status, counts) = push(vec![original]).await;
+    assert_eq!(status, StatusCode::OK, "{counts}");
+    assert_eq!(
+        (counts["uploaded"].clone(), counts["deduped"].clone()),
+        (json!(0), json!(1))
+    );
+
+    // Explicit null and omission store the same row: each form dedupes the other.
+    let rows = adec_rows();
+    let id_only = rows[1].clone();
+    let mut id_null_flag = id_only.clone();
+    id_null_flag["adecApplied"] = json!(null);
+    let bare = rows[2].clone();
+    let mut bare_nulls = bare.clone();
+    bare_nulls["adecId"] = json!(null);
+    bare_nulls["adecApplied"] = json!(null);
+    let (status, counts) = push(vec![id_null_flag.clone(), bare_nulls.clone()]).await;
+    assert_eq!(status, StatusCode::OK, "{counts}");
+    assert_eq!(counts["uploaded"], 2);
+    for rows in [vec![id_only, bare], vec![id_null_flag, bare_nulls]] {
+        let (status, counts) = push(rows).await;
+        assert_eq!(status, StatusCode::OK, "{counts}");
+        assert_eq!(
+            (counts["uploaded"].clone(), counts["deduped"].clone()),
+            (json!(0), json!(2))
+        );
+    }
+
+    // A non-null flag without an ID is refused whether the ID is omitted or null.
+    for id in [None, Some(json!(null))] {
+        let mut orphan = rows[2].clone();
+        orphan["adecApplied"] = json!(true);
+        if let Some(id) = id {
+            orphan["adecId"] = id;
+        }
+        let (status, body) = push(vec![orphan]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "invalid_ahub_bundle");
+    }
+}
+
 #[tokio::test]
 async fn ahub_adec_id_is_screened() {
     let dir = tempfile::tempdir().unwrap();
