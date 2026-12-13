@@ -65,7 +65,15 @@ pub(crate) enum AhubReplay {
     Conflict,
 }
 
-const REPLAY_FIELDS: &[&str] = &["event", "state", "class", "provider", "servedModel"];
+const REPLAY_FIELDS: &[&str] = &[
+    "event",
+    "state",
+    "class",
+    "provider",
+    "servedModel",
+    "adecId",
+    "adecApplied",
+];
 
 /// Classify a hash-mismatched replay across the v0.62.0 export enrichment.
 ///

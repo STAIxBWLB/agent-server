@@ -133,6 +133,28 @@ mod sqlite_backend {
         core_cases!(sqlite, true);
     }
 
+    #[test]
+    fn ahub_legacy_fixture_rows_persist_verbatim() {
+        crate::ahub::ahub_legacy_fixture_rows_persist_verbatim(sqlite, stored_ahub);
+    }
+
+    #[test]
+    fn ahub_adec_route_replays_persist_the_fuller_row() {
+        crate::ahub::ahub_adec_route_replays_persist_the_fuller_row(sqlite, stored_ahub);
+    }
+
+    fn stored_ahub(data: &TempDir, project: &str, offset: u64) -> Option<(String, String)> {
+        use rusqlite::OptionalExtension;
+        connection(data)
+            .query_row(
+                "SELECT content_sha256, row FROM ahub_events WHERE project_id=?1 AND byte_offset=?2",
+                rusqlite::params![project, offset as i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .unwrap()
+    }
+
     fn connection(data: &TempDir) -> rusqlite::Connection {
         rusqlite::Connection::open(data.path().join("server.db")).unwrap()
     }
@@ -205,6 +227,7 @@ mod sqlite_backend {
             ahub_replay_promotes_new_fields_and_dedupes_older_rows,
             ahub_replay_conflicts_on_remaining_row_and_shared_field_differences,
             ahub_replay_conflicts_on_incomparable_new_field_sets,
+            ahub_replay_covers_adec_route_fields,
             ahub_digest_rows_keep_task_history_and_usage_rows
         );
     }
@@ -260,6 +283,30 @@ mod postgres_backend {
             Sha256::digest(data.path().as_os_str().as_encoded_bytes())
         );
         format!("asrv_test_{}", &hash[..24])
+    }
+
+    #[test]
+    fn ahub_legacy_fixture_rows_persist_verbatim() {
+        if enabled() {
+            crate::ahub::ahub_legacy_fixture_rows_persist_verbatim(postgres, stored_ahub);
+        }
+    }
+
+    #[test]
+    fn ahub_adec_route_replays_persist_the_fuller_row() {
+        if enabled() {
+            crate::ahub::ahub_adec_route_replays_persist_the_fuller_row(postgres, stored_ahub);
+        }
+    }
+
+    fn stored_ahub(data: &TempDir, project: &str, offset: u64) -> Option<(String, String)> {
+        client(data)
+            .query_opt(
+                "SELECT content_sha256, \"row\" FROM ahub_events WHERE project_id=$1 AND byte_offset=$2",
+                &[&project, &(offset as i64)],
+            )
+            .unwrap()
+            .map(|row| (row.get(0), row.get(1)))
     }
 
     fn client(data: &TempDir) -> ::postgres::Client {
@@ -341,6 +388,7 @@ mod postgres_backend {
             ahub_replay_promotes_new_fields_and_dedupes_older_rows,
             ahub_replay_conflicts_on_remaining_row_and_shared_field_differences,
             ahub_replay_conflicts_on_incomparable_new_field_sets,
+            ahub_replay_covers_adec_route_fields,
             ahub_digest_rows_keep_task_history_and_usage_rows
         );
     }

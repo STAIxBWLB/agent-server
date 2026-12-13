@@ -381,6 +381,20 @@ mod tests {
     }
 
     #[test]
+    fn parses_and_canonically_preserves_adec_route_fields() {
+        const ADEC_FIXTURE: &str =
+            include_str!("../../../tests/fixtures/ahub-adec-route-page.jsonl");
+        let page = parse_page(&output(ADEC_FIXTURE, 0)).ok().unwrap();
+        assert_eq!(page.rows.len(), 3);
+        assert_eq!(page.rows[0].adec_applied, Some(true));
+        assert!(page.rows[1].adec_id.is_some() && page.rows[1].adec_applied.is_none());
+        assert!(page.rows[2].adec_id.is_none());
+        for (row, line) in page.rows.iter().zip(ADEC_FIXTURE.lines()) {
+            assert_eq!(serde_json::to_string(row).unwrap(), line);
+        }
+    }
+
+    #[test]
     fn refuses_text_mixed_projects_refusals_and_missing_trailers() {
         let with_text =
             PAGE_FIXTURE.replacen("\"kind\":\"task\"", "\"kind\":\"task\",\"body\":\"x\"", 1);

@@ -67,6 +67,10 @@ pub struct AhubRow {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adec_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adec_applied: Option<bool>,
     pub pii: bool,
     pub private: bool,
 }
@@ -122,7 +126,9 @@ pub fn ahub_row_valid(row: &AhubRow, project: &str) -> bool {
                 && row.state.is_none()
                 && row.class.is_none()
                 && row.provider.is_none()
-                && row.served_model.is_none())
+                && row.served_model.is_none()
+                && row.adec_id.is_none()
+                && row.adec_applied.is_none())
         && row
             .event
             .as_deref()
@@ -143,6 +149,14 @@ pub fn ahub_row_valid(row: &AhubRow, project: &str) -> bool {
             .served_model
             .as_deref()
             .is_none_or(|value| row.kind == "usage" && valid_model_label(value))
+        && row.adec_id.as_deref().is_none_or(|id| {
+            row.kind == "route"
+                && id.len() == 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        && (row.adec_applied.is_none() || row.adec_id.is_some())
 }
 
 const TASK_EVENTS: &[&str] = &[
@@ -223,6 +237,7 @@ pub fn screen_ahub(row: &AhubRow, policy: &ScreenPolicy) -> Result<(), asrv_inde
     text.extend(row.turn_id.as_deref());
     text.extend(row.provider.as_deref());
     text.extend(row.served_model.as_deref());
+    text.extend(row.adec_id.as_deref());
     match screen_item(
         ScreenItem {
             text: &text,
@@ -354,5 +369,47 @@ pub(crate) async fn ahub_cursor(
     match response {
         Ok(Ok(cursor)) => Json(AhubCursorState { cursor }).into_response(),
         _ => error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const V058_PAGE: &str =
+        include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.58.0-page.jsonl");
+    const V062_PAGE: &str =
+        include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.62.0-page.jsonl");
+    const ROTATED_PAGE: &str =
+        include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.58.0-rotated.jsonl");
+
+    /// Content hashes of the pre-#115 fixture rows, pinned so optional ADEc fields
+    /// never change the hash of a row that lacks them.
+    const LEGACY_HASHES: &[&str] = &[
+        "391c64f2690ebac0a8dc19a48f3b01ef9d1546cd44eb6e89837c22a5ed9dbe79",
+        "e9180d420624c29c893cfafcc6f2536cc08f88dbe3942b352352447ae2125018",
+        "5ad0d9f6a0515c1a79ac6451f7efe17338e6697a8d451a4a7206cb700f3f80be",
+        "d8d0fdc437c7257971a0ac06a833022299176561031c76d2ece6bc1bc1338678",
+        "9ee13ddec23f8cf1eab1282524a5e7a7e45b3ee16530cbc9feefb2a88d4af9fb",
+        "9bdfc75e3528b3d1c2a1703b7561fe4ed7723dcb6d4293602c9f93ff9af5c202",
+        "e3b545f94f1bcf327e6423e3c5fb0cd8d02799535bab09365cbbc1b97067f112",
+        "ef22d6482602f1035f2d2361a533560ca34189178354086b21c4b2b244c59080",
+    ];
+
+    #[test]
+    fn legacy_fixture_rows_keep_their_content_hashes() {
+        let hashes: Vec<String> = V058_PAGE
+            .lines()
+            .chain(V062_PAGE.lines())
+            .chain(ROTATED_PAGE.lines())
+            .filter(|line| !line.contains(r#""type":"trailer""#))
+            .map(|line| {
+                let row: AhubRow = serde_json::from_str(line).unwrap();
+                let (hash, json) = content_hash(&row);
+                assert_eq!(json, line);
+                hash
+            })
+            .collect();
+        assert_eq!(hashes, LEGACY_HASHES);
     }
 }
