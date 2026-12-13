@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
 - Accept agent-hub event exports from v0.58.0 or later, including the optional `event`, `state`, `class`, `provider` and `servedModel` fields introduced in v0.62.0. Upgrade the asrv server first, then the asrv CLI collector, then agent-hub.
 - When a replay at the same project, epoch and offset differs only by these fields, SQLite and PostgreSQL promote a stored row only when the incoming field set is a compatible strict superset. Older replays keep the fuller stored row and count as deduped; all other differences remain `entry_conflict`.
 - Add owner-only `GET /v1/insights/digest` and `asrv digest` summaries for configured insight groups, with shared CLI report output by default and structured JSON through `--json`.
+- Draft skill candidates from repeated failures when `activeSkillMiner` names a provider in `llmProviders`; drafting is off by default. The worker clusters `amem` failure entries and settled `arev` findings inside each configured `insightGroups` entry, sends private or PII clusters only to an on-prem provider, and cites every source. Owners review drafts with `GET /v1/insights/skill-candidates` and `POST /v1/insights/skill-candidates/{id}`. A decision changes only the candidate status.
+- Store the `kind` and `task` of pushed amem entries. Pushing the same entries again fills missing values without overwriting stored ones or queuing new embeddings.
+- SQLite migrations 24 to 27 and PostgreSQL migrations 16 to 19 run on first start, and `asrv storage migrate` accepts SQLite schemas 13 through 27. Earlier releases refuse the upgraded schema, so back up the data directory or the PostgreSQL database before upgrading.
 
 ## 0.5.1
 
