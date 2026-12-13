@@ -15,10 +15,13 @@ Download the `.tar.gz` and matching `.sha256` from the [latest release](https://
 Run this in that directory with `shasum` available. It stops on a checksum failure and leaves an existing executable or symlink in place.
 
 ```sh
-(
+sh <<'SH'
   set -eu
   set -- asrv-v*.tar.gz
-  [ "$#" -eq 1 ] && [ -f "$1" ] || exit 1
+  if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+    echo "Download exactly one asrv-v*.tar.gz archive and its .sha256 file into this directory" >&2
+    exit 1
+  fi
   stem=${1%.tar.gz}
   shasum -a 256 -c "$stem.sha256" || exit 1
   tar -xzf "$1" asrv
@@ -31,7 +34,7 @@ Run this in that directory with `shasum` available. It stops on a checksum failu
   install -m 755 asrv "$dest"
   export PATH="$HOME/.local/bin:$PATH"
   asrv --help
-)
+SH
 ```
 
 Add `$HOME/.local/bin` to `PATH` in your shell profile. In the current shell, run `export PATH="$HOME/.local/bin:$PATH"`.
@@ -44,10 +47,10 @@ With [Agent Suite](https://github.com/STAIxBWLB/agent-suite#install) on macOS or
 asuite install asrv --dry-run
 asuite install asrv
 command -v asrv
-asrv --help
+asrv version
 ```
 
-Keep `$HOME/.local/bin` on `PATH`. If another copy takes precedence, check its location before updating. Use `asuite update asrv` for the Suite-managed copy.
+Keep `$HOME/.local/bin` on `PATH`. Compare `asrv version` with the active version in `asuite list`. Suite preserves an existing standalone executable even if it has the same path as the intended launcher. If the installer reports that it kept your file, back up that standalone file outside PATH and rerun `asuite install asrv` with the destination free. Verify the version again. Use `asuite update asrv` for the managed copy.
 
 ### Release contents
 
