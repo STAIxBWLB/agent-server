@@ -37,6 +37,15 @@ fn usage_event(offset: u64, sha: &'static str, row: &'static str) -> AhubEvent<'
     }
 }
 
+fn route_event(offset: u64, sha: &'static str, row: &'static str) -> AhubEvent<'static> {
+    AhubEvent {
+        kind: "route",
+        task_id: None,
+        turn_id: Some("turn-1"),
+        ..event_with_row(offset, sha, row)
+    }
+}
+
 fn ingest_one(
     storage: &dyn StorageBackend,
     event: &AhubEvent<'_>,
@@ -273,4 +282,37 @@ pub fn ahub_digest_rows_keep_task_history_and_usage_rows(factory: Factory) {
     assert_eq!(rows[2].row, NEW_USAGE_ROW);
     assert_eq!(rows[3].row, OFFSET_USAGE_ROW);
     assert_eq!(rows[4].row, BAD_USAGE_ROW);
+}
+
+const BASE_ROUTE_ROW: &str = r#"{"schema":"agent-hub.events-export/v1","projectId":"local:demo","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":203,"at":"2026-12-11T04:37:56.446Z","kind":"route","turnId":"turn-1","pii":false,"private":false}"#;
+const ADEC_ID_ROUTE_ROW: &str = r#"{"schema":"agent-hub.events-export/v1","projectId":"local:demo","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":203,"at":"2026-12-11T04:37:56.446Z","kind":"route","turnId":"turn-1","adecId":"0123456789abcdef0123456789abcdef","pii":false,"private":false}"#;
+const ADEC_FULL_ROUTE_ROW: &str = r#"{"schema":"agent-hub.events-export/v1","projectId":"local:demo","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":203,"at":"2026-12-11T04:37:56.446Z","kind":"route","turnId":"turn-1","adecId":"0123456789abcdef0123456789abcdef","adecApplied":true,"pii":false,"private":false}"#;
+const ADEC_CHANGED_APPLIED_ROW: &str = r#"{"schema":"agent-hub.events-export/v1","projectId":"local:demo","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":203,"at":"2026-12-11T04:37:56.446Z","kind":"route","turnId":"turn-1","adecId":"0123456789abcdef0123456789abcdef","adecApplied":false,"pii":false,"private":false}"#;
+const ADEC_CHANGED_ID_ROW: &str = r#"{"schema":"agent-hub.events-export/v1","projectId":"local:demo","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":203,"at":"2026-12-11T04:37:56.446Z","kind":"route","turnId":"turn-1","adecId":"fedcba9876543210fedcba9876543210","pii":false,"private":false}"#;
+const SHA_D: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+pub fn ahub_replay_covers_adec_route_fields(factory: Factory) {
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    let storage: &dyn StorageBackend = storage.as_ref();
+    let base = route_event(203, SHA_A, BASE_ROUTE_ROW);
+    assert_eq!(ingest_one(storage, &base, 1).unwrap().uploaded, 1);
+
+    // A richer replay adds adecId, then adecApplied, to the stored row.
+    let with_id = route_event(203, SHA_B, ADEC_ID_ROUTE_ROW);
+    assert_eq!(ingest_one(storage, &with_id, 2).unwrap().deduped, 1);
+    let full = route_event(203, SHA_C, ADEC_FULL_ROUTE_ROW);
+    assert_eq!(ingest_one(storage, &full, 3).unwrap().deduped, 1);
+
+    // Older replays keep the fuller stored row.
+    assert_eq!(ingest_one(storage, &with_id, 4).unwrap().deduped, 1);
+    assert_eq!(ingest_one(storage, &base, 5).unwrap().deduped, 1);
+    assert_eq!(ingest_one(storage, &full, 6).unwrap().deduped, 1);
+
+    // A changed value conflicts.
+    for row in [ADEC_CHANGED_APPLIED_ROW, ADEC_CHANGED_ID_ROW] {
+        let changed = route_event(203, SHA_D, row);
+        let failure = ingest_one(storage, &changed, 7).err().unwrap();
+        assert_eq!(conflict(failure), AhubConflict::Row);
+    }
 }

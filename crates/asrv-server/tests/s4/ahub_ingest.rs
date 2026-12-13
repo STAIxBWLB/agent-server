@@ -6,6 +6,7 @@ use super::*;
 
 const PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.58.0-page.jsonl");
 const V062_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.62.0-page.jsonl");
+const ADEC_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-adec-route-page.jsonl");
 const PROJECT: &str = "local:0123456789abcdef";
 
 async fn call(
@@ -153,6 +154,90 @@ async fn ahub_v062_optional_fields_round_trip_and_dedupe() {
     assert_eq!(status, StatusCode::OK, "{counts}");
     assert_eq!(counts["uploaded"].as_u64(), Some(0));
     assert_eq!(counts["deduped"].as_u64(), Some(2));
+}
+
+fn adec_rows() -> Vec<serde_json::Value> {
+    let mut lines: Vec<serde_json::Value> = ADEC_PAGE
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    lines.pop().unwrap();
+    lines
+}
+
+#[tokio::test]
+async fn ahub_adec_route_fields_round_trip_and_dedupe() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token) = app(dir.path());
+    let rows = adec_rows();
+    assert_eq!(rows[0]["adecApplied"], json!(true));
+    assert!(rows[1].get("adecId").is_some() && rows[1].get("adecApplied").is_none());
+    assert!(rows[2].get("adecId").is_none());
+    let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":rows});
+    let (status, counts) = call(
+        &app,
+        &token,
+        "POST",
+        "/v1/ingest/ahub",
+        Some(bundle.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{counts}");
+    assert_eq!(counts["uploaded"].as_u64(), Some(3));
+    let (status, counts) = call(&app, &token, "POST", "/v1/ingest/ahub", Some(bundle)).await;
+    assert_eq!(status, StatusCode::OK, "{counts}");
+    assert_eq!(counts["uploaded"].as_u64(), Some(0));
+    assert_eq!(counts["deduped"].as_u64(), Some(3));
+}
+
+#[tokio::test]
+async fn ahub_adec_route_fields_are_refused_out_of_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token) = app(dir.path());
+    let rows = adec_rows();
+    let (v062, _) = v062_rows();
+    let mut cases = Vec::new();
+    let mut unknown = rows.clone();
+    unknown[0]["adecMargin"] = json!(1);
+    cases.push(unknown);
+    for bad in [
+        json!("0123456789ABCDEF0123456789ABCDEF"),
+        json!("0123456789abcdef"),
+        json!("0123456789abcdef0123456789abcdefaa"),
+        json!("g123456789abcdef0123456789abcdef"),
+        json!(7),
+    ] {
+        let mut malformed = rows.clone();
+        malformed[0]["adecId"] = bad;
+        cases.push(malformed);
+    }
+    let mut applied_alone = rows.clone();
+    applied_alone[2]["adecApplied"] = json!(false);
+    cases.push(applied_alone);
+    let mut applied_text = rows.clone();
+    applied_text[0]["adecApplied"] = json!("true");
+    cases.push(applied_text);
+    for index in [0, 1] {
+        let mut other_kind = v062.clone();
+        other_kind[index]["adecId"] = json!("0123456789abcdef0123456789abcdef");
+        cases.push(other_kind);
+        let mut other_kind = v062.clone();
+        other_kind[index]["adecId"] = json!("0123456789abcdef0123456789abcdef");
+        other_kind[index]["adecApplied"] = json!(true);
+        cases.push(other_kind);
+    }
+    let mut pii_id = rows.clone();
+    pii_id[1]["pii"] = json!(true);
+    cases.push(pii_id);
+    let mut pii_both = rows.clone();
+    pii_both[0]["pii"] = json!(true);
+    cases.push(pii_both);
+    for rows in cases {
+        let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":rows});
+        let (status, body) = call(&app, &token, "POST", "/v1/ingest/ahub", Some(bundle)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "invalid_ahub_bundle");
+    }
 }
 
 #[tokio::test]

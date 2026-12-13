@@ -1,0 +1,4 @@
+{"schema":"agent-hub.events-export/v1","projectId":"local:0123456789abcdef","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":0,"at":"2026-12-13T00:00:00.000Z","kind":"route","turnId":"turn-1","adecId":"0123456789abcdef0123456789abcdef","adecApplied":true,"pii":false,"private":false}
+{"schema":"agent-hub.events-export/v1","projectId":"local:0123456789abcdef","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":310,"at":"2026-12-13T00:00:01.000Z","kind":"route","turnId":"turn-2","adecId":"fedcba9876543210fedcba9876543210","pii":false,"private":false}
+{"schema":"agent-hub.events-export/v1","projectId":"local:0123456789abcdef","epoch":"59e49638dfc77f63dfffdd05cbdd1119","offset":590,"at":"2026-12-13T00:00:02.000Z","kind":"route","turnId":"turn-3","pii":false,"private":false}
+{"type":"trailer","schema":"agent-hub.events-export/v1","exported":3,"nextCursor":"eyJlcG9jaCI6IjU5ZTQ5NjM4ZGZjNzdmNjNkZmZmZGQwNWNiZGQxMTE5Iiwib2Zmc2V0Ijo4MzB9","complete":true}

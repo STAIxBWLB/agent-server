@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Accept the optional `adecId` and `adecApplied` fields on agent-hub `route` rows, exported by the first agent-hub release after v0.63.0 under the unchanged `agent-hub.events-export/v1` schema. `adecId` must be 32 lowercase hex characters, `adecApplied` only comes with it, and neither appears on another row kind or on a `pii: true` row. Rows without them keep their content hashes. Supported agent-hub versions stay v0.58.0 or later. Upgrade the asrv server first, then the asrv CLI collector, then agent-hub.
+- Replays at the same project, epoch and offset may add `adecId` and `adecApplied` on SQLite and PostgreSQL; older replays keep the fuller stored row and a changed value is `entry_conflict`. No migration.
+
 ## 0.6.0
 
 - Accept agent-hub event exports from v0.58.0 or later, including the optional `event`, `state`, `class`, `provider` and `servedModel` fields introduced in v0.62.0. Upgrade the asrv server first, then the asrv CLI collector, then agent-hub.
