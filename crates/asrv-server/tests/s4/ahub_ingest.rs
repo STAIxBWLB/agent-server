@@ -258,6 +258,38 @@ async fn ahub_v062_provider_and_served_model_are_screened() {
     }
 }
 
+/// Explicit JSON nulls are read as absent, the same as for the v0.62.0 fields: the row
+/// is stored without the key under the hash of the absent form. A null `adecId` still
+/// makes a present `adecApplied` an orphan and is refused.
+#[tokio::test]
+async fn ahub_adec_explicit_nulls_read_as_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token) = app(dir.path());
+    let mut rows = adec_rows();
+    rows[1]["adecApplied"] = json!(null);
+    rows[2]["adecId"] = json!(null);
+    rows[2]["adecApplied"] = json!(null);
+    let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":rows});
+    let (status, counts) = call(&app, &token, "POST", "/v1/ingest/ahub", Some(bundle)).await;
+    assert_eq!(status, StatusCode::OK, "{counts}");
+    assert_eq!(counts["uploaded"], 3);
+    // The fixture without nulls has the same content hashes: a pure dedupe.
+    let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":adec_rows()});
+    let (status, counts) = call(&app, &token, "POST", "/v1/ingest/ahub", Some(bundle)).await;
+    assert_eq!(status, StatusCode::OK, "{counts}");
+    assert_eq!(
+        (counts["uploaded"].clone(), counts["deduped"].clone()),
+        (json!(0), json!(3))
+    );
+
+    let mut orphan = adec_rows();
+    orphan[0]["adecId"] = json!(null);
+    let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":orphan});
+    let (status, body) = call(&app, &token, "POST", "/v1/ingest/ahub", Some(bundle)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_ahub_bundle");
+}
+
 #[tokio::test]
 async fn ahub_adec_id_is_screened() {
     let dir = tempfile::tempdir().unwrap();

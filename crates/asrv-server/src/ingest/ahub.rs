@@ -380,6 +380,8 @@ mod tests {
         include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.58.0-page.jsonl");
     const V062_PAGE: &str =
         include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.62.0-page.jsonl");
+    const ROTATED_PAGE: &str =
+        include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.58.0-rotated.jsonl");
 
     /// Content hashes of the pre-#115 fixture rows, pinned so optional ADEc fields
     /// never change the hash of a row that lacks them.
@@ -390,6 +392,8 @@ mod tests {
         "d8d0fdc437c7257971a0ac06a833022299176561031c76d2ece6bc1bc1338678",
         "9ee13ddec23f8cf1eab1282524a5e7a7e45b3ee16530cbc9feefb2a88d4af9fb",
         "9bdfc75e3528b3d1c2a1703b7561fe4ed7723dcb6d4293602c9f93ff9af5c202",
+        "e3b545f94f1bcf327e6423e3c5fb0cd8d02799535bab09365cbbc1b97067f112",
+        "ef22d6482602f1035f2d2361a533560ca34189178354086b21c4b2b244c59080",
     ];
 
     #[test]
@@ -397,6 +401,7 @@ mod tests {
         let hashes: Vec<String> = V058_PAGE
             .lines()
             .chain(V062_PAGE.lines())
+            .chain(ROTATED_PAGE.lines())
             .filter(|line| !line.contains(r#""type":"trailer""#))
             .map(|line| {
                 let row: AhubRow = serde_json::from_str(line).unwrap();

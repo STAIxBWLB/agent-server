@@ -316,3 +316,160 @@ pub fn ahub_replay_covers_adec_route_fields(factory: Factory) {
         assert_eq!(conflict(failure), AhubConflict::Row);
     }
 }
+
+/// Reads the persisted `(content_sha256, row)` at a stream position straight from the
+/// backend's table, so tests observe storage rather than ingest counters.
+pub type AhubStored = fn(&TempDir, &str, u64) -> Option<(String, String)>;
+
+const LEGACY_PAGES: [&str; 3] = [
+    include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.58.0-page.jsonl"),
+    include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.58.0-rotated.jsonl"),
+    include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.62.0-page.jsonl"),
+];
+const ADEC_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-adec-route-page.jsonl");
+
+fn sha(row: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(row.as_bytes()))
+}
+
+/// Ingest one fixture line verbatim, attributed like the server does.
+fn ingest_line(storage: &dyn StorageBackend, line: &str, now: i64) -> Result<IngestReport> {
+    let value: serde_json::Value = serde_json::from_str(line).unwrap();
+    let project = value["projectId"].as_str().unwrap();
+    let hash = sha(line);
+    let event = AhubEvent {
+        epoch: value["epoch"].as_str().unwrap(),
+        offset: value["offset"].as_u64().unwrap(),
+        at: value["at"].as_str().unwrap(),
+        kind: value["kind"].as_str().unwrap(),
+        task_id: value["taskId"].as_u64(),
+        turn_id: value["turnId"].as_str(),
+        pii: value["pii"].as_bool().unwrap(),
+        private: value["private"].as_bool().unwrap(),
+        content_sha256: &hash,
+        row: line,
+    };
+    let source = format!("ahub:{project}");
+    storage.ingest_ahub(
+        &AhubIngest {
+            machine_id: "m1",
+            project_id: project,
+            source: &source,
+            events: std::slice::from_ref(&event),
+            cursor: None,
+        },
+        now,
+    )
+}
+
+fn rows_of(page: &str) -> Vec<&str> {
+    page.lines()
+        .filter(|line| !line.contains(r#""type":"trailer""#))
+        .collect()
+}
+
+fn offset_of(line: &str) -> u64 {
+    serde_json::from_str::<serde_json::Value>(line).unwrap()["offset"]
+        .as_u64()
+        .unwrap()
+}
+
+/// Every legacy fixture row, the rotated page's token rows included, is persisted
+/// byte-for-byte under its own content hash and dedupes on replay.
+pub fn ahub_legacy_fixture_rows_persist_verbatim(factory: Factory, stored: AhubStored) {
+    let project = "local:0123456789abcdef";
+    let lines: Vec<&str> = LEGACY_PAGES.iter().flat_map(|page| rows_of(page)).collect();
+    assert_eq!(lines.len(), 8);
+    // The v0.58.0 and v0.62.0 pages share offset 0 and 176 of one epoch; each page
+    // gets its own store so no row is mistaken for a replay of another.
+    for page in LEGACY_PAGES {
+        let data = TempDir::new().unwrap();
+        let storage = factory(&data);
+        let storage: &dyn StorageBackend = storage.as_ref();
+        for line in rows_of(page) {
+            assert_eq!(ingest_line(storage, line, 1).unwrap().uploaded, 1, "{line}");
+            let expected = Some((sha(line), line.to_owned()));
+            assert_eq!(stored(&data, project, offset_of(line)), expected);
+            assert_eq!(ingest_line(storage, line, 2).unwrap().deduped, 1);
+            assert_eq!(stored(&data, project, offset_of(line)), expected);
+        }
+    }
+}
+
+/// Persisted route rows across richer and reverse replays: the stored row is read after
+/// the first ingest and after every older replay, before any richer row is sent again.
+pub fn ahub_adec_route_replays_persist_the_fuller_row(factory: Factory, stored: AhubStored) {
+    let project = "local:0123456789abcdef";
+    let rows = rows_of(ADEC_PAGE);
+    let full = rows[0];
+    let offset = offset_of(full);
+    // Older exports in the exporter's canonical field order.
+    let id_only = full.replace(r#","adecApplied":true"#, "");
+    let bare = id_only.replace(r#","adecId":"0123456789abcdef0123456789abcdef""#, "");
+    assert!(id_only != full && bare != id_only && !bare.contains("adec"));
+    let changed_applied = full.replace(r#""adecApplied":true"#, r#""adecApplied":false"#);
+    let changed_id = full.replace(
+        "0123456789abcdef0123456789abcdef",
+        "fedcba9876543210fedcba9876543210",
+    );
+    assert!(changed_applied != full && changed_id != full);
+    let at = |data: &TempDir| stored(data, project, offset);
+    let row = |line: &str| Some((sha(line), line.to_owned()));
+
+    // Every fixture row persists verbatim, including the one without ADEc fields.
+    {
+        let data = TempDir::new().unwrap();
+        let storage = factory(&data);
+        for line in &rows {
+            assert_eq!(ingest_line(storage.as_ref(), line, 1).unwrap().uploaded, 1);
+            assert_eq!(stored(&data, project, offset_of(line)), row(line));
+        }
+    }
+
+    // Stepwise enrichment, bare -> id only -> full, with reverse replays inspected
+    // before the next richer row.
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    let storage: &dyn StorageBackend = storage.as_ref();
+    assert_eq!(ingest_line(storage, &bare, 1).unwrap().uploaded, 1);
+    assert_eq!(at(&data), row(&bare));
+    assert_eq!(ingest_line(storage, &id_only, 2).unwrap().deduped, 1);
+    assert_eq!(at(&data), row(&id_only));
+    assert_eq!(ingest_line(storage, &bare, 3).unwrap().deduped, 1);
+    assert_eq!(at(&data), row(&id_only));
+    assert_eq!(ingest_line(storage, full, 4).unwrap().deduped, 1);
+    assert_eq!(at(&data), row(full));
+    assert_eq!(ingest_line(storage, &id_only, 5).unwrap().deduped, 1);
+    assert_eq!(at(&data), row(full));
+    assert_eq!(ingest_line(storage, &bare, 6).unwrap().deduped, 1);
+    assert_eq!(at(&data), row(full));
+    assert_eq!(ingest_line(storage, full, 7).unwrap().deduped, 1);
+    assert_eq!(at(&data), row(full));
+
+    // Changed values conflict and leave the stored row untouched.
+    for line in [&changed_applied, &changed_id] {
+        let failure = ingest_line(storage, line, 8).err().unwrap();
+        assert_eq!(conflict(failure), AhubConflict::Row);
+        assert_eq!(at(&data), row(full));
+    }
+
+    // Direct jump bare -> full, then reverse replays.
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    let storage: &dyn StorageBackend = storage.as_ref();
+    ingest_line(storage, &bare, 1).unwrap();
+    assert_eq!(ingest_line(storage, full, 2).unwrap().deduped, 1);
+    assert_eq!(at(&data), row(full));
+    assert_eq!(ingest_line(storage, &bare, 3).unwrap().deduped, 1);
+    assert_eq!(at(&data), row(full));
+
+    // A stored id-only row refuses a changed id even when the incoming row is richer.
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    let storage: &dyn StorageBackend = storage.as_ref();
+    ingest_line(storage, &id_only, 1).unwrap();
+    let failure = ingest_line(storage, &changed_id, 2).err().unwrap();
+    assert_eq!(conflict(failure), AhubConflict::Row);
+    assert_eq!(at(&data), row(&id_only));
+}
