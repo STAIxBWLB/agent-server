@@ -404,6 +404,10 @@ mod tests {
         // Synthetic exportEvents pages from agent-hub v0.65.0 (f6fa5996c02c).
         for (fixture, count) in [
             (
+                include_str!("../../../tests/fixtures/ahub-v0.65.0-one-of-eleven.jsonl"),
+                1,
+            ),
+            (
                 include_str!("../../../tests/fixtures/ahub-v0.65.0-spec.jsonl"),
                 7,
             ),

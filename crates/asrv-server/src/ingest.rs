@@ -1,4 +1,5 @@
 pub mod capture;
+mod legacy_float;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;

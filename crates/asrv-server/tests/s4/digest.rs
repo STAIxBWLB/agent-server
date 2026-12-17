@@ -39,6 +39,7 @@ fn seed_row(storage: &dyn StorageBackend, project: &str, machine: &str, row: Val
         turn_id: turn_id.as_deref(),
         pii: row["pii"].as_bool().unwrap_or(false),
         private: row["private"].as_bool().unwrap_or(false),
+        legacy_sha256: &[],
         content_sha256: &sha,
         row: &encoded,
     };

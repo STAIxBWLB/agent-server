@@ -57,7 +57,7 @@ pub(super) fn ingest(
             &[&batch.project_id, &event.epoch, &offset],
         )?;
         let sha: String = prior.get(0);
-        if sha != event.content_sha256 {
+        if sha != event.content_sha256 && !event.legacy_sha256.contains(&sha) {
             let stored_row: String = prior.get(1);
             match classify_ahub_replay(&stored_row, event.row) {
                 AhubReplay::KeepStored => {}

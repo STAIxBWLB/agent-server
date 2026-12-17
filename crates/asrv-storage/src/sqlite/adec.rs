@@ -71,7 +71,9 @@ pub(super) fn ingest(
             Some((project, _)) if project != batch.project_id => {
                 return Err(AdecConflict::Row.into());
             }
-            Some((_, Some(sha))) if sha == p.content_sha256 => report.deduped += 1,
+            Some((_, Some(sha))) if sha == p.content_sha256 || p.legacy_sha256.contains(&sha) => {
+                report.deduped += 1
+            }
             Some((_, Some(_))) => return Err(AdecConflict::Row.into()),
             Some((_, None)) => {
                 tx.execute(
@@ -138,7 +140,7 @@ pub(super) fn ingest(
                 return Err(AdecConflict::Row.into());
             }
             Some((_, Some(at), Some(sha))) if at.as_str() >= o.at => {
-                if at == o.at && sha != o.content_sha256 {
+                if at == o.at && sha != o.content_sha256 && !o.legacy_sha256.contains(&sha) {
                     return Err(AdecConflict::Row.into());
                 }
                 // The same label again, or an older one superseded by a later relabel.

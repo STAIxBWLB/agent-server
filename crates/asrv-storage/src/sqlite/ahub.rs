@@ -63,7 +63,9 @@ pub(super) fn ingest(
             )
             .optional()?;
         match prior {
-            Some((sha, _)) if sha == event.content_sha256 => report.deduped += 1,
+            Some((sha, _)) if sha == event.content_sha256 || event.legacy_sha256.contains(&sha) => {
+                report.deduped += 1
+            }
             Some((_, prior_row)) => match classify_ahub_replay(&prior_row, event.row) {
                 AhubReplay::KeepStored => report.deduped += 1,
                 AhubReplay::ReplaceStored => {

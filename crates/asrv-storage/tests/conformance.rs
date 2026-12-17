@@ -144,6 +144,11 @@ mod sqlite_backend {
     }
 
     #[test]
+    fn ahub_legacy_hash_replay_preserves_the_receipt() {
+        crate::ahub::ahub_legacy_hash_replay_preserves_the_receipt(sqlite, stored_ahub);
+    }
+
+    #[test]
     fn ahub_adec_route_replays_persist_the_fuller_row() {
         crate::ahub::ahub_adec_route_replays_persist_the_fuller_row(sqlite, stored_ahub);
     }
@@ -244,6 +249,7 @@ mod sqlite_backend {
             adec,
             sqlite,
             true,
+            adec_legacy_hash_replay_preserves_the_proposal_and_outcome,
             adec_shadows_keep_pii_and_outcomes_and_fence_the_cursor
         );
     }
@@ -302,6 +308,13 @@ mod postgres_backend {
     fn ahub_receipt_rows_persist_verbatim() {
         if enabled() {
             crate::ahub::ahub_receipt_rows_persist_verbatim(postgres, stored_ahub);
+        }
+    }
+
+    #[test]
+    fn ahub_legacy_hash_replay_preserves_the_receipt() {
+        if enabled() {
+            crate::ahub::ahub_legacy_hash_replay_preserves_the_receipt(postgres, stored_ahub);
         }
     }
 
@@ -413,6 +426,7 @@ mod postgres_backend {
             adec,
             postgres,
             enabled(),
+            adec_legacy_hash_replay_preserves_the_proposal_and_outcome,
             adec_shadows_keep_pii_and_outcomes_and_fence_the_cursor
         );
     }

@@ -21,6 +21,7 @@ fn route(id: &'static str, pii: Option<bool>, sha: &'static str) -> AdecProposal
         margin: "0.2",
         abstain: None,
         fallback_applied: Some(false),
+        legacy_sha256: &[],
         content_sha256: sha,
         row: "{}",
     }
@@ -36,6 +37,7 @@ fn outcome(
         shadow_id: id,
         at,
         label,
+        legacy_sha256: &[],
         content_sha256: sha,
     }
 }
@@ -58,6 +60,51 @@ fn batch<'a>(
 fn conflict(storage: &dyn StorageBackend, ingest: &AdecIngest<'_>) -> AdecConflict {
     let error = storage.ingest_adec(ingest, 1).err().expect("conflict");
     *error.downcast_ref::<AdecConflict>().expect("adec conflict")
+}
+
+pub fn adec_legacy_hash_replay_preserves_the_proposal_and_outcome(factory: Factory) {
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    let storage = storage.as_ref();
+    let proposals = [AdecProposal {
+        margin: "0.09090909090909093",
+        ..route("s1", Some(false), SHA_A)
+    }];
+    let outcomes = [outcome("s1", "2026-12-01T00:00:00.000Z", "accepted", SHA_B)];
+    let original = batch(&proposals, &outcomes, None);
+    assert_eq!(storage.ingest_adec(&original, 1).unwrap().uploaded, 2);
+
+    // The proposal and the same-time outcome have separate stored hashes.
+    let mut replay_proposals = [AdecProposal {
+        margin: "0.09090909090909091",
+        content_sha256: &"c".repeat(64),
+        legacy_sha256: &[SHA_A.to_owned()],
+        ..proposals[0]
+    }];
+    let mut replay_outcomes = [AdecOutcome {
+        content_sha256: &"d".repeat(64),
+        legacy_sha256: &[SHA_B.to_owned()],
+        ..outcomes[0]
+    }];
+    let replay = batch(&replay_proposals, &replay_outcomes, None);
+    let report = storage.ingest_adec(&replay, 2).unwrap();
+    assert_eq!((report.uploaded, report.deduped), (0, 2));
+    let shadow = storage.adec_shadow("m1", "s1").unwrap().unwrap();
+    assert_eq!(shadow.margin.as_deref(), Some(proposals[0].margin));
+    assert_eq!(storage.ingest_adec(&original, 3).unwrap().deduped, 2);
+
+    // A nonempty list alone must not bypass either conflict check.
+    let unrelated = ["e".repeat(64)];
+    replay_proposals[0].legacy_sha256 = &unrelated;
+    replay_outcomes[0].legacy_sha256 = &unrelated;
+    assert_eq!(
+        conflict(storage, &batch(&replay_proposals, &[], None)),
+        AdecConflict::Row
+    );
+    assert_eq!(
+        conflict(storage, &batch(&[], &replay_outcomes, None)),
+        AdecConflict::Row
+    );
 }
 
 pub fn adec_shadows_keep_pii_and_outcomes_and_fence_the_cursor(factory: Factory) {

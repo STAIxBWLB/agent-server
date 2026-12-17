@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Preserve correctly rounded JSON numbers when collecting and storing ahub receipts and adec shadows. Upgrade the server first, then the CLI collector. Replays recognize existing hashes without rewriting stored rows or migrating the database (#129).
+
 ## 0.7.4
 
 - The console plugin rejects JSON responses that echo the bearer token, including errors and lineage results, with or without Cloudflare Access (#127).
