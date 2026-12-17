@@ -2,7 +2,7 @@
 
 ## 0.7.1
 
-- The Agent Console plugin reaches an asrv endpoint behind Cloudflare Access. When `ASRV_ACCESS_CLIENT_ID_FILE` and `ASRV_ACCESS_CLIENT_SECRET_FILE` are both set, as for the CLI, every console request also sends the Access service-token headers. Setting only one, or an unreadable or empty file, refuses with a cause and next step naming both variables. An Access redirect is reported as an authentication failure that names them. Neither set leaves the plugin unchanged (#121).
+- The Agent Console plugin reaches an asrv endpoint behind Cloudflare Access. When `ASRV_ACCESS_CLIENT_ID_FILE` and `ASRV_ACCESS_CLIENT_SECRET_FILE` are both set, as for the CLI, every console request also sends the Access service-token headers. Setting only one, or an unreadable or empty file, refuses with a cause and next step naming both variables. Leaving both unset keeps requests bearer-only. A login redirect is now reported as an authentication failure that names both variables, where 0.7.0 reported a transport error (#121).
 - No server change and no migration.
 
 ## 0.7.0
