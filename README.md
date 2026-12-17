@@ -2,7 +2,7 @@
 
 Optional container-first central archive, hybrid vector recall, asynchronous enrichment, and cross-project insight server for the agent tool family (`ahub`, `amem`, `vmem`, `acon`, `ares`, `adec`, `arev`), built as a Rust workspace whose core indexing crate (`crates/asrv-index`) can support local shared indexing.
 
-Status: `0.7.2` ships screened amem and vmem ingest, agent-review, agent-decide, agent-research and agent-hub collectors, capture session distillation, hybrid search with CJK lexical matching, lineage, an owner-only activity digest, optional skill candidate drafts, reviewed amem and vmem export, server-side amem hygiene proposals, MCP and Agent Console integration, a separable background worker with dead-letter and usage APIs, controls for indexed data, credentials and backups, one owning machine per vault and per study, an optional agent-hub encrypted room relay, and an optional PostgreSQL backend with verified migration from SQLite. The plan of record and delivery phases live in issue #1.
+Status: `0.7.3` ships screened amem and vmem ingest, agent-review, agent-decide, agent-research and agent-hub collectors, capture session distillation, hybrid search with CJK lexical matching, lineage, an owner-only activity digest, optional skill candidate drafts, reviewed amem and vmem export, agent-decide route outcome export, server-side amem hygiene proposals, MCP and Agent Console integration, a separable background worker with dead-letter and usage APIs, controls for indexed data, credentials and backups, one owning machine per vault and per study, an optional agent-hub encrypted room relay, and an optional PostgreSQL backend with verified migration from SQLite. The plan of record and delivery phases live in issue #1.
 
 ## Install and release
 
@@ -126,11 +126,11 @@ Use `asrv digest [--window 7d]` with an owner bearer key to summarize each confi
 
 ### Route outcomes for agent-decide
 
-Use an owner token and the project ID shared by the hub and decision collectors. The command writes one JSON object per line to stdout. An empty file means no route had enough evidence.
+Use an owner token and the project ID shared by the hub and decision collectors. The command writes one JSON object per line to stdout. When the export succeeds, an empty file means no route both had enough evidence and passed the server's screening policy. A failed export, such as an older server or a rejected token, exits nonzero and can leave the file empty, so run the evaluation only after a successful export.
 
 ```sh
-asrv export adec-dataset --project example/demo --token-file FILE > routes.jsonl
-adec eval --policy coding --set routes.jsonl --json
+asrv export adec-dataset --project example/demo --token-file FILE > routes.jsonl \
+  && adec eval --policy coding --set routes.jsonl --json
 ```
 
 The collector needs [agent-hub v0.64.0](https://github.com/STAIxBWLB/agent-hub/blob/v0.64.0/docs/events.md) or later for route attribution. The server reads one project at a time through `GET /v1/export/adec-dataset?projectId=PROJECT`. It matches an explicitly applied route (`adecApplied: true`) by `adecId` to a route shadow on the same machine and project. Missing IDs and omitted flags remain unknown. Unapplied proposals, decision rows such as `ahub.task-model`, ambiguous IDs, private or sensitive evidence and shadows with unknown privacy are excluded. The export makes no model calls and writes nothing to client stores.

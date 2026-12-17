@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.7.3
 
 - Export screened, project-scoped route outcomes as agent-decide v1 JSONL with `asrv export adec-dataset --project ID`. Only explicitly applied routes with matching evidence qualify (#5).
+- The command reads the new `GET /v1/export/adec-dataset` endpoint, so upgrade the asrv server before using it from the CLI. No storage migration is needed.
 
 ## 0.7.2
 
