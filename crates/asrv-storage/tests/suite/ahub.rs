@@ -361,6 +361,8 @@ const LEGACY_PAGES: [&str; 3] = [
     include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.62.0-page.jsonl"),
 ];
 const ADEC_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-adec-route-page.jsonl");
+const ONE_OF_ELEVEN: &str =
+    include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-one-of-eleven.jsonl");
 
 fn sha(row: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -369,6 +371,15 @@ fn sha(row: &str) -> String {
 
 /// Ingest one fixture line verbatim, attributed like the server does.
 fn ingest_line(storage: &dyn StorageBackend, line: &str, now: i64) -> Result<IngestReport> {
+    ingest_line_with_legacy(storage, line, &[], now)
+}
+
+fn ingest_line_with_legacy(
+    storage: &dyn StorageBackend,
+    line: &str,
+    legacy_sha256: &[String],
+    now: i64,
+) -> Result<IngestReport> {
     let value: serde_json::Value = serde_json::from_str(line).unwrap();
     let project = value["projectId"].as_str().unwrap();
     let hash = sha(line);
@@ -381,7 +392,7 @@ fn ingest_line(storage: &dyn StorageBackend, line: &str, now: i64) -> Result<Ing
         turn_id: value["turnId"].as_str(),
         pii: value["pii"].as_bool().unwrap(),
         private: value["private"].as_bool().unwrap(),
-        legacy_sha256: &[],
+        legacy_sha256,
         content_sha256: &hash,
         row: line,
     };
@@ -425,8 +436,31 @@ pub fn ahub_receipt_rows_persist_verbatim(factory: Factory, stored: AhubStored) 
         &[
             include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-spec.jsonl"),
             include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-skill.jsonl"),
-            include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-one-of-eleven.jsonl"),
+            ONE_OF_ELEVEN,
         ],
+    );
+}
+
+pub fn ahub_legacy_hash_replay_preserves_the_receipt(factory: Factory, stored: AhubStored) {
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    let storage = storage.as_ref();
+    let current = rows_of(ONE_OF_ELEVEN)[0];
+    let old = current.replace("0.09090909090909091", "0.09090909090909093");
+    assert_ne!(old, current);
+    assert_eq!(ingest_line(storage, &old, 1).unwrap().uploaded, 1);
+
+    // The ratio differs, so enrichment alone cannot deduplicate this replay.
+    let candidates = [SHA_C.to_owned(), sha(&old)];
+    let error = ingest_line_with_legacy(storage, current, &candidates[..1], 2)
+        .err()
+        .unwrap();
+    assert_eq!(conflict(error), AhubConflict::Row);
+    let report = ingest_line_with_legacy(storage, current, &candidates, 3).unwrap();
+    assert_eq!((report.uploaded, report.deduped), (0, 1));
+    assert_eq!(
+        stored(&data, "local:0123456789abcdef", offset_of(current)),
+        Some((sha(&old), old))
     );
 }
 
