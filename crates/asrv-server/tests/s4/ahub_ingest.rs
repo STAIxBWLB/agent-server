@@ -506,16 +506,17 @@ async fn ahub_receipts_round_trip_and_replay_as_distinct_snapshots() {
     }
 }
 
-async fn receipt_refused(app: &Router, token: &str, row: serde_json::Value) {
+async fn receipt_refused(app: &Router, token: &str, row: serde_json::Value) -> serde_json::Value {
     let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":[rows().0[0],row],
         "cursor":{"expected":null,"next":"must-not-advance"}});
     let (status, body) = call(app, token, "POST", "/v1/ingest/ahub", Some(bundle)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body, json!({"error":"invalid_ahub_bundle"}));
+    assert_eq!(body["error"], "invalid_ahub_bundle");
     let cursor = format!("/v1/ingest/ahub/cursor?machineId=fixture&projectId={PROJECT}");
     let (status, state) = call(app, token, "GET", &cursor, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(state, json!({"cursor":null}));
+    body
 }
 
 #[tokio::test]
@@ -603,7 +604,8 @@ async fn ahub_invalid_receipts_reject_the_page_without_echo_or_cursor_movement()
     oversized["skillsAvailable"] = json!((0..129).map(|i| format!("{i:064x}")).collect::<Vec<_>>());
     cases.push(oversized);
     for row in cases {
-        receipt_refused(&app, &token, row).await;
+        let body = receipt_refused(&app, &token, row).await;
+        assert_eq!(body, json!({"error":"invalid_ahub_bundle"}));
     }
     // The valid prefix of each rejected page also stayed out of storage.
     let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":[rows().0[0]]});
@@ -631,6 +633,23 @@ async fn ahub_receipts_screen_all_exported_strings_before_advancing() {
         let dir = tempfile::tempdir().unwrap();
         let policy = asrv_index::ScreenPolicy::new(&[], &[needle]).unwrap();
         let (app, token) = app_with_policy(dir.path(), policy);
-        receipt_refused(&app, &token, row.clone()).await;
+        let body = receipt_refused(&app, &token, row.clone()).await;
+        assert!(
+            body["cause"]
+                .as_str()
+                .unwrap()
+                .contains("receipt failed screening")
+        );
+        let next = body["next"].as_str().unwrap();
+        for hint in [
+            "config.json",
+            "denyPaths",
+            "piiPatterns",
+            "cursor was kept",
+            "resume",
+        ] {
+            assert!(next.contains(hint), "{body}");
+        }
+        assert!(!body.to_string().contains(needle));
     }
 }

@@ -3041,6 +3041,7 @@ exit $code
     let server_cursor = Arc::clone(&stored);
     let (uploads, received) = mpsc::channel::<Value>();
     std::thread::spawn(move || {
+        let mut refuse_tail_once = true;
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             stream
@@ -3073,6 +3074,17 @@ exit $code
                 json!({"cursor":*server_cursor.lock().unwrap()})
             } else {
                 let input: Value = serde_json::from_slice(&bytes).unwrap();
+                if refuse_tail_once && input["cursor"]["expected"] == "middle" {
+                    refuse_tail_once = false;
+                    let body = json!({
+                        "error": "invalid_ahub_bundle",
+                        "cause": asrv_server::ingest::AhubBundle::RECEIPT_SCREENED_CAUSE,
+                        "next": "untrusted-server-detail"
+                    })
+                    .to_string();
+                    write!(stream,"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                    continue;
+                }
                 if let Some(cursor) = input.get("cursor") {
                     let mut current = server_cursor.lock().unwrap();
                     assert_eq!(cursor["expected"].as_str(), current.as_deref());
@@ -3191,6 +3203,12 @@ exit $code
     assert_eq!(stored.lock().unwrap().as_deref(), Some("middle"));
     assert!(received.try_recv().is_err());
     fs::write(fake.path().join("export-middle"), tail).unwrap();
+    let screened = push();
+    assert!(!screened.status.success());
+    let message = String::from_utf8_lossy(&screened.stderr);
+    assert!(message.contains("server's config.json"), "{message}");
+    assert!(!message.contains("untrusted-server-detail"));
+    assert_eq!(stored.lock().unwrap().as_deref(), Some("middle"));
     let resumed = push();
     assert!(resumed.status.success(), "{:?}", resumed.stderr);
     let last = received.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -3290,6 +3308,16 @@ fn ahub_v065_dry_run_screens_receipts_and_preserves_both_mixed_pages() {
         assert!(!blocked.status.success());
         let message = String::from_utf8_lossy(&blocked.stderr);
         assert!(message.contains("receipt failed screening"), "{message}");
+        for hint in [
+            "--policy-file",
+            "denyPaths",
+            "piiPatterns",
+            "cursor was kept",
+            "resume",
+        ] {
+            assert!(message.contains(hint), "{message}");
+        }
+        assert!(!message.contains("Install agent-hub"));
         assert!(!message.contains(digest));
         assert!(blocked.stdout.is_empty());
     }

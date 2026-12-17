@@ -35,6 +35,13 @@ pub struct AhubBundle {
     pub cursor: Option<AhubCursor>,
 }
 
+impl AhubBundle {
+    // Shared with the collector so it never has to print arbitrary server text.
+    pub const RECEIPT_SCREENED_CAUSE: &str =
+        "an ahub read receipt failed screening under the server's policy";
+    pub const RECEIPT_SCREENED_NEXT: &str = "The cursor was kept. Review the built-in secret and PII checks and any denyPaths or piiPatterns in the server's config.json. Once the corrected policy is active, rerun the same push to resume at this page.";
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AhubCursor {
@@ -537,7 +544,15 @@ pub(crate) async fn ingest_ahub(
             match screen_ahub(row, &policy) {
                 Ok(()) => accepted.push(row),
                 Err(_) if row.is_read_receipt() => {
-                    return Err(asrv_index::IndexError::Invalid("invalid ahub receipt").into());
+                    return Ok((
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": "invalid_ahub_bundle",
+                            "cause": AhubBundle::RECEIPT_SCREENED_CAUSE,
+                            "next": AhubBundle::RECEIPT_SCREENED_NEXT,
+                        })),
+                    )
+                        .into_response());
                 }
                 Err(dropped) => counts.add_drop(dropped),
             }
@@ -575,11 +590,11 @@ pub(crate) async fn ingest_ahub(
         )?;
         counts.uploaded = report.uploaded;
         counts.deduped = report.deduped;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(counts)
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Json(counts).into_response())
     })
     .await;
     match response {
-        Ok(Ok(counts)) => Json(counts).into_response(),
+        Ok(Ok(response)) => response,
         Ok(Err(failure)) => match failure.downcast_ref::<AhubConflict>() {
             Some(AhubConflict::Cursor) => error(StatusCode::CONFLICT, "cursor_conflict"),
             Some(AhubConflict::Row) => error(StatusCode::CONFLICT, "entry_conflict"),

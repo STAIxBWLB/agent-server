@@ -264,7 +264,11 @@ pub(super) async fn push(
             match screen_ahub(&row, policy) {
                 Ok(()) => rows.push(row),
                 Err(_) if row.is_read_receipt() => {
-                    return Err(source_error("an ahub read receipt failed screening"));
+                    return Err(Failure::new(
+                        "could not push ahub events",
+                        "an ahub read receipt failed screening under the collector's policy",
+                        "The cursor was kept. Review the built-in secret and PII checks and any denyPaths or piiPatterns in --policy-file. After correcting the policy, rerun the same push to resume at this page.",
+                    ));
                 }
                 Err(dropped) => counts.add_drop(dropped),
             }
@@ -291,6 +295,20 @@ pub(super) async fn push(
             let report: IngestCounts = match client.post(client.url("/v1/ingest/ahub")?, body).await
             {
                 Ok(report) => report,
+                Err(ApiError::Response {
+                    status: 400,
+                    code: Some(code),
+                    cause: Some(cause),
+                    ..
+                }) if code == "invalid_ahub_bundle"
+                    && cause == AhubBundle::RECEIPT_SCREENED_CAUSE =>
+                {
+                    return Err(Failure::new(
+                        "could not push ahub events",
+                        AhubBundle::RECEIPT_SCREENED_CAUSE,
+                        AhubBundle::RECEIPT_SCREENED_NEXT,
+                    ));
+                }
                 Err(error) => return Ok((push, Err(error))),
             };
             add_counts(counts, &report);
