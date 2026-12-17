@@ -165,6 +165,25 @@ async fn ahub_invalid_losses_leave_the_cursor_in_place() {
         .await;
         assert!(!result.to_string().contains(&denied));
     }
+    // Derived losses must meet the same envelope and offset bounds.
+    for (stream, offset) in [(&denied, 0), (&epoch, i64::MAX)] {
+        let mut row = hub_rows().remove(0);
+        row["epoch"] = json!(stream);
+        row["offset"] = json!(offset);
+        row["turnId"] = json!("TOKEN = fixture-secret-value");
+        let result = request(
+            &app,
+            &token,
+            "/v1/ingest/ahub",
+            Some(
+                json!({"machineId":"fixture","projectId":PROJECT,"rows":[row],
+                "cursor":{"expected":null,"next":"uncommitted"}}),
+            ),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert!(!result.to_string().contains(&denied));
+    }
     let state = request(
         &app,
         &token,
@@ -178,20 +197,26 @@ async fn ahub_invalid_losses_leave_the_cursor_in_place() {
 
 #[tokio::test]
 async fn adec_dataset_withholds_only_routes_crossing_a_loss_in_the_same_stream() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, token, _) = app(dir.path());
-    check_loss_scope(&app, &token).await;
+    for late in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, token, _) = app(dir.path());
+        check_loss_scope(&app, &token, late).await;
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn postgres_storage(url: &str) -> Arc<dyn asrv_storage::StorageBackend> {
+    let schema = format!(
+        "asrv_test_{}",
+        hex::encode(getrandom::u64().unwrap().to_le_bytes())
+    );
+    Arc::new(asrv_storage::PostgresStorageBackend::connect(url, &schema).unwrap())
 }
 
 #[cfg(feature = "postgres")]
 fn postgres_app(url: &str) -> (tempfile::TempDir, Router, String) {
     let dir = tempfile::tempdir().unwrap();
-    let schema = format!(
-        "asrv_test_{}",
-        hex::encode(getrandom::u64().unwrap().to_le_bytes())
-    );
-    let backend = asrv_storage::PostgresStorageBackend::connect(url, &schema).unwrap();
-    let (app, token, _) = app_with_storage(dir.path(), Arc::new(backend));
+    let (app, token, _) = app_with_storage(dir.path(), postgres_storage(url));
     (dir, app, token)
 }
 
@@ -206,15 +231,107 @@ fn adec_dataset_postgres_loss_scope() {
         .enable_all()
         .build()
         .unwrap();
-    let (_dir, app, token) = postgres_app(&url);
-    runtime.block_on(check_loss_scope(&app, &token));
+    let storage = postgres_storage(&url);
+    runtime.block_on(check_screened_task_losses(&storage));
+    for late in [false, true] {
+        let (_dir, app, token) = postgres_app(&url);
+        runtime.block_on(check_loss_scope(&app, &token, late));
+    }
     for lost in [false, true] {
         let (_dir, app, token) = postgres_app(&url);
         runtime.block_on(check_pre_route_rework(&app, &token, lost));
     }
 }
 
-async fn check_loss_scope(app: &Router, token: &str) {
+#[tokio::test]
+async fn adec_dataset_screened_tasks_leave_only_offset_losses() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn asrv_storage::StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    check_screened_task_losses(&storage).await;
+}
+
+async fn check_screened_task_losses(storage: &Arc<dyn asrv_storage::StorageBackend>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token, _) = app_with_storage(dir.path(), Arc::clone(storage));
+    let rows: Vec<_> = hub_rows()
+        .into_iter()
+        .filter(|r| r["taskId"] == 1 || r["taskId"] == 3)
+        .collect();
+    let mut hidden = rows[0].clone();
+    let epoch = hidden["epoch"].as_str().unwrap().to_owned();
+    ingest(&app, &token, "ahub", "fixture", PROJECT, rows).await;
+    ingest(
+        &app,
+        &token,
+        "adec",
+        "fixture",
+        PROJECT,
+        vec![shadow(1), shadow(3), outcome(3, "failed")],
+    )
+    .await;
+    let control = request(&app, &token, URL, None, StatusCode::OK).await;
+    assert_eq!(control[0]["outcomeLabel"], "completed_first_pass");
+    assert_eq!(control[1]["outcomeLabel"], "failed");
+
+    hidden["event"] = json!("reopened");
+    hidden["state"] = json!("in_progress");
+    hidden["offset"] = json!(4000);
+    hidden["turnId"] = json!("TOKEN = fixture-secret-value");
+    let mut second = hidden.clone();
+    second["offset"] = json!(4010);
+    let counts = request(
+        &app,
+        &token,
+        "/v1/ingest/ahub",
+        Some(
+            json!({"machineId":"fixture","projectId":PROJECT,"rows":[hidden,second],
+            "cursor":{"expected":null,"next":"after-screening"}}),
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(counts["droppedSecret"], 2);
+    assert_eq!(counts["uploaded"], 0);
+    assert!(!counts.to_string().contains("fixture-secret-value"));
+    // The range is stream-wide, including routes with explicit outcomes and no approval.
+    assert_eq!(
+        request(&app, &token, URL, None, StatusCode::OK).await,
+        json!([])
+    );
+    let storage = Arc::clone(storage);
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(
+            storage
+                .ahub_cursor("fixture", &format!("ahub:{PROJECT}"))
+                .unwrap()
+                .as_deref(),
+            Some("after-screening")
+        );
+        assert_eq!(
+            storage.ahub_losses(PROJECT).unwrap(),
+            [4000, 4010].map(|from| (
+                "fixture".into(),
+                asrv_storage::AhubLoss {
+                    epoch: epoch.clone(),
+                    from,
+                    to: from + 1
+                }
+            ))
+        );
+        assert!(
+            storage
+                .ahub_route_rows(PROJECT)
+                .unwrap()
+                .iter()
+                .all(|r| r.offset < 4000)
+        );
+    })
+    .await
+    .unwrap();
+}
+
+async fn check_loss_scope(app: &Router, token: &str, late: bool) {
     let mut rows: Vec<_> = hub_rows()
         .into_iter()
         .filter(|r| r["taskId"] == 1)
@@ -232,7 +349,11 @@ async fn check_loss_scope(app: &Router, token: &str) {
     let control = request(app, token, URL, None, StatusCode::OK).await;
     assert_eq!(control[0]["outcomeLabel"], "completed_first_pass");
 
-    let gap = json!({"epoch":epoch,"from":route+1,"to":approved});
+    let gap = if late {
+        json!({"epoch":epoch,"from":approved+1,"to":approved+2})
+    } else {
+        json!({"epoch":epoch,"from":route+1,"to":approved})
+    };
     for (machine, project, losses) in [
         ("other", PROJECT, json!([gap])),
         ("fixture", "other/project", json!([gap])),
@@ -258,46 +379,6 @@ async fn check_loss_scope(app: &Router, token: &str) {
             control
         );
     }
-    // A gap can hide a reopening. Even a later approved row for another
-    // task cannot confirm this one. A wider loss needs fresh evidence again.
-    for (from, to) in [(approved + 1, approved + 2), (approved, approved + 4)] {
-        let mut other = confirmation.clone();
-        other["taskId"] = json!(7);
-        other["offset"] = json!(to + 10);
-        request(
-            app,
-            token,
-            "/v1/ingest/ahub",
-            Some(json!({
-                "machineId":"fixture","projectId":PROJECT,"rows":[other],
-                "losses":[{"epoch":epoch,"from":from,"to":to}]
-            })),
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(
-            request(app, token, URL, None, StatusCode::OK).await,
-            json!([])
-        );
-
-        // The first byte outside [from, to) is enough to confirm approval.
-        confirmation["offset"] = json!(to);
-        ingest(
-            app,
-            token,
-            "ahub",
-            "fixture",
-            PROJECT,
-            vec![confirmation.clone()],
-        )
-        .await;
-        assert_eq!(
-            request(app, token, URL, None, StatusCode::OK).await,
-            control
-        );
-    }
-
-    // A later confirmation cannot repair a missing part of the review itself.
     for _ in 0..2 {
         request(
             app,
@@ -312,6 +393,13 @@ async fn check_loss_scope(app: &Router, token: &str) {
             json!([])
         );
     }
+    // A later approved state cannot recover the review history inside the gap.
+    confirmation["offset"] = json!(approved + 2);
+    ingest(app, token, "ahub", "fixture", PROJECT, vec![confirmation]).await;
+    assert_eq!(
+        request(app, token, URL, None, StatusCode::OK).await,
+        json!([])
+    );
 }
 
 #[tokio::test]

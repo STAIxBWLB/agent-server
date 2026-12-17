@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Preserve correctly rounded JSON numbers when collecting and storing ahub receipts and adec shadows. Upgrade the server first, then the CLI collector. Replays recognize existing hashes without rewriting stored rows or migrating the database (#129).
-- `asrv export adec-dataset` omits routes with missing task starts or reported gaps between task start and approval. A gap at or after approval also withholds the route until a later event for that task confirms the approval. Back up the database and upgrade the server first (SQLite schema 28, PostgreSQL schema 20), then upgrade the `asrv push --ahub` collector to report losses (#133).
+- `asrv export adec-dataset` omits routes with missing task starts or any recorded loss ending after the task started in the same stream. Both the collector and server mark screened task rows as losses. Back up the database and upgrade the server first (SQLite schema 28, PostgreSQL schema 20), then upgrade the `asrv push --ahub` collector to report losses (#133).
 
 ## 0.7.4
 

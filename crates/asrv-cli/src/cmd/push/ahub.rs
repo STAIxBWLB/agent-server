@@ -346,14 +346,8 @@ pub(super) async fn push(
                 "The cursor was kept. Rerun the same push after agent-hub writes the next parseable event so the collector can identify the new log and record the loss.",
             ));
         }
-        let losses = trailer.losses(&epoch, &prefix)?;
+        let mut losses = trailer.losses(&epoch, &prefix)?;
         prefix.clear();
-        if losses
-            .iter()
-            .any(|loss| !screen_envelope(&[&loss.epoch], policy))
-        {
-            return Err(envelope_failure());
-        }
         let advance = (trailer.complete || trailer.permanent_gap())
             .then(|| trailer.next_cursor.clone())
             .flatten();
@@ -368,8 +362,22 @@ pub(super) async fn push(
                         "The cursor was kept. Review the built-in secret and PII checks and any denyPaths or piiPatterns in --policy-file. After correcting the policy, rerun the same push to resume at this page.",
                     ));
                 }
-                Err(dropped) => counts.add_drop(dropped),
+                Err(dropped) => {
+                    losses.extend(row.screened_task_loss());
+                    counts.add_drop(dropped);
+                }
             }
+        }
+        if !losses.iter().all(AhubLoss::valid) {
+            return Err(upload_error(
+                "an ahub loss exceeds the supported offset range",
+            ));
+        }
+        if losses
+            .iter()
+            .any(|loss| !screen_envelope(&[&loss.epoch], policy))
+        {
+            return Err(envelope_failure());
         }
         let bundle = AhubBundle {
             machine_id: machine.into(),
@@ -382,7 +390,7 @@ pub(super) async fn push(
             }),
         };
         if let Some(client) = client
-            && (!bundle.rows.is_empty() || bundle.cursor.is_some())
+            && (!bundle.rows.is_empty() || !bundle.losses.is_empty() || bundle.cursor.is_some())
         {
             let body = serde_json::to_vec(&bundle)
                 .map_err(|_| upload_error("an ahub page could not be encoded as JSON"))?;

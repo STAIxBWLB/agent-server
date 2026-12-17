@@ -3309,6 +3309,32 @@ exit $code
             .contains("--cursor middle --limit 128")
     );
 
+    // Even an entirely screened page reports task offsets, never the dropped
+    // contents. An unrelated screened turn does not create a task loss.
+    let mut task: Value = serde_json::from_str(page.lines().next().unwrap()).unwrap();
+    task["turnId"] = json!("TOKEN = fixture-secret-value");
+    let mut turn: Value = serde_json::from_str(page.lines().nth(1).unwrap()).unwrap();
+    turn["turnId"] = task["turnId"].clone();
+    let trailer = json!({"type":"trailer","schema":"agent-hub.events-export/v1",
+        "exported":2,"nextCursor":"after-screening","complete":true});
+    fs::write(
+        fake.path().join(format!("export-{}", next(tail))),
+        format!("{task}\n{turn}\n{trailer}\n"),
+    )
+    .unwrap();
+    let output = push();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["droppedSecret"], 2);
+    let upload = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(upload["rows"], json!([]));
+    assert_eq!(
+        upload["losses"],
+        json!([{"epoch":task["epoch"],"from":0,"to":1}])
+    );
+    assert!(!upload.to_string().contains("fixture-secret-value"));
+    assert_eq!(stored.lock().unwrap().as_deref(), Some("after-screening"));
+
     // A refusal (person-only export asked from an agent session) fails the push.
     fs::write(fake.path().join("export-start"), "").unwrap();
     fs::write(fake.path().join("code-start"), "1").unwrap();

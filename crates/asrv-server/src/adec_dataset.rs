@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use asrv_index::{ScreenPolicy, screen_identifier};
-use asrv_storage::{AdecShadow, AhubLoss, StorageBackend};
+use asrv_storage::{AdecShadow, StorageBackend};
 use axum::{
     Extension, Json,
     extract::{Query, State, rejection::QueryRejection},
@@ -84,7 +84,6 @@ struct Task {
     incomplete: bool,
     reworked: bool,
     start_offset: Option<u64>,
-    last_task_offset: u64,
     in_review: bool,
     review_rounds: usize,
     approval_offset: Option<u64>,
@@ -104,7 +103,6 @@ impl Task {
                 ..Self::default()
             };
         }
-        self.last_task_offset = row.offset;
         self.incomplete |= row.pii || row.private || screen_ahub(row, policy).is_err();
         if state == "in_review" && !self.in_review {
             self.review_rounds += 1;
@@ -122,29 +120,10 @@ impl Task {
         }
     }
 
-    fn label(
-        &self,
-        route_offset: u64,
-        outcome: Option<&str>,
-        losses: &[AhubLoss],
-    ) -> Option<Label> {
+    fn label(&self, route_offset: u64, outcome: Option<&str>, last_loss_end: u64) -> Option<Label> {
         let start = self.start_offset?;
-        if self.incomplete || route_offset < start {
-            return None;
-        }
-        if let Some(approval) = self.approval_offset
-            && approval > route_offset
-            && losses.iter().any(|gap| {
-                if gap.from < approval {
-                    // Review rounds accumulate from task start, even before this route.
-                    gap.to > start
-                } else {
-                    // A later gap could hide a reopening. Only this task's
-                    // state at or beyond the end can confirm the approval.
-                    gap.to > self.last_task_offset
-                }
-            })
-        {
+        // Even a later approved state cannot rule out a missed review cycle.
+        if self.incomplete || route_offset < start || last_loss_end > start {
             return None;
         }
         match outcome {
@@ -228,12 +207,11 @@ fn dataset(
     }
     // Read after events so an approval cannot be visible ahead of a loss
     // committed with it. No loss record is inferred from sparse offsets.
-    let mut losses = BTreeMap::<_, Vec<_>>::new();
+    // Only the greatest exclusive end in each stream matters for a task start.
+    let mut loss_ends = BTreeMap::<_, u64>::new();
     for (machine, loss) in storage.ahub_losses(project)? {
-        losses
-            .entry((machine, loss.epoch.clone()))
-            .or_default()
-            .push(loss);
+        let end = loss_ends.entry((machine, loss.epoch)).or_default();
+        *end = (*end).max(loss.to);
     }
     let mut result = Vec::new();
     for (id, binding) in routes {
@@ -244,10 +222,10 @@ fn dataset(
             continue;
         };
         let (stream, _) = &key;
-        let gaps = losses.get(stream).map_or(&[][..], Vec::as_slice);
+        let last_loss_end = loss_ends.get(stream).copied().unwrap_or_default();
         if let Some(shadow) = storage.adec_shadow(&stream.0, &id)?
             && shadow.project_id == project
-            && let Some(label) = task.label(offset, shadow.outcome_label.as_deref(), gaps)
+            && let Some(label) = task.label(offset, shadow.outcome_label.as_deref(), last_loss_end)
             && let Some(row) = project_route(id, shadow, label)
             && row.valid(policy)
         {

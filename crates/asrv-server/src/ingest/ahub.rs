@@ -281,6 +281,17 @@ pub fn ahub_row_valid(row: &AhubRow, project: &str) -> bool {
 }
 
 impl AhubRow {
+    /// A screened task can hide a review transition. Mark only its starting
+    /// byte, since the export does not give the row length. Validate and
+    /// screen this range along with the other losses before advancing.
+    pub fn screened_task_loss(&self) -> Option<AhubLoss> {
+        (self.kind == "task").then(|| AhubLoss {
+            epoch: self.epoch.clone(),
+            from: self.offset,
+            to: self.offset.saturating_add(1),
+        })
+    }
+
     pub fn is_read_receipt(&self) -> bool {
         matches!(self.kind.as_str(), "skill_read" | "spec_read")
     }
@@ -527,7 +538,7 @@ pub(crate) async fn ingest_ahub(
     Extension(identity): Extension<Authenticated>,
     input: Result<Json<AhubBundle>, JsonRejection>,
 ) -> Response {
-    let Json(bundle) = match input {
+    let Json(mut bundle) = match input {
         Ok(bundle) => bundle,
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
             return error(StatusCode::PAYLOAD_TOO_LARGE, "bundle_too_large");
@@ -537,7 +548,6 @@ pub(crate) async fn ingest_ahub(
     if !valid_id(&bundle.machine_id)
         || !valid_project_id(&bundle.project_id)
         || bundle.rows.len() + bundle.losses.len() > MAX_INGEST_ITEMS
-        || !bundle.losses.iter().all(AhubLoss::valid)
         || !bundle
             .rows
             .iter()
@@ -551,12 +561,7 @@ pub(crate) async fn ingest_ahub(
     let Ok(policy) = state.write_screen_policy().await else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable");
     };
-    if !super::screen_envelope(&[&bundle.machine_id, &bundle.project_id], &policy)
-        || bundle
-            .losses
-            .iter()
-            .any(|loss| !super::screen_envelope(&[&loss.epoch], &policy))
-    {
+    if !super::screen_envelope(&[&bundle.machine_id, &bundle.project_id], &policy) {
         return super::envelope_refusal();
     }
     let response = tokio::task::spawn_blocking(move || {
@@ -576,8 +581,21 @@ pub(crate) async fn ingest_ahub(
                     )
                         .into_response());
                 }
-                Err(dropped) => counts.add_drop(dropped),
+                Err(dropped) => {
+                    bundle.losses.extend(row.screened_task_loss());
+                    counts.add_drop(dropped);
+                }
             }
+        }
+        if !bundle.losses.iter().all(AhubLoss::valid) {
+            return Ok(error(StatusCode::BAD_REQUEST, "invalid_ahub_bundle"));
+        }
+        if bundle
+            .losses
+            .iter()
+            .any(|loss| !super::screen_envelope(&[&loss.epoch], &policy))
+        {
+            return Ok(super::envelope_refusal());
         }
         let hashed: Vec<_> = accepted
             .iter()
