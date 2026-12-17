@@ -96,6 +96,7 @@ jobs:
         run: |
           cargo clippy --locked --workspace --all-targets --features asrv-cli/postgres -- -D warnings
           cargo test --locked -p asrv-storage --features postgres -- --test-threads=2
+          cargo test --locked -p asrv-server --features postgres --lib -- --test-threads=2
           cargo test --locked -p asrv-cli --features postgres --test commands serve_selects_postgres_and_routes_ingest_search_and_status
       - if: matrix.os == 'ubuntu-latest'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
