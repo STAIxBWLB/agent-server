@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `asrv export adec-dataset` keeps the first page's snapshot while collection continues. If a shadow exhausts its 128 previous labels and the snapshot expires, restart the export. Back up storage and upgrade the server first (SQLite schema 30, PostgreSQL schema 22), then the CLI. Existing rows remain available without recollection (#139).
+
 ## 0.7.5
 
 - Upgrade order: back up the database, upgrade the server (SQLite schema 29, PostgreSQL schema 21), then the CLI. CLIs before 0.7.5 cannot follow paged export responses.

@@ -62,6 +62,74 @@ fn conflict(storage: &dyn StorageBackend, ingest: &AdecIngest<'_>) -> AdecConfli
     *error.downcast_ref::<AdecConflict>().expect("adec conflict")
 }
 
+pub fn adec_snapshot_reconstructs_proposals_and_batched_labels(factory: Factory) {
+    let data = TempDir::new().unwrap();
+    let db = factory(&data);
+    let snapshot = || asrv_storage::DatasetSnapshot {
+        project: "example/demo",
+        revision: db.adec_dataset_revision("example/demo").unwrap(),
+    };
+    let read = |at| db.adec_shadow_at(at, "m1", "s1").unwrap();
+    let push = |rows: &[AdecProposal<'_>], outcomes: &[AdecOutcome<'_>]| {
+        db.ingest_adec(&batch(rows, outcomes, None), 1).unwrap();
+    };
+    push(&[], &[outcome("s1", "01", "failed", SHA_A)]);
+    let before = snapshot();
+    push(&[route("s1", Some(false), SHA_B)], &[]);
+    let original = snapshot();
+    push(
+        &[],
+        &[
+            outcome("s1", "02", "completed", SHA_A),
+            outcome("s1", "03", "retried", SHA_B),
+        ],
+    );
+    let relabeled = snapshot();
+    push(&[], &[outcome("s1", "04", "failed", SHA_A)]);
+    assert!(read(before).is_none());
+    assert_eq!(
+        read(original).unwrap().outcome_label.as_deref(),
+        Some("failed")
+    );
+    assert_eq!(
+        read(relabeled).unwrap().outcome_label.as_deref(),
+        Some("retried")
+    );
+    assert_eq!(
+        read(snapshot()).unwrap().outcome_label.as_deref(),
+        Some("failed")
+    );
+    assert!(
+        read(asrv_storage::DatasetSnapshot {
+            project: "other",
+            ..original
+        })
+        .is_none()
+    );
+
+    // Two commits already replaced the label. The batch with two outcomes
+    // used just one history slot. The 129th replacement drops the first one.
+    for i in 0..127 {
+        let at = format!("05-{i:03}");
+        let label = if i % 2 == 0 { "retried" } else { "failed" };
+        push(
+            &[],
+            &[AdecOutcome {
+                at: &at,
+                ..outcome("s1", "05", label, SHA_B)
+            }],
+        );
+    }
+    let (floor, latest) = db.adec_dataset_window(original.project).unwrap();
+    assert_eq!(floor, relabeled.revision);
+    assert_eq!(latest, relabeled.revision + 128);
+    assert_eq!(
+        read(relabeled).unwrap().outcome_label.as_deref(),
+        Some("retried")
+    );
+    assert_eq!(db.adec_dataset_window("other").unwrap(), (0, 0));
+}
+
 pub fn adec_legacy_hash_replay_preserves_the_proposal_and_outcome(factory: Factory) {
     let data = TempDir::new().unwrap();
     let storage = factory(&data);

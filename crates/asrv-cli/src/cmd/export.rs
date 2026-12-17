@@ -49,8 +49,8 @@ fn export_error(error: ApiError) -> Failure {
             code: Some(code), ..
         } if code == "dataset_changed" => Failure::new(
             "could not export route outcomes",
-            "the route evidence changed during export",
-            "Restart the export after collection finishes.",
+            "the route evidence for this snapshot is no longer available",
+            "Restart the export from the first page to use a new snapshot.",
         ),
         other => other.failure(),
     }

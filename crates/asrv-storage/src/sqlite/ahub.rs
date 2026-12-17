@@ -60,6 +60,15 @@ CREATE INDEX ahub_task_history ON ahub_events(project_id,machine_id,epoch,task_i
 CREATE INDEX ahub_loss_end ON ahub_losses(project_id,machine_id,epoch,to_offset);
 ";
 
+pub(super) const SNAPSHOT_SCHEMA: &str = "
+ALTER TABLE adec_dataset_revisions ADD COLUMN history_floor INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ahub_events ADD COLUMN dataset_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ahub_events ADD COLUMN added_fields TEXT;
+ALTER TABLE ahub_losses ADD COLUMN dataset_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE adec_shadow_rows ADD COLUMN proposal_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE adec_shadow_rows ADD COLUMN outcome_history TEXT NOT NULL DEFAULT '[]';
+";
+
 pub(super) fn ingest(
     db: &mut Connection,
     batch: &AhubIngest<'_>,
@@ -80,48 +89,64 @@ pub(super) fn ingest(
             return Err(AhubConflict::Cursor.into());
         }
     }
+    let revision: i64 =
+        tx.query_row(crate::ahub::NEXT_REVISION, [batch.project_id], |r| r.get(0))?;
     let mut changed = false;
     for loss in batch.losses {
         changed |= tx.execute(
-            "INSERT INTO ahub_losses (project_id,machine_id,epoch,from_offset,to_offset)
-             VALUES (?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
+            "INSERT INTO ahub_losses (project_id,machine_id,epoch,from_offset,to_offset,dataset_revision)
+             VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT DO NOTHING",
             params![
                 batch.project_id,
                 batch.machine_id,
                 loss.epoch,
                 loss.from as i64,
-                loss.to as i64
+                loss.to as i64,
+                revision
             ],
         )? != 0;
     }
     for event in batch.events {
         let relevant = matches!(event.kind, "route" | "task");
         let offset = event.offset as i64;
-        let prior: Option<(String, String)> = tx
+        let prior: Option<(String, String, Option<String>)> = tx
             .query_row(
-                "SELECT content_sha256, row FROM ahub_events
+                "SELECT content_sha256, row, added_fields FROM ahub_events
                  WHERE project_id=?1 AND epoch=?2 AND byte_offset=?3",
                 params![batch.project_id, event.epoch, offset],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
         match prior {
-            Some((sha, _)) if sha == event.content_sha256 || event.legacy_sha256.contains(&sha) => {
+            Some((sha, _, _))
+                if sha == event.content_sha256 || event.legacy_sha256.contains(&sha) =>
+            {
                 report.deduped += 1
             }
-            Some((_, prior_row)) => match classify_ahub_replay(&prior_row, event.row) {
+            Some((_, prior_row, stamps)) => match classify_ahub_replay(&prior_row, event.row) {
                 AhubReplay::KeepStored => report.deduped += 1,
                 AhubReplay::ReplaceStored => {
+                    let additions = if relevant {
+                        Some(crate::ahub::record_additions(
+                            stamps.as_deref(),
+                            &prior_row,
+                            event.row,
+                            revision,
+                        )?)
+                    } else {
+                        None
+                    };
                     changed |= relevant;
                     tx.execute(
-                        "UPDATE ahub_events SET content_sha256=?1, row=?2
+                        "UPDATE ahub_events SET content_sha256=?1, row=?2, added_fields=?6
                          WHERE project_id=?3 AND epoch=?4 AND byte_offset=?5",
                         params![
                             event.content_sha256,
                             event.row,
                             batch.project_id,
                             event.epoch,
-                            offset
+                            offset,
+                            additions
                         ],
                     )?;
                     report.deduped += 1;
@@ -130,7 +155,9 @@ pub(super) fn ingest(
             },
             None => {
                 tx.execute(
-                    "INSERT INTO ahub_events VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                    "INSERT INTO ahub_events (project_id,epoch,byte_offset,machine_id,at,kind,task_id,
+                turn_id,pii,private,content_sha256,row,ingested_at,dataset_revision)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                     params![
                         batch.project_id,
                         event.epoch,
@@ -144,7 +171,7 @@ pub(super) fn ingest(
                         event.private,
                         event.content_sha256,
                         event.row,
-                        now
+                        now, revision
                     ],
                 )?;
                 changed |= relevant;
@@ -219,65 +246,84 @@ pub(super) fn route_rows(db: &Connection, project: &str) -> Result<Vec<AhubDiges
 
 pub(super) fn route_page(
     db: &Connection,
-    project: &str,
+    snapshot: crate::DatasetSnapshot<'_>,
     after: Option<&crate::AhubRouteKey>,
     limit: usize,
 ) -> Result<Vec<AhubDigestRow>> {
     let first = crate::AhubRouteKey::default();
     let key = after.unwrap_or(&first);
     let mut statement = db.prepare_cached(
-        "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,row
+        "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,row,added_fields
          FROM ahub_events WHERE project_id=?1 AND route_id IS NOT NULL
+           AND dataset_revision<=?6 AND COALESCE(json_extract(added_fields,'$.adecId'),0)<=?6
            AND (route_id,epoch,byte_offset) > (?2,?3,?4)
          ORDER BY route_id,epoch,byte_offset LIMIT ?5",
     )?;
     let rows = statement.query_map(
         params![
-            project,
+            snapshot.project,
             key.id,
             key.epoch,
             key.offset,
-            i64::try_from(limit)?
+            i64::try_from(limit)?,
+            snapshot.revision
         ],
-        event_row,
+        |r| Ok((event_row(r)?, r.get::<_, Option<String>>(8)?)),
     )?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    rows.map(|row| {
+        let (event, stamps) = row?;
+        event.at_revision(stamps.as_deref(), snapshot.revision)
+    })
+    .collect()
 }
 
 pub(super) fn task_page(
     db: &Connection,
-    project: &str,
+    snapshot: crate::DatasetSnapshot<'_>,
     key: &crate::AhubTaskKey,
     after: i64,
     limit: usize,
 ) -> Result<Vec<AhubDigestRow>> {
     let mut statement = db.prepare_cached(
-        "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,row
+        "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,row,added_fields
          FROM ahub_events WHERE project_id=?1 AND machine_id=?2 AND epoch=?3
-           AND task_id=?4 AND kind='task' AND byte_offset>?5
+           AND task_id=?4 AND kind='task' AND byte_offset>?5 AND dataset_revision<=?7
          ORDER BY byte_offset LIMIT ?6",
     )?;
     let rows = statement.query_map(
         params![
-            project,
+            snapshot.project,
             key.machine,
             key.epoch,
             key.task_id,
             after,
-            i64::try_from(limit)?
+            i64::try_from(limit)?,
+            snapshot.revision
         ],
-        event_row,
+        |r| Ok((event_row(r)?, r.get::<_, Option<String>>(8)?)),
     )?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    rows.map(|row| {
+        let (event, stamps) = row?;
+        event.at_revision(stamps.as_deref(), snapshot.revision)
+    })
+    .collect()
 }
 
-pub(super) fn loss_end(db: &Connection, project: &str, machine: &str, epoch: &str) -> Result<u64> {
+pub(super) fn loss_end(
+    db: &Connection,
+    snapshot: crate::DatasetSnapshot<'_>,
+    machine: &str,
+    epoch: &str,
+) -> Result<u64> {
     Ok(db
         .prepare_cached(
             "SELECT COALESCE(MAX(to_offset),0) FROM ahub_losses
-         WHERE project_id=?1 AND machine_id=?2 AND epoch=?3",
+         WHERE project_id=?1 AND machine_id=?2 AND epoch=?3 AND dataset_revision<=?4",
         )?
-        .query_row(params![project, machine, epoch], |row| row.get::<_, i64>(0))?
+        .query_row(
+            params![snapshot.project, machine, epoch, snapshot.revision],
+            |row| row.get::<_, i64>(0),
+        )?
         .try_into()?)
 }
 
