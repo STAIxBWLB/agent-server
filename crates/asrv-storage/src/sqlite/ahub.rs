@@ -134,17 +134,30 @@ pub(super) fn digest_rows(db: &Connection) -> Result<Vec<AhubDigestRow>> {
          WHERE kind IN ('task','usage')
          ORDER BY project_id,epoch,byte_offset",
     )?;
-    let rows = statement.query_map([], |row| {
-        Ok(AhubDigestRow {
-            project_id: row.get(0)?,
-            machine_id: row.get(1)?,
-            epoch: row.get(2)?,
-            offset: row.get(3)?,
-            at: row.get(4)?,
-            kind: row.get(5)?,
-            task_id: row.get(6)?,
-            row: row.get(7)?,
-        })
-    })?;
-    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    let rows = statement.query_map([], event_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn route_rows(db: &Connection, project: &str) -> Result<Vec<AhubDigestRow>> {
+    let mut statement = db.prepare(
+        "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,row
+         FROM ahub_events
+         WHERE project_id=?1 AND kind IN ('task','route')
+         ORDER BY epoch,byte_offset",
+    )?;
+    let rows = statement.query_map([project], event_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AhubDigestRow> {
+    Ok(AhubDigestRow {
+        project_id: row.get(0)?,
+        machine_id: row.get(1)?,
+        epoch: row.get(2)?,
+        offset: row.get(3)?,
+        at: row.get(4)?,
+        kind: row.get(5)?,
+        task_id: row.get(6)?,
+        row: row.get(7)?,
+    })
 }

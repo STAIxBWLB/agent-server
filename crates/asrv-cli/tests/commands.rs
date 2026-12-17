@@ -1909,6 +1909,65 @@ fn jobs_api_reply(
 }
 
 #[test]
+fn adec_dataset_writes_only_golden_jsonl() {
+    let golden = include_str!("fixtures/adec-dataset.jsonl");
+    let rows: Vec<Value> = golden
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let export = |rows: &[Value]| {
+        let (endpoint, server) = jobs_api_reply(
+            "GET /v1/export/adec-dataset?projectId=example%2Fdemo HTTP/1.1",
+            "200 OK",
+            &serde_json::to_string(rows).unwrap(),
+        );
+        let data = tempdir().unwrap();
+        let output = run(
+            data.path(),
+            &[
+                "export",
+                "adec-dataset",
+                "--project",
+                "example/demo",
+                "--endpoint",
+                &endpoint,
+            ],
+        );
+        assert!(
+            output.status.success()
+                || String::from_utf8_lossy(&output.stderr)
+                    .contains("invalid or duplicate route outcome"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        server.join().unwrap();
+        output
+    };
+    let result = export(&rows);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, golden.as_bytes());
+    assert!(result.stderr.is_empty());
+    let empty = export(&[]);
+    assert!(empty.status.success() && empty.stdout.is_empty());
+    let mut bad = rows.clone();
+    bad[1]["alias"] = "sensitive fixture text".into();
+    let refused = export(&bad);
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&refused.stderr).contains("sensitive fixture text"));
+    let secret = format!("sk-{}", "x".repeat(26));
+    bad[1]["alias"] = secret.clone().into();
+    let refused = export(&bad);
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&refused.stderr).contains(&secret));
+    let duplicate = export(&[rows[0].clone(), rows[0].clone()]);
+    assert!(!duplicate.status.success() && duplicate.stdout.is_empty());
+}
+
+#[test]
 fn jobs_list_shows_error_class_and_reason() {
     let (endpoint, server) = jobs_api_reply(
         "GET /v1/jobs?state=dead_letter&limit=50 HTTP/1.1",

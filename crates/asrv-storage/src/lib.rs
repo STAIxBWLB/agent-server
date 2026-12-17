@@ -458,6 +458,8 @@ pub trait StorageBackend: Send + Sync {
     fn ahub_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>>;
     /// Read task history and usage rows for digest-side timestamp filtering.
     fn ahub_digest_rows(&self) -> Result<Vec<AhubDigestRow>>;
+    /// Project-local route and task evidence, in byte order within each event epoch.
+    fn ahub_route_rows(&self, project_id: &str) -> Result<Vec<AhubDigestRow>>;
 
     /// Store content-free adec shadow rows and, when given, move the upstream cursor in
     /// the same write. Fails with `AdecConflict` on changed content or a moved cursor.

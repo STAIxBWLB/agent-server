@@ -3,6 +3,8 @@ mod api_client;
 mod cli;
 #[path = "cmd/digest.rs"]
 mod digest;
+#[path = "cmd/export.rs"]
+mod export;
 #[path = "cmd/index_admin.rs"]
 mod index_admin;
 #[path = "cmd/jobs.rs"]
@@ -131,6 +133,7 @@ async fn run(cli: &Cli) -> Result<(), Failure> {
         Command::Setup => setup::run(cli),
         Command::Lineage(command) => lineage::run(cli, command).await,
         Command::Digest(command) => digest::run(cli, command).await,
+        Command::Export { command } => export::run(command).await,
         Command::Search(command) => search::run(cli, command).await,
         #[cfg(feature = "postgres")]
         Command::Storage { command } => storage_migrate::run(cli, command).await,

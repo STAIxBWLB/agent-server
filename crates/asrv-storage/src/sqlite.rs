@@ -917,6 +917,10 @@ impl StorageBackend for SqliteStorageBackend {
         ahub::digest_rows(&*self.lock()?)
     }
 
+    fn ahub_route_rows(&self, project_id: &str) -> Result<Vec<crate::AhubDigestRow>> {
+        ahub::route_rows(&*self.lock()?, project_id)
+    }
+
     fn ingest_adec(&self, batch: &crate::AdecIngest<'_>, now: i64) -> Result<IngestReport> {
         adec::ingest(&mut *self.lock()?, batch, now)
     }
