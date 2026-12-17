@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.7.4
 
 - The console plugin rejects JSON responses that echo the bearer token, including errors and lineage results, with or without Cloudflare Access (#127).
 - When Cloudflare Access is configured, a non-JSON HTTP 403 now prompts console users to check both `ASRV_ACCESS_CLIENT_ID_FILE` and `ASRV_ACCESS_CLIENT_SECRET_FILE` (#125).
+- Console plugin only: no server change and no migration.
 
 ## 0.7.3
 
