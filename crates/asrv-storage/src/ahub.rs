@@ -6,6 +6,28 @@
 //! exporting machine, the hub project, the event-log epoch (the stream identity) and a
 //! content hash of the canonical export row.
 
+/// A permanently lost half-open byte range in one hub log. The enclosing
+/// ingest batch identifies the project and machine.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AhubLoss {
+    pub epoch: String,
+    pub from: u64,
+    pub to: u64,
+}
+
+impl AhubLoss {
+    pub fn valid(&self) -> bool {
+        self.from < self.to
+            && self.to <= i64::MAX as u64
+            && self.epoch.len() == 32
+            && self
+                .epoch
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+}
+
 /// One event row, keyed by `(project, epoch, offset)`.
 pub struct AhubEvent<'a> {
     pub epoch: &'a str,
@@ -49,6 +71,7 @@ pub struct AhubIngest<'a> {
     /// Cursor source, `ahub:<project>`.
     pub source: &'a str,
     pub events: &'a [AhubEvent<'a>],
+    pub losses: &'a [AhubLoss],
     pub cursor: Option<AhubCursorAdvance<'a>>,
 }
 
@@ -134,6 +157,7 @@ pub(crate) fn validate(batch: &AhubIngest<'_>) -> crate::Result<()> {
     let ok = text(batch.machine_id)
         && text(batch.project_id)
         && batch.source == format!("ahub:{}", batch.project_id)
+        && batch.losses.iter().all(AhubLoss::valid)
         && batch.events.iter().all(|e| {
             hex(e.epoch, 32)
                 && e.offset <= i64::MAX as u64

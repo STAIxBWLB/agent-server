@@ -37,7 +37,7 @@ pub use asrv_index::lineage::{LineageEdge, LineageGraph, LineageNode, LineageSco
 pub use adec::{
     AdecConflict, AdecCursorAdvance, AdecIngest, AdecOutcome, AdecProposal, AdecShadow,
 };
-pub use ahub::{AhubConflict, AhubCursorAdvance, AhubDigestRow, AhubEvent, AhubIngest};
+pub use ahub::{AhubConflict, AhubCursorAdvance, AhubDigestRow, AhubEvent, AhubIngest, AhubLoss};
 pub use ares::{
     AresConflict, AresCursorAdvance, AresReport, AresRow, AresSnapshot, AresStoredRow,
     StudyTakeover, StudyUnclaimed, valid_ares_cursor, valid_study_id,
@@ -460,6 +460,8 @@ pub trait StorageBackend: Send + Sync {
     fn ahub_digest_rows(&self) -> Result<Vec<AhubDigestRow>>;
     /// Project-local route and task evidence, in byte order within each event epoch.
     fn ahub_route_rows(&self, project_id: &str) -> Result<Vec<AhubDigestRow>>;
+    /// Permanent loss ranges paired with their machine, scoped to one project.
+    fn ahub_losses(&self, project_id: &str) -> Result<Vec<(String, AhubLoss)>>;
 
     /// Store content-free adec shadow rows and, when given, move the upstream cursor in
     /// the same write. Fails with `AdecConflict` on changed content or a moved cursor.

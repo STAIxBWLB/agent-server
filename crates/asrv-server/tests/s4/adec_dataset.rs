@@ -12,13 +12,20 @@ const ADEC: &str = include_str!("../../../asrv-cli/tests/fixtures/adec-v0.3.1-fi
 const GOLDEN: &str = include_str!("../../../asrv-cli/tests/fixtures/adec-dataset.jsonl");
 
 fn app(dir: &std::path::Path) -> (Router, String, Arc<RwLock<asrv_index::ScreenPolicy>>) {
+    app_with_storage(dir, Arc::new(SqliteStorageBackend::open(dir).unwrap()))
+}
+
+fn app_with_storage(
+    dir: &std::path::Path,
+    storage: Arc<dyn asrv_storage::StorageBackend>,
+) -> (Router, String, Arc<RwLock<asrv_index::ScreenPolicy>>) {
     let token = crate::create_token(dir, None).unwrap().token.unwrap();
     let policy = Arc::new(RwLock::new(asrv_index::ScreenPolicy::default()));
     let app = router(AppState {
         data_dir: dir.into(),
         load_embedding_config: asrv_providers::EmbeddingConfig::load,
         screen_policy: Arc::clone(&policy),
-        storage: Arc::new(SqliteStorageBackend::open(dir).unwrap()),
+        storage,
         access: None,
         started: Instant::now(),
         hygiene_status: Default::default(),
@@ -51,7 +58,7 @@ async fn request(
     value
 }
 
-fn hub_rows() -> Vec<Value> {
+fn pinned_rows() -> Vec<Value> {
     let mut rows: Vec<Value> = HUB
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())
@@ -59,6 +66,19 @@ fn hub_rows() -> Vec<Value> {
     let trailer = rows.pop().unwrap();
     assert_eq!(trailer["exported"], rows.len());
     assert_eq!(trailer["complete"], true);
+    rows
+}
+
+fn hub_rows() -> Vec<Value> {
+    let mut rows = pinned_rows();
+    // The pinned excerpt starts at acceptance. Model a complete history at
+    // the same offsets without changing the upstream fixture.
+    for row in &mut rows {
+        if row["event"] == "accepted" {
+            row["event"] = json!("proposed");
+            row["state"] = json!("proposed");
+        }
+    }
     rows
 }
 
@@ -95,6 +115,151 @@ async fn ingest(
         result["uploaded"].as_u64().unwrap() + result["deduped"].as_u64().unwrap(),
         rows.len() as u64
     );
+}
+
+#[tokio::test]
+async fn adec_dataset_requires_a_collected_start_even_for_explicit_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token, _) = app(dir.path());
+    ingest(&app, &token, "ahub", "fixture", PROJECT, pinned_rows()).await;
+    ingest(
+        &app,
+        &token,
+        "adec",
+        "fixture",
+        PROJECT,
+        vec![shadow(1), shadow(3), outcome(3, "failed")],
+    )
+    .await;
+    assert_eq!(
+        request(&app, &token, URL, None, StatusCode::OK).await,
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn ahub_invalid_losses_leave_the_cursor_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token, policy) = app(dir.path());
+    let epoch = "a".repeat(32);
+    let denied = "c".repeat(32);
+    *policy.write().await = asrv_index::ScreenPolicy::new(&[], &[&denied]).unwrap();
+    for loss in [
+        json!({"epoch":epoch,"from":10,"to":10}),
+        json!({"epoch":epoch,"from":10,"to":9}),
+        json!({"epoch":epoch,"from":10,"to":u64::MAX}),
+        json!({"epoch":"invalid","from":10,"to":11}),
+        json!({"epoch":epoch,"from":10,"to":11,"extra":"unsupported"}),
+        json!({"epoch":denied,"from":10,"to":11}),
+    ] {
+        let result = request(
+            &app,
+            &token,
+            "/v1/ingest/ahub",
+            Some(json!({
+                "machineId":"fixture","projectId":PROJECT,"rows":[],"losses":[loss],
+                "cursor":{"expected":null,"next":"uncommitted"}
+            })),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert!(!result.to_string().contains(&denied));
+    }
+    let state = request(
+        &app,
+        &token,
+        "/v1/ingest/ahub/cursor?machineId=fixture&projectId=example%2Fdemo",
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(state["cursor"].is_null());
+}
+
+#[tokio::test]
+async fn adec_dataset_withholds_only_routes_crossing_a_loss_in_the_same_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token, _) = app(dir.path());
+    check_loss_scope(&app, &token).await;
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn adec_dataset_postgres_loss_scope() {
+    let Ok(url) = std::env::var("ASRV_TEST_PG_URL") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let schema = format!(
+        "asrv_test_{}",
+        hex::encode(getrandom::u64().unwrap().to_le_bytes())
+    );
+    let backend = asrv_storage::PostgresStorageBackend::connect(&url, &schema).unwrap();
+    let (app, token, _) = app_with_storage(dir.path(), Arc::new(backend));
+    // Drop the synchronous PostgreSQL pool outside the request runtime.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(check_loss_scope(&app, &token));
+}
+
+async fn check_loss_scope(app: &Router, token: &str) {
+    let mut rows: Vec<_> = hub_rows()
+        .into_iter()
+        .filter(|r| r["taskId"] == 1)
+        .collect();
+    rows[0]["event"] = json!("backlogged");
+    rows[0]["state"] = json!("backlog");
+    let epoch = rows[0]["epoch"].clone();
+    let route = rows[1]["offset"].as_u64().unwrap();
+    let approved = rows[3]["offset"].as_u64().unwrap();
+    ingest(app, token, "ahub", "fixture", PROJECT, rows).await;
+    ingest(app, token, "adec", "fixture", PROJECT, vec![shadow(1)]).await;
+    let control = request(app, token, URL, None, StatusCode::OK).await;
+    assert_eq!(control[0]["outcomeLabel"], "completed_first_pass");
+
+    let gap = json!({"epoch":epoch,"from":route+1,"to":approved});
+    for (machine, project, losses) in [
+        ("other", PROJECT, json!([gap])),
+        ("fixture", "other/project", json!([gap])),
+        (
+            "fixture",
+            PROJECT,
+            json!([
+                {"epoch":"b".repeat(32),"from":route+1,"to":approved},
+                {"epoch":epoch,"from":0,"to":route},
+                {"epoch":epoch,"from":approved+1,"to":approved+2}
+            ]),
+        ),
+    ] {
+        request(
+            app,
+            token,
+            "/v1/ingest/ahub",
+            Some(json!({"machineId":machine,"projectId":project,"rows":[],"losses":losses})),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            request(app, token, URL, None, StatusCode::OK).await,
+            control
+        );
+    }
+    for _ in 0..2 {
+        request(
+            app,
+            token,
+            "/v1/ingest/ahub",
+            Some(json!({"machineId":"fixture","projectId":PROJECT,"rows":[],"losses":[gap]})),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            request(app, token, URL, None, StatusCode::OK).await,
+            json!([])
+        );
+    }
 }
 
 #[tokio::test]
@@ -176,6 +341,8 @@ async fn adec_dataset_counts_transitions_into_review_and_respects_task_id_reuse(
         .filter(|r| r["taskId"] == 1)
         .collect();
     let mut again = rows[0].clone();
+    again["event"] = json!("accepted");
+    again["state"] = json!("in_progress");
     again["offset"] = json!(9997);
     let mut review = rows[2].clone();
     review["offset"] = json!(9998);

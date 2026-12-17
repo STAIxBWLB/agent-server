@@ -13,6 +13,7 @@ use asrv_server::ingest::{
     AHUB_EXPORT_SCHEMA, AhubBundle, AhubCursor, AhubCursorState, AhubRow, ahub_row_valid,
     screen_ahub,
 };
+use asrv_storage::AhubLoss;
 use serde::Deserialize;
 
 use super::*;
@@ -55,9 +56,80 @@ struct Trailer {
     complete: bool,
     #[serde(default)]
     reason: Option<String>,
+    gap: Option<Gap>,
+    unparsed: Option<Unparsed>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Gap {
+    Rotated { from: u64, to: u64 },
+    Replaced { epoch: String, from: u64 },
+}
+
+#[derive(Deserialize)]
+struct Unparsed {
+    from: u64,
+    to: u64,
+    count: u64,
 }
 
 impl Trailer {
+    // The cursor is opaque. Only a replacement names an old epoch. All
+    // other ranges refer to the stream of the retained rows.
+    fn losses(&self, epoch: &str, prefix: &[Trailer]) -> Result<Vec<AhubLoss>, Failure> {
+        // Walk backwards to attribute any row-free discovery pages to the
+        // stream they came from, even across a replacement.
+        let mut stream = epoch;
+        let mut losses = Vec::new();
+        for trailer in std::iter::once(self).chain(prefix.iter().rev()) {
+            trailer.append_losses(stream, &mut losses)?;
+            if let Some(Gap::Replaced { epoch, .. }) = &trailer.gap {
+                stream = epoch;
+            }
+        }
+        if !losses.iter().all(AhubLoss::valid) {
+            return Err(source_error("invalid ahub loss range"));
+        }
+        Ok(losses)
+    }
+
+    fn append_losses(&self, epoch: &str, losses: &mut Vec<AhubLoss>) -> Result<(), Failure> {
+        let invalid = || source_error("invalid ahub loss range");
+        match (self.reason.as_deref(), &self.gap) {
+            (Some("rotated"), Some(Gap::Rotated { from, to })) => {
+                losses.push(AhubLoss {
+                    epoch: epoch.into(),
+                    from: *from,
+                    to: *to,
+                });
+            }
+            (Some("replaced"), Some(Gap::Replaced { epoch, from })) => {
+                // The end of the old stream is unknown.
+                losses.push(AhubLoss {
+                    epoch: epoch.clone(),
+                    from: *from,
+                    to: i64::MAX as u64,
+                });
+            }
+            (Some("unparsed"), None) if self.unparsed.is_some() => {}
+            (_, None) if !self.permanent_gap() && self.unparsed.is_none() => {}
+            _ => return Err(invalid()),
+        }
+        // A rotated or replaced page can also contain malformed lines.
+        if let Some(range) = &self.unparsed {
+            if range.count == 0 {
+                return Err(invalid());
+            }
+            losses.push(AhubLoss {
+                epoch: epoch.into(),
+                from: range.from,
+                to: range.to,
+            });
+        }
+        Ok(())
+    }
+
     /// Rotated, replaced and unparsed ranges are gone for good: the hub already moved
     /// its cursor past them, so keeping ours would re-report the same gap forever.
     fn permanent_gap(&self) -> bool {
@@ -168,11 +240,12 @@ fn parse_page(output: &Output) -> Result<Page, Failure> {
         let row: AhubRow = serde_json::from_str(line).map_err(|_| invalid())?;
         rows.push(row);
     }
-    let project = rows.first().map(|row| row.project_id.clone());
+    let consistent = rows.first().is_none_or(|first| {
+        rows.iter()
+            .all(|row| row.epoch == first.epoch && ahub_row_valid(row, &first.project_id))
+    });
     if rows.len() > PAGE || rows.len() != trailer.exported
-        || !rows
-            .iter()
-            .all(|row| ahub_row_valid(row, project.as_deref().unwrap_or_default()))
+        || !consistent
         // An empty or absent log has no epoch yet: complete, no row and no cursor.
         || (trailer.complete
             && (trailer.reason.is_some()
@@ -210,16 +283,18 @@ pub(super) async fn push(
     // page can hold no row when it covers only a lost range (an unparsed prefix, for
     // example), so discovery follows nextCursor across such ranges, bounded.
     let mut page = export(dir, None)?;
+    let mut prefix = Vec::new();
     let mut discovery = 1;
     while page.rows.is_empty()
         && page.trailer.permanent_gap()
         && discovery < MAX_DISCOVERY_PAGES
         && let Some(next) = page.trailer.next_cursor.clone()
     {
+        prefix.push(page.trailer);
         page = export(dir, Some(&next))?;
         discovery += 1;
     }
-    let Some(project) = page.rows.first().map(|row| row.project_id.clone()) else {
+    let Some(first) = page.rows.first() else {
         push.pages = discovery;
         if !page.trailer.complete {
             push.gap = Some(AhubGap {
@@ -229,6 +304,8 @@ pub(super) async fn push(
         }
         return Ok((push, Ok(())));
     };
+    let project = first.project_id.clone();
+    let mut epoch = first.epoch.clone();
     if !asrv_server::ingest::valid_project_id(&project) || !screen_envelope(&[&project], policy) {
         return Err(envelope_failure());
     }
@@ -247,6 +324,9 @@ pub(super) async fn push(
         None => None,
     };
     if cursor.is_some() {
+        // The probe from offset zero does not represent a loss relative
+        // to a saved cursor. Only send ranges from the resumed export.
+        prefix.clear();
         page = export(dir, cursor.as_deref())?;
     }
     loop {
@@ -255,6 +335,22 @@ pub(super) async fn push(
         let trailer = page.trailer;
         if page.rows.iter().any(|row| row.project_id != project) {
             return Err(source_error("ahub export changed project between pages"));
+        }
+        if let Some(first) = page.rows.first() {
+            epoch.clone_from(&first.epoch);
+        } else if matches!(trailer.gap, Some(Gap::Replaced { .. })) && trailer.unparsed.is_some() {
+            // No row identifies the new stream. Retry without moving the cursor.
+            return Err(source_error(
+                "the replaced ahub log has no retained row identifying its epoch",
+            ));
+        }
+        let losses = trailer.losses(&epoch, &prefix)?;
+        prefix.clear();
+        if losses
+            .iter()
+            .any(|loss| !screen_envelope(&[&loss.epoch], policy))
+        {
+            return Err(envelope_failure());
         }
         let advance = (trailer.complete || trailer.permanent_gap())
             .then(|| trailer.next_cursor.clone())
@@ -277,6 +373,7 @@ pub(super) async fn push(
             machine_id: machine.into(),
             project_id: project.clone(),
             rows,
+            losses,
             cursor: advance.clone().map(|next| AhubCursor {
                 expected: cursor.clone(),
                 next,
@@ -357,6 +454,53 @@ mod tests {
             stdout: text.as_bytes().to_vec(),
             code: Some(code),
         }
+    }
+
+    #[test]
+    fn ahub_binds_discovery_losses_to_the_right_side_of_a_replacement() {
+        let prior = parse_page(&output(ROTATED_FIXTURE, 0))
+            .ok()
+            .unwrap()
+            .trailer;
+        let old = "a".repeat(32);
+        let current = "b".repeat(32);
+        let mut trailer = parse_page(&output(
+            include_str!("../../../tests/fixtures/ahub-v0.58.0-unparsed.jsonl"),
+            0,
+        ))
+        .ok()
+        .unwrap()
+        .trailer;
+        trailer.reason = Some("replaced".into());
+        trailer.gap = Some(Gap::Replaced {
+            epoch: old.clone(),
+            from: 800,
+        });
+        let losses = trailer.losses(&current, &[prior]).ok().unwrap();
+        assert_eq!(
+            losses,
+            [
+                AhubLoss {
+                    epoch: old.clone(),
+                    from: 800,
+                    to: i64::MAX as u64
+                },
+                AhubLoss {
+                    epoch: current.clone(),
+                    from: 77,
+                    to: 94
+                },
+                AhubLoss {
+                    epoch: old,
+                    from: 176,
+                    to: 613
+                },
+            ]
+        );
+        trailer.reason = Some("rotated".into());
+        assert!(trailer.losses(&current, &[]).is_err());
+        trailer.gap = Some(Gap::Rotated { from: 99, to: 98 });
+        assert!(trailer.losses(&current, &[]).is_err());
     }
 
     #[test]

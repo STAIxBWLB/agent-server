@@ -58,6 +58,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("postgres/arev_descriptor_vectors.sql"),
     include_str!("postgres/llm_skill_miner.sql"),
     include_str!("postgres/skill_candidates.sql"),
+    include_str!("postgres/ahub_losses.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -826,6 +827,10 @@ impl StorageBackend for PostgresStorageBackend {
 
     fn ahub_route_rows(&self, project_id: &str) -> Result<Vec<AhubDigestRow>> {
         ahub::route_rows(&mut *self.client()?, project_id)
+    }
+
+    fn ahub_losses(&self, project_id: &str) -> Result<Vec<(String, crate::AhubLoss)>> {
+        ahub::losses(&mut *self.client()?, project_id)
     }
 
     fn ingest_adec(&self, batch: &AdecIngest<'_>, now: i64) -> Result<IngestReport> {

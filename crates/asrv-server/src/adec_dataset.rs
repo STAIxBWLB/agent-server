@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use asrv_index::{ScreenPolicy, screen_identifier};
-use asrv_storage::{AdecShadow, StorageBackend};
+use asrv_storage::{AdecShadow, AhubLoss, StorageBackend};
 use axum::{
     Extension, Json,
     extract::{Query, State, rejection::QueryRejection},
@@ -83,7 +83,7 @@ impl RouteOutcome {
 struct Task {
     incomplete: bool,
     reworked: bool,
-    start_offset: u64,
+    start_offset: Option<u64>,
     in_review: bool,
     review_rounds: usize,
     approval_offset: Option<u64>,
@@ -99,7 +99,7 @@ impl Task {
         // A board reset can reuse a task number even in a retained log.
         if matches!(event, "proposed" | "backlogged") {
             *self = Self {
-                start_offset: row.offset,
+                start_offset: Some(row.offset),
                 ..Self::default()
             };
         }
@@ -120,8 +120,21 @@ impl Task {
         }
     }
 
-    fn label(&self, route_offset: u64, outcome: Option<&str>) -> Option<Label> {
-        if self.incomplete || route_offset < self.start_offset {
+    fn label(
+        &self,
+        route_offset: u64,
+        outcome: Option<&str>,
+        losses: &[AhubLoss],
+    ) -> Option<Label> {
+        if self.incomplete || route_offset < self.start_offset? {
+            return None;
+        }
+        if let Some(approval) = self.approval_offset
+            && approval > route_offset
+            && losses
+                .iter()
+                .any(|gap| gap.from < approval && gap.to > route_offset)
+        {
             return None;
         }
         match outcome {
@@ -178,7 +191,9 @@ fn dataset(
         if !screen_identifier(&stored.machine_id, policy) {
             continue;
         }
-        let key = row.task_id.map(|id| (stored.machine_id, stored.epoch, id));
+        let key = row
+            .task_id
+            .map(|id| ((stored.machine_id, stored.epoch), id));
         if row.kind == "task" {
             if let Some(key) = key {
                 tasks
@@ -201,6 +216,15 @@ fn dataset(
                 .or_insert(applied.map(|key| (key, row.offset)));
         }
     }
+    // Read after events so an approval cannot be visible ahead of a loss
+    // committed with it. No loss record is inferred from sparse offsets.
+    let mut losses = BTreeMap::<_, Vec<_>>::new();
+    for (machine, loss) in storage.ahub_losses(project)? {
+        losses
+            .entry((machine, loss.epoch.clone()))
+            .or_default()
+            .push(loss);
+    }
     let mut result = Vec::new();
     for (id, binding) in routes {
         let Some((key, offset)) = binding else {
@@ -209,9 +233,11 @@ fn dataset(
         let Some(task) = tasks.get(&key) else {
             continue;
         };
-        if let Some(shadow) = storage.adec_shadow(&key.0, &id)?
+        let (stream, _) = &key;
+        let gaps = losses.get(stream).map_or(&[][..], Vec::as_slice);
+        if let Some(shadow) = storage.adec_shadow(&stream.0, &id)?
             && shadow.project_id == project
-            && let Some(label) = task.label(offset, shadow.outcome_label.as_deref())
+            && let Some(label) = task.label(offset, shadow.outcome_label.as_deref(), gaps)
             && let Some(row) = project_route(id, shadow, label)
             && row.valid(policy)
         {

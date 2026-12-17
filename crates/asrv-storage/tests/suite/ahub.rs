@@ -1,5 +1,6 @@
 use asrv_storage::{
-    AhubConflict, AhubCursorAdvance, AhubEvent, AhubIngest, IngestReport, Result, StorageBackend,
+    AhubConflict, AhubCursorAdvance, AhubEvent, AhubIngest, AhubLoss, IngestReport, Result,
+    StorageBackend,
 };
 use tempfile::TempDir;
 
@@ -54,6 +55,7 @@ fn ingest_one(
 ) -> Result<IngestReport> {
     storage.ingest_ahub(
         &AhubIngest {
+            losses: &[],
             machine_id: "m1",
             project_id: "local:demo",
             source: "ahub:local:demo",
@@ -68,6 +70,74 @@ fn conflict(error: Box<dyn std::error::Error + Send + Sync>) -> AhubConflict {
     *error.downcast_ref::<AhubConflict>().expect("ahub conflict")
 }
 
+pub fn ahub_losses_are_scoped_idempotent_and_atomic(factory: Factory) {
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    let loss = AhubLoss {
+        epoch: EPOCH.into(),
+        from: 10,
+        to: 70,
+    };
+    let batch = AhubIngest {
+        machine_id: "fixture",
+        project_id: "one",
+        source: "ahub:one",
+        events: &[event(70, SHA_A)],
+        losses: std::slice::from_ref(&loss),
+        cursor: Some(AhubCursorAdvance {
+            expected: None,
+            next: "after",
+        }),
+    };
+    storage.ingest_ahub(&batch, 1).unwrap();
+    storage
+        .ingest_ahub(
+            &AhubIngest {
+                cursor: None,
+                ..batch
+            },
+            2,
+        )
+        .unwrap();
+    assert!(storage.ahub_losses("two").unwrap().is_empty());
+    let other = AhubLoss {
+        from: 100,
+        to: 200,
+        ..loss.clone()
+    };
+    let stale = AhubIngest {
+        losses: std::slice::from_ref(&other),
+        ..batch
+    };
+    assert_eq!(
+        conflict(storage.ingest_ahub(&stale, 3).err().unwrap()),
+        AhubConflict::Cursor
+    );
+    let changed = AhubIngest {
+        events: &[event_with_row(70, SHA_B, r#"{"changed":true}"#)],
+        cursor: Some(AhubCursorAdvance {
+            expected: Some("after"),
+            next: "end",
+        }),
+        ..stale
+    };
+    assert_eq!(
+        conflict(storage.ingest_ahub(&changed, 4).err().unwrap()),
+        AhubConflict::Row
+    );
+    assert_eq!(
+        storage
+            .ahub_cursor("fixture", "ahub:one")
+            .unwrap()
+            .as_deref(),
+        Some("after")
+    );
+    assert_eq!(
+        storage.ahub_losses("one").unwrap(),
+        vec![("fixture".into(), loss)]
+    );
+}
+
 pub fn ahub_events_dedupe_and_cursor_advances_only_from_its_expected_value(factory: Factory) {
     let data = TempDir::new().unwrap();
     let storage = factory(&data);
@@ -76,6 +146,7 @@ pub fn ahub_events_dedupe_and_cursor_advances_only_from_its_expected_value(facto
     assert_eq!(storage.ahub_cursor("m1", source).unwrap(), None);
     let events = [event(0, SHA_A), event(176, SHA_B)];
     let batch = |events, cursor| AhubIngest {
+        losses: &[],
         machine_id: "m1",
         project_id: "local:demo",
         source,
@@ -235,6 +306,7 @@ pub fn adec_dataset_reads_only_project_routes_and_task_history(factory: Factory)
         storage
             .ingest_ahub(
                 &AhubIngest {
+                    losses: &[],
                     machine_id: "fixture",
                     project_id: project,
                     source: &format!("ahub:{project}"),
@@ -297,6 +369,7 @@ pub fn ahub_digest_rows_keep_task_history_and_usage_rows(factory: Factory) {
     storage
         .ingest_ahub(
             &AhubIngest {
+                losses: &[],
                 machine_id: "m1",
                 project_id: "local:demo",
                 source: "ahub:local:demo",
@@ -399,6 +472,7 @@ fn ingest_line_with_legacy(
     let source = format!("ahub:{project}");
     storage.ingest_ahub(
         &AhubIngest {
+            losses: &[],
             machine_id: "m1",
             project_id: project,
             source: &source,

@@ -59,6 +59,7 @@ fn source_preflight(source: &Connection) -> MigrationResult<(u32, SkippedStages,
             || (schema < 22 && name == "room_store_marker")
             || (schema < 23 && matches!(name.as_str(), "ahub_events" | "ahub_cursors"))
             || (schema < 27 && matches!(name.as_str(), "skill_candidate_jobs" | "skill_candidates"))
+            || (schema < 28 && name == "ahub_losses")
             || (!tables::SOURCE_TABLES.contains(&name.as_str())
                 && !matches!(name.as_str(), "sqlite_schema" | "adec_shadows"))
         {
@@ -183,6 +184,7 @@ impl Snapshot<'_> {
                         "skill_candidate_jobs" | "skill_candidates"
                     )
             })
+            .filter(|projection| self.schema >= 28 || projection.table.name != "ahub_losses")
             .map(|mut projection| {
                 if self.schema == 13 && projection.table.name == "llm_usage" {
                     projection.query = "SELECT id,job_id,task_class,provider,model,prompt_tokens,

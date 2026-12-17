@@ -47,6 +47,7 @@ fn seed_row(storage: &dyn StorageBackend, project: &str, machine: &str, row: Val
     storage
         .ingest_ahub(
             &AhubIngest {
+                losses: &[],
                 machine_id: machine,
                 project_id: project,
                 source: &source,

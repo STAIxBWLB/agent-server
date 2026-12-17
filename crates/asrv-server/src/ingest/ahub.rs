@@ -9,7 +9,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use asrv_index::{ScreenItem, ScreenOutcome, ScreenPolicy, screen_item};
-use asrv_storage::{AhubConflict, AhubCursorAdvance, AhubEvent, AhubIngest};
+use asrv_storage::{AhubConflict, AhubCursorAdvance, AhubEvent, AhubIngest, AhubLoss};
 use axum::{
     Extension, Json,
     extract::{Query, State, rejection::JsonRejection},
@@ -31,6 +31,8 @@ pub struct AhubBundle {
     pub machine_id: String,
     pub project_id: String,
     pub rows: Vec<AhubRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub losses: Vec<AhubLoss>,
     /// Present only when the collector may move the stored cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<AhubCursor>,
@@ -534,7 +536,8 @@ pub(crate) async fn ingest_ahub(
     };
     if !valid_id(&bundle.machine_id)
         || !valid_project_id(&bundle.project_id)
-        || bundle.rows.len() > MAX_INGEST_ITEMS
+        || bundle.rows.len() + bundle.losses.len() > MAX_INGEST_ITEMS
+        || !bundle.losses.iter().all(AhubLoss::valid)
         || !bundle
             .rows
             .iter()
@@ -548,7 +551,12 @@ pub(crate) async fn ingest_ahub(
     let Ok(policy) = state.write_screen_policy().await else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable");
     };
-    if !super::screen_envelope(&[&bundle.machine_id, &bundle.project_id], &policy) {
+    if !super::screen_envelope(&[&bundle.machine_id, &bundle.project_id], &policy)
+        || bundle
+            .losses
+            .iter()
+            .any(|loss| !super::screen_envelope(&[&loss.epoch], &policy))
+    {
         return super::envelope_refusal();
     }
     let response = tokio::task::spawn_blocking(move || {
@@ -602,6 +610,7 @@ pub(crate) async fn ingest_ahub(
                 project_id: &bundle.project_id,
                 source: &source,
                 events: &events,
+                losses: &bundle.losses,
                 cursor: bundle.cursor.as_ref().map(|cursor| AhubCursorAdvance {
                     expected: cursor.expected.as_deref(),
                     next: &cursor.next,

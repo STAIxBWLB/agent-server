@@ -1,7 +1,7 @@
 use ::postgres::{GenericClient, Transaction};
 
 use crate::{
-    AhubConflict, AhubDigestRow, AhubIngest, IngestReport, Result,
+    AhubConflict, AhubDigestRow, AhubIngest, AhubLoss, IngestReport, Result,
     ahub::{AhubReplay, classify_ahub_replay, validate},
 };
 
@@ -23,6 +23,19 @@ pub(super) fn ingest(
         if stored.as_deref() != advance.expected {
             return Err(AhubConflict::Cursor.into());
         }
+    }
+    for loss in batch.losses {
+        tx.execute(
+            "INSERT INTO ahub_losses (project_id,machine_id,epoch,from_offset,to_offset)
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+            &[
+                &batch.project_id,
+                &batch.machine_id,
+                &loss.epoch,
+                &(loss.from as i64),
+                &(loss.to as i64),
+            ],
+        )?;
     }
     for event in batch.events {
         let offset = event.offset as i64;
@@ -123,6 +136,30 @@ pub(super) fn digest_rows(db: &mut impl GenericClient) -> Result<Vec<AhubDigestR
         )?
         .into_iter()
         .map(event_row)
+        .collect())
+}
+
+pub(super) fn losses(
+    db: &mut impl GenericClient,
+    project: &str,
+) -> Result<Vec<(String, AhubLoss)>> {
+    Ok(db
+        .query(
+            "SELECT machine_id,epoch,from_offset,to_offset FROM ahub_losses WHERE project_id=$1
+         ORDER BY machine_id,epoch,from_offset,to_offset",
+            &[&project],
+        )?
+        .into_iter()
+        .map(|row| {
+            (
+                row.get(0),
+                AhubLoss {
+                    epoch: row.get(1),
+                    from: row.get::<_, i64>(2) as u64,
+                    to: row.get::<_, i64>(3) as u64,
+                },
+            )
+        })
         .collect())
 }
 
