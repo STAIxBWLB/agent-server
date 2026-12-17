@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1
+
+- The Agent Console plugin reaches an asrv endpoint behind Cloudflare Access. When `ASRV_ACCESS_CLIENT_ID_FILE` and `ASRV_ACCESS_CLIENT_SECRET_FILE` are both set, as for the CLI, every console request also sends the Access service-token headers. Setting only one, or an unreadable or empty file, refuses with a cause and next step naming both variables. An Access redirect is reported as an authentication failure that names them. Neither set leaves the plugin unchanged (#121).
+- No server change and no migration.
+
 ## 0.7.0
 
 - Accept the optional `adecId` and `adecApplied` fields on agent-hub `route` rows, exported by the first agent-hub release after v0.63.0 under the unchanged `agent-hub.events-export/v1` schema. `adecId` must be 32 lowercase hex characters, `adecApplied` only comes with it, and neither appears on another row kind or on a `pii: true` row. Rows without them keep their content hashes. Supported agent-hub versions stay v0.58.0 or later. Upgrade the asrv server first, then the asrv CLI collector, then agent-hub.
