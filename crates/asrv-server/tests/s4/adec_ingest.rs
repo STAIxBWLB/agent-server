@@ -43,8 +43,16 @@ fn app_with_policy(
     dir: &std::path::Path,
     policy: asrv_index::ScreenPolicy,
 ) -> (Router, String, Arc<dyn StorageBackend>) {
-    let token = crate::create_token(dir, None).unwrap().token.unwrap();
     let storage: Arc<dyn StorageBackend> = Arc::new(SqliteStorageBackend::open(dir).unwrap());
+    app_with_storage(dir, policy, storage)
+}
+
+fn app_with_storage(
+    dir: &std::path::Path,
+    policy: asrv_index::ScreenPolicy,
+    storage: Arc<dyn StorageBackend>,
+) -> (Router, String, Arc<dyn StorageBackend>) {
+    let token = crate::create_token(dir, None).unwrap().token.unwrap();
     let app = router(AppState {
         data_dir: dir.to_owned(),
         load_embedding_config: asrv_providers::EmbeddingConfig::load,
@@ -65,6 +73,82 @@ fn page(export: &str) -> (Vec<serde_json::Value>, serde_json::Value) {
         .collect();
     let trailer = lines.pop().unwrap();
     (lines, trailer)
+}
+
+#[tokio::test]
+async fn float_replay_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token, _) = app(dir.path());
+    check_float_replay(&app, &token).await;
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn float_replay_postgres() {
+    let Ok(url) = std::env::var("ASRV_TEST_PG_URL") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let schema = format!("asrv_test_{:016x}", getrandom::u64().unwrap());
+    let db = asrv_storage::PostgresStorageBackend::connect(&url, &schema).unwrap();
+    let (app, token, _) = app_with_storage(dir.path(), Default::default(), Arc::new(db));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(check_float_replay(&app, &token));
+}
+
+async fn check_float_replay(app: &Router, token: &str) {
+    let (mut adec, _) = page(FIRST);
+    let (mut outcomes, _) = page(RESUME);
+    adec[0]["labelMass"] = json!(0.18181818181818182);
+    for row in &mut adec {
+        row["margin"] = json!(0.09090909090909091);
+        row["latencyMs"] = json!(0.36363636363636365);
+    }
+    outcomes[0]["upstreamStatus"] = json!(0.09090909090909091);
+    adec.push(outcomes.remove(0));
+    let (mut ahub, _) = page(include_str!(
+        "../../../asrv-cli/tests/fixtures/ahub-v0.65.0-one-of-eleven.jsonl"
+    ));
+    let mut spec = ahub[0].clone();
+    spec["kind"] = json!("spec_read");
+    spec["offset"] = json!(1000);
+    spec["specsCoveringCount"] = json!(11);
+    spec["specsReadCount"] = json!(1);
+    spec["specsReadRatio"] = spec["skillsReadRatio"].clone();
+    spec["specsRead"] = spec["skillsRead"].clone();
+    spec.as_object_mut()
+        .unwrap()
+        .retain(|k, _| !k.starts_with("skills"));
+    ahub.push(spec);
+    for (source, project, rows, field) in [
+        ("adec", PROJECT, adec, "model"),
+        ("ahub", "local:0123456789abcdef", ahub, "turnId"),
+    ] {
+        let url = format!("/v1/ingest/{source}");
+        let current = json!({"machineId":"fixture","projectId":project,"rows":rows});
+        // Values observed with the 0.7.2 production parser, independent of
+        // the compatibility code. Seed those exact rows via the real handler.
+        let old = current
+            .to_string()
+            .replace("0.09090909090909091", "0.09090909090909093")
+            .replace("0.18181818181818182", "0.18181818181818185")
+            .replace("0.36363636363636365", "0.3636363636363637");
+        let old: serde_json::Value = serde_json::from_str(&old).unwrap();
+        assert_ne!(old, current);
+        for (body, count) in [(&old, "uploaded"), (&current, "deduped"), (&old, "deduped")] {
+            let (status, result) = call(app, token, "POST", &url, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(result[count], rows.len());
+        }
+        let mut changed = current;
+        changed["rows"][0][field] = json!("changed");
+        let (status, result) = call(app, token, "POST", &url, Some(changed)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(result["error"], "entry_conflict");
+    }
 }
 
 #[tokio::test]

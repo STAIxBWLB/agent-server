@@ -256,6 +256,7 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
                     margin: "0.4",
                     abstain: Some(false),
                     fallback_applied: None,
+                    legacy_sha256: &[],
                     content_sha256: HASH,
                     row: "{}",
                 }],
@@ -263,6 +264,7 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
                     shadow_id: "11111111111111111111111111111111",
                     at: "2026-12-01T09:00:00.000Z",
                     label: "accepted",
+                    legacy_sha256: &[],
                     content_sha256: HASH,
                 }],
                 cursor: Some(crate::AdecCursorAdvance {
@@ -323,6 +325,7 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
                     turn_id: None,
                     pii: true,
                     private: false,
+                    legacy_sha256: &[],
                     content_sha256: HASH,
                     row: "{}",
                 }],

@@ -19,6 +19,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::legacy_float::{legacy_hashes, legacy_number};
 use super::{IngestCounts, MAX_INGEST_ITEMS, error, machine_forbidden, valid_id, valid_project_id};
 use crate::{auth::Authenticated, http::AppState, unix_seconds};
 
@@ -334,7 +335,7 @@ fn ratio_matches(ratio: Option<&serde_json::Number>, numerator: u8, denominator:
     if denominator == 0 {
         return ratio.is_none();
     }
-    // The collector and server may each round the producer's JSON decimal.
+    // Older collectors can still send a ratio rounded by their JSON parser.
     let expected = f64::from(numerator) / f64::from(denominator);
     ratio
         .and_then(serde_json::Number::as_f64)
@@ -506,6 +507,19 @@ fn content_hash(row: &AhubRow) -> (String, String) {
     (format!("{:x}", Sha256::digest(json.as_bytes())), json)
 }
 
+fn replay_hashes(row: &AhubRow) -> Vec<String> {
+    if !row.is_read_receipt() {
+        return Vec::new();
+    }
+    legacy_hashes(row, |r| {
+        r.skills_read_ratio
+            .as_mut()
+            .or(r.specs_read_ratio.as_mut())
+            .and_then(Option::as_mut)
+            .is_some_and(legacy_number)
+    })
+}
+
 pub(crate) async fn ingest_ahub(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Authenticated>,
@@ -557,11 +571,17 @@ pub(crate) async fn ingest_ahub(
                 Err(dropped) => counts.add_drop(dropped),
             }
         }
-        let hashed: Vec<(String, String)> = accepted.iter().map(|row| content_hash(row)).collect();
+        let hashed: Vec<_> = accepted
+            .iter()
+            .map(|row| {
+                let (sha, json) = content_hash(row);
+                (sha, json, replay_hashes(row))
+            })
+            .collect();
         let events: Vec<AhubEvent<'_>> = accepted
             .iter()
             .zip(&hashed)
-            .map(|(row, (sha, json))| AhubEvent {
+            .map(|(row, (sha, json, legacy_sha256))| AhubEvent {
                 epoch: &row.epoch,
                 offset: row.offset,
                 at: &row.at,
@@ -571,6 +591,7 @@ pub(crate) async fn ingest_ahub(
                 pii: row.pii,
                 private: row.private,
                 content_sha256: sha,
+                legacy_sha256,
                 row: json,
             })
             .collect();
@@ -655,6 +676,27 @@ mod tests {
     ];
 
     #[test]
+    fn float_roundtrip_preserves_exported_skill_ratio_bytes_and_hash() {
+        let line =
+            include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-one-of-eleven.jsonl")
+                .lines()
+                .next()
+                .unwrap();
+        let row: AhubRow = serde_json::from_str(line).unwrap();
+        assert!(ahub_row_valid(&row, &row.project_id));
+        let (hash, json) = content_hash(&row);
+        assert_eq!(json, line);
+        assert_eq!(
+            hash,
+            "9e5fd81461e4649a1dad882ee9e2de3b196e4d97389d807c915a262cd994c1b3"
+        );
+        assert_eq!(
+            replay_hashes(&row),
+            ["b27813168bd32d895d54ce8a1b37de98b8609f3e9b3c72e055dee43cbfde3bb3"]
+        );
+    }
+
+    #[test]
     fn ahub_receipt_ratios_survive_collector_and_server_decoding() {
         for denominator in 1..=128_u8 {
             for numerator in 0..=denominator {
@@ -662,6 +704,7 @@ mod tests {
                 let collector: serde_json::Number = serde_json::from_str(&wire).unwrap();
                 let server = serde_json::from_str(&collector.to_string()).unwrap();
                 for value in [collector, server] {
+                    assert_eq!(value.to_string(), wire);
                     assert!(
                         ratio_matches(Some(&value), numerator, denominator),
                         "{wire} -> {value}"

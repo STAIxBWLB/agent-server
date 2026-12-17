@@ -21,6 +21,7 @@ fn route(id: &'static str, pii: Option<bool>, sha: &'static str) -> AdecProposal
         margin: "0.2",
         abstain: None,
         fallback_applied: Some(false),
+        legacy_sha256: &[],
         content_sha256: sha,
         row: "{}",
     }
@@ -36,6 +37,7 @@ fn outcome(
         shadow_id: id,
         at,
         label,
+        legacy_sha256: &[],
         content_sha256: sha,
     }
 }

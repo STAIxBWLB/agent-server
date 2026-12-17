@@ -21,6 +21,8 @@ pub struct AdecProposal<'a> {
     pub abstain: Option<bool>,
     pub fallback_applied: Option<bool>,
     pub content_sha256: &'a str,
+    /// Server-computed prior parser hashes, for comparison only.
+    pub legacy_sha256: &'a [String],
     /// The canonical, content-free export row as JSON.
     pub row: &'a str,
 }
@@ -31,6 +33,8 @@ pub struct AdecOutcome<'a> {
     pub at: &'a str,
     pub label: &'a str,
     pub content_sha256: &'a str,
+    /// Server-computed prior parser hashes, for comparison only.
+    pub legacy_sha256: &'a [String],
 }
 
 pub struct AdecCursorAdvance<'a> {

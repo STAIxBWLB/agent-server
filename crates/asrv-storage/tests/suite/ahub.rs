@@ -24,6 +24,7 @@ fn event_with_row(offset: u64, sha: &'static str, row: &'static str) -> AhubEven
         turn_id: None,
         pii: offset == 0,
         private: false,
+        legacy_sha256: &[],
         content_sha256: sha,
         row,
     }
@@ -380,6 +381,7 @@ fn ingest_line(storage: &dyn StorageBackend, line: &str, now: i64) -> Result<Ing
         turn_id: value["turnId"].as_str(),
         pii: value["pii"].as_bool().unwrap(),
         private: value["private"].as_bool().unwrap(),
+        legacy_sha256: &[],
         content_sha256: &hash,
         row: line,
     };
@@ -423,6 +425,7 @@ pub fn ahub_receipt_rows_persist_verbatim(factory: Factory, stored: AhubStored) 
         &[
             include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-spec.jsonl"),
             include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-skill.jsonl"),
+            include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-one-of-eleven.jsonl"),
         ],
     );
 }

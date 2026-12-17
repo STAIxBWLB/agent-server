@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Number;
 use sha2::{Digest, Sha256};
 
+use super::legacy_float::{legacy_hashes, legacy_number};
 use super::{IngestCounts, MAX_INGEST_ITEMS, error, machine_forbidden, valid_id, valid_project_id};
 use crate::{auth::Authenticated, http::AppState, unix_seconds};
 
@@ -228,6 +229,27 @@ fn hashed<T: Serialize>(row: &T) -> (String, String) {
     (format!("{:x}", Sha256::digest(json.as_bytes())), json)
 }
 
+fn replay_hashes(row: &AdecRow) -> Vec<String> {
+    // The canonical proposal/outcome hash excludes the enum's kind tag.
+    // Evaluate every field, even when an earlier value changed.
+    match row {
+        AdecRow::Decision(r) => legacy_hashes(r, |r| {
+            legacy_number(&mut r.margin)
+                | legacy_number(&mut r.latency_ms)
+                | legacy_number(&mut r.option_count)
+                | r.label_mass.as_mut().is_some_and(legacy_number)
+        }),
+        AdecRow::Route(r) => legacy_hashes(r, |r| {
+            legacy_number(&mut r.margin)
+                | legacy_number(&mut r.context_tokens)
+                | r.latency_ms.as_mut().is_some_and(legacy_number)
+        }),
+        AdecRow::Outcome(r) => {
+            legacy_hashes(r, |r| r.upstream_status.as_mut().is_some_and(legacy_number))
+        }
+    }
+}
+
 pub(crate) async fn ingest_adec(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Authenticated>,
@@ -271,10 +293,13 @@ pub(crate) async fn ingest_adec(
             .collect();
         let hashes: Vec<_> = accepted
             .iter()
-            .map(|row| match row {
-                AdecRow::Decision(r) => hashed(r),
-                AdecRow::Route(r) => hashed(r),
-                AdecRow::Outcome(r) => hashed(r),
+            .map(|row| {
+                let (sha, json) = match row {
+                    AdecRow::Decision(r) => hashed(r),
+                    AdecRow::Route(r) => hashed(r),
+                    AdecRow::Outcome(r) => hashed(r),
+                };
+                (sha, json, replay_hashes(row))
             })
             .collect();
         let margins: Vec<String> = accepted
@@ -287,7 +312,9 @@ pub(crate) async fn ingest_adec(
             .collect();
         let mut proposals = Vec::new();
         let mut outcomes = Vec::new();
-        for ((row, (sha, json)), margin) in accepted.iter().zip(&hashes).zip(&margins) {
+        for ((row, (sha, json, legacy_sha256)), margin) in
+            accepted.iter().zip(&hashes).zip(&margins)
+        {
             match row {
                 AdecRow::Decision(r) => proposals.push(AdecProposal {
                     shadow_id: &r.id,
@@ -301,6 +328,7 @@ pub(crate) async fn ingest_adec(
                     abstain: Some(r.abstain),
                     fallback_applied: None,
                     content_sha256: sha,
+                    legacy_sha256,
                     row: json,
                 }),
                 AdecRow::Route(r) => proposals.push(AdecProposal {
@@ -315,6 +343,7 @@ pub(crate) async fn ingest_adec(
                     abstain: None,
                     fallback_applied: Some(r.fallback_applied),
                     content_sha256: sha,
+                    legacy_sha256,
                     row: json,
                 }),
                 AdecRow::Outcome(r) => outcomes.push(AdecOutcome {
@@ -322,6 +351,7 @@ pub(crate) async fn ingest_adec(
                     at: &r.at,
                     label: &r.label,
                     content_sha256: sha,
+                    legacy_sha256,
                 }),
             }
         }

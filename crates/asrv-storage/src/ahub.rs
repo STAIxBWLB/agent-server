@@ -17,6 +17,8 @@ pub struct AhubEvent<'a> {
     pub pii: bool,
     pub private: bool,
     pub content_sha256: &'a str,
+    /// Server-computed prior parser hashes, for comparison only.
+    pub legacy_sha256: &'a [String],
     /// The canonical export row as JSON.
     pub row: &'a str,
 }
