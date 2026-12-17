@@ -2,7 +2,7 @@
 //! review ledger carries PRs without a task binding, so it cannot supply this join.
 
 use std::{
-    collections::BTreeMap,
+    collections::VecDeque,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -361,6 +361,7 @@ impl Scan {
 // A cursor holds one incremental task, never a project snapshot or a live
 // database connection. Keep private join keys and screening state off the wire.
 struct Continuation {
+    token: String,
     project: String,
     policy: ScreenPolicy,
     scan: Scan,
@@ -368,37 +369,42 @@ struct Continuation {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Cursors(Arc<Mutex<BTreeMap<String, Continuation>>>);
+pub(crate) struct Cursors(Arc<Mutex<VecDeque<Continuation>>>);
 
 impl Cursors {
     fn take(&self, token: &str, project: &str, policy: &ScreenPolicy) -> Option<Scan> {
         let mut cursors = self.0.lock().ok()?;
-        let entry = cursors.get(token)?;
-        if entry.project != project || entry.expires <= Instant::now() || entry.policy != *policy {
-            return None;
-        }
-        cursors.remove(token).map(|entry| entry.scan)
+        let now = Instant::now();
+        let index = cursors.iter().position(|entry| {
+            entry.token == token
+                && entry.project == project
+                && entry.expires > now
+                && entry.policy == *policy
+        })?;
+        cursors.remove(index).map(|entry| entry.scan)
     }
 
     fn save(&self, project: String, policy: &ScreenPolicy, scan: Scan) -> Option<String> {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).ok()?;
         let token = hex::encode(nonce);
-        let now = Instant::now();
         let mut cursors = self.0.lock().ok()?;
-        cursors.retain(|_, entry| entry.expires > now);
-        if cursors.len() >= MAX_CURSORS {
-            return None;
+        let now = Instant::now();
+        // Insertion order breaks ties even when several cursors share a deadline.
+        // Abandoned exports must not block new ones.
+        while cursors.front().is_some_and(|entry| entry.expires <= now) {
+            cursors.pop_front();
         }
-        cursors.insert(
-            token.clone(),
-            Continuation {
-                project,
-                policy: policy.clone(),
-                scan,
-                expires: now + CURSOR_TTL,
-            },
-        );
+        if cursors.len() >= MAX_CURSORS {
+            cursors.pop_front();
+        }
+        cursors.push_back(Continuation {
+            token: token.clone(),
+            project,
+            policy: policy.clone(),
+            scan,
+            expires: now + CURSOR_TTL,
+        });
         Some(token)
     }
 }

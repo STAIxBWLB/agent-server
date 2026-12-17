@@ -587,6 +587,53 @@ async fn check_changed_evidence(app: &Router, token: &str) {
 }
 
 #[tokio::test]
+async fn adec_dataset_full_cursor_table_expires_only_the_oldest_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token, _) = app(dir.path());
+    ingest(&app, &token, "ahub", "fixture", PROJECT, hub_rows()).await;
+    ingest(
+        &app,
+        &token,
+        "adec",
+        "fixture",
+        PROJECT,
+        vec![shadow(1), shadow(2)],
+    )
+    .await;
+    let expected = request(&app, &token, URL, None, StatusCode::OK).await;
+    assert_eq!(expected.as_array().unwrap().len(), 2);
+
+    // Leave the first page of each export outstanding, as interrupted clients do.
+    let mut pending = Vec::new();
+    for _ in 0..128 {
+        let page = request(
+            &app,
+            &token,
+            &format!("{URL}&limit=1"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+        let cursor = page["nextCursor"].as_str().unwrap();
+        pending.push(format!("{URL}&cursor={cursor}"));
+    }
+    assert_eq!(json!(paged(&app, &token).await), expected);
+
+    let expired = request(&app, &token, &pending[0], None, StatusCode::BAD_REQUEST).await;
+    assert_eq!(expired["error"], "invalid_dataset_cursor");
+    assert!(expired["cause"].as_str().unwrap().contains("expired"));
+    assert_eq!(
+        expired["nextStep"],
+        "Restart the export from its first page."
+    );
+    for url in &pending[1..] {
+        let page = request(&app, &token, url, None, StatusCode::OK).await;
+        assert_eq!(page["rows"], json!([expected[1]]));
+        assert!(page["nextCursor"].is_null());
+    }
+}
+
+#[tokio::test]
 async fn adec_dataset_cursors_are_project_policy_and_request_bound() {
     let dir = tempfile::tempdir().unwrap();
     let (app, token, policy) = app(dir.path());
