@@ -43,6 +43,23 @@ CREATE TABLE ahub_losses (
 ) STRICT;
 ";
 
+// A named generated column lets SQLite seek on the entire row-value key
+// (an expression index alone only seeks on project_id). Replays can enrich
+// the stored JSON with an ID, so derive the key from the current row.
+pub(super) const PAGING_SCHEMA: &str = "
+CREATE TABLE adec_dataset_revisions (
+    project_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL
+) STRICT;
+ALTER TABLE ahub_events ADD COLUMN route_id TEXT GENERATED ALWAYS AS
+    (CASE WHEN kind='route' THEN json_extract(row,'$.adecId') END) VIRTUAL;
+CREATE INDEX ahub_route_order ON ahub_events(project_id,route_id,epoch,byte_offset)
+    WHERE route_id IS NOT NULL;
+CREATE INDEX ahub_task_history ON ahub_events(project_id,machine_id,epoch,task_id,byte_offset)
+    WHERE kind='task';
+CREATE INDEX ahub_loss_end ON ahub_losses(project_id,machine_id,epoch,to_offset);
+";
+
 pub(super) fn ingest(
     db: &mut Connection,
     batch: &AhubIngest<'_>,
@@ -63,8 +80,9 @@ pub(super) fn ingest(
             return Err(AhubConflict::Cursor.into());
         }
     }
+    let mut changed = false;
     for loss in batch.losses {
-        tx.execute(
+        changed |= tx.execute(
             "INSERT INTO ahub_losses (project_id,machine_id,epoch,from_offset,to_offset)
              VALUES (?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
             params![
@@ -74,9 +92,10 @@ pub(super) fn ingest(
                 loss.from as i64,
                 loss.to as i64
             ],
-        )?;
+        )? != 0;
     }
     for event in batch.events {
+        let relevant = matches!(event.kind, "route" | "task");
         let offset = event.offset as i64;
         let prior: Option<(String, String)> = tx
             .query_row(
@@ -93,6 +112,7 @@ pub(super) fn ingest(
             Some((_, prior_row)) => match classify_ahub_replay(&prior_row, event.row) {
                 AhubReplay::KeepStored => report.deduped += 1,
                 AhubReplay::ReplaceStored => {
+                    changed |= relevant;
                     tx.execute(
                         "UPDATE ahub_events SET content_sha256=?1, row=?2
                          WHERE project_id=?3 AND epoch=?4 AND byte_offset=?5",
@@ -127,6 +147,7 @@ pub(super) fn ingest(
                         now
                     ],
                 )?;
+                changed |= relevant;
                 report.uploaded += 1;
             }
         }
@@ -138,6 +159,9 @@ pub(super) fn ingest(
              updated_at=excluded.updated_at",
             params![batch.machine_id, batch.source, advance.next, now],
         )?;
+    }
+    if changed {
+        tx.execute(crate::ahub::BUMP_DATASET, [batch.project_id])?;
     }
     tx.commit()?;
     Ok(report)
@@ -191,6 +215,70 @@ pub(super) fn route_rows(db: &Connection, project: &str) -> Result<Vec<AhubDiges
     )?;
     let rows = statement.query_map([project], event_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn route_page(
+    db: &Connection,
+    project: &str,
+    after: Option<&crate::AhubRouteKey>,
+    limit: usize,
+) -> Result<Vec<AhubDigestRow>> {
+    let first = crate::AhubRouteKey::default();
+    let key = after.unwrap_or(&first);
+    let mut statement = db.prepare_cached(
+        "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,row
+         FROM ahub_events WHERE project_id=?1 AND route_id IS NOT NULL
+           AND (route_id,epoch,byte_offset) > (?2,?3,?4)
+         ORDER BY route_id,epoch,byte_offset LIMIT ?5",
+    )?;
+    let rows = statement.query_map(
+        params![
+            project,
+            key.id,
+            key.epoch,
+            key.offset,
+            i64::try_from(limit)?
+        ],
+        event_row,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn task_page(
+    db: &Connection,
+    project: &str,
+    key: &crate::AhubTaskKey,
+    after: i64,
+    limit: usize,
+) -> Result<Vec<AhubDigestRow>> {
+    let mut statement = db.prepare_cached(
+        "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,row
+         FROM ahub_events WHERE project_id=?1 AND machine_id=?2 AND epoch=?3
+           AND task_id=?4 AND kind='task' AND byte_offset>?5
+         ORDER BY byte_offset LIMIT ?6",
+    )?;
+    let rows = statement.query_map(
+        params![
+            project,
+            key.machine,
+            key.epoch,
+            key.task_id,
+            after,
+            i64::try_from(limit)?
+        ],
+        event_row,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn loss_end(db: &Connection, project: &str, machine: &str, epoch: &str) -> Result<u64> {
+    Ok(db
+        .prepare_cached(
+            "SELECT COALESCE(MAX(to_offset),0) FROM ahub_losses
+         WHERE project_id=?1 AND machine_id=?2 AND epoch=?3",
+        )?
+        .query_row(params![project, machine, epoch], |row| row.get::<_, i64>(0))?
+        .try_into()?)
 }
 
 fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AhubDigestRow> {

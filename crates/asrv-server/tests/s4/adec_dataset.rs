@@ -233,6 +233,10 @@ fn adec_dataset_postgres_loss_scope() {
         .unwrap();
     let storage = postgres_storage(&url);
     runtime.block_on(check_screened_task_losses(&storage));
+    let (_dir, app, token) = postgres_app(&url);
+    runtime.block_on(check_route_pages(&app, &token));
+    let (_dir, app, token) = postgres_app(&url);
+    runtime.block_on(check_changed_evidence(&app, &token));
     for late in [false, true] {
         let (_dir, app, token) = postgres_app(&url);
         runtime.block_on(check_loss_scope(&app, &token, late));
@@ -396,6 +400,7 @@ async fn check_loss_scope(app: &Router, token: &str, late: bool) {
     // A later approved state cannot recover the review history inside the gap.
     confirmation["offset"] = json!(approved + 2);
     ingest(app, token, "ahub", "fixture", PROJECT, vec![confirmation]).await;
+    assert!(paged(app, token).await.is_empty());
     assert_eq!(
         request(app, token, URL, None, StatusCode::OK).await,
         json!([])
@@ -409,6 +414,164 @@ async fn adec_dataset_withholds_later_routes_when_pre_route_rework_is_lost() {
         let (app, token, _) = app(dir.path());
         check_pre_route_rework(&app, &token, lost).await;
     }
+}
+
+// Follow even pages that produced no label. A discarded candidate or a
+// partially read task can consume an entire page.
+async fn paged(app: &Router, token: &str) -> Vec<Value> {
+    let mut url = format!("{URL}&limit=1");
+    let mut result = Vec::new();
+    for _ in 0..100 {
+        let page = request(app, token, &url, None, StatusCode::OK).await;
+        let rows = page["rows"].as_array().unwrap();
+        assert!(rows.len() <= 1);
+        result.extend_from_slice(rows);
+        if page["nextCursor"].is_null() {
+            return result;
+        }
+        let next = page["nextCursor"].as_str().unwrap();
+        url = format!("{URL}&limit=1&cursor={next}");
+    }
+    panic!("dataset cursor did not terminate");
+}
+
+#[tokio::test]
+async fn adec_dataset_pages_default_limit_and_ambiguous_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token, _) = app(dir.path());
+    check_route_pages(&app, &token).await;
+}
+
+async fn check_route_pages(app: &Router, token: &str) {
+    let mut rows: Vec<_> = hub_rows()
+        .into_iter()
+        .filter(|r| r["taskId"] == 1)
+        .collect();
+    let template = rows.remove(1);
+    let mut shadows = Vec::new();
+    let mut expected = Vec::new();
+    // Reverse log order, with a duplicate claim on either side of the
+    // default route limit. An unapplied claim is still ambiguous.
+    for n in (1..=260).rev() {
+        let id = format!("{n:032x}");
+        let mut route = template.clone();
+        route["offset"] = json!(1500 + 260 - n);
+        route["adecId"] = json!(id);
+        let mut proposal = shadow(1);
+        proposal["id"] = json!(id);
+        if n == 256 {
+            let mut duplicate = route.clone();
+            duplicate["offset"] = json!(1762);
+            duplicate["adecApplied"] = json!(false);
+            rows.push(duplicate);
+        } else if n == 257 {
+            route.as_object_mut().unwrap().remove("adecApplied");
+        } else {
+            expected.push(id);
+        }
+        rows.push(route);
+        shadows.push(proposal);
+    }
+    ingest(app, token, "ahub", "fixture", PROJECT, rows).await;
+    ingest(app, token, "adec", "fixture", PROJECT, shadows).await;
+    expected.reverse();
+    let mut url = URL.to_owned();
+    let mut ids = Vec::new();
+    for page_number in 0..10 {
+        let start = Instant::now();
+        let page = request(app, token, &url, None, StatusCode::OK).await;
+        assert!(start.elapsed() < std::time::Duration::from_secs(15));
+        assert!(serde_json::to_vec(&page).unwrap().len() < 16 * 1024 * 1024);
+        let items = page["rows"].as_array().unwrap();
+        assert!(items.len() <= 256);
+        for row in items {
+            assert_eq!(row["outcomeLabel"], "completed_first_pass");
+            ids.push(row["id"].as_str().unwrap().to_owned());
+        }
+        if page["nextCursor"].is_null() {
+            assert!(page_number > 0);
+            assert_eq!(ids, expected);
+            return;
+        }
+        url = format!("{URL}&cursor={}", page["nextCursor"].as_str().unwrap());
+    }
+    panic!("too many requests");
+}
+
+#[tokio::test]
+async fn adec_dataset_refuses_changes_to_earlier_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token, _) = app(dir.path());
+    check_changed_evidence(&app, &token).await;
+}
+
+async fn check_changed_evidence(app: &Router, token: &str) {
+    let events = hub_rows();
+    let epoch = events.iter().find(|r| r["taskId"] == 1).unwrap()["epoch"].clone();
+    ingest(app, token, "ahub", "fixture", PROJECT, events).await;
+    ingest(app, token, "adec", "fixture", PROJECT, vec![shadow(1)]).await;
+    for loss in [false, true] {
+        let first = request(app, token, &format!("{URL}&limit=1"), None, StatusCode::OK).await;
+        assert_eq!(first["rows"][0]["id"], "1".repeat(32));
+        let next = format!("{URL}&cursor={}", first["nextCursor"].as_str().unwrap());
+        if loss {
+            request(
+                app,
+                token,
+                "/v1/ingest/ahub",
+                Some(json!({
+                    "machineId":"fixture","projectId":PROJECT,"rows":[],
+                    "losses":[{"epoch":epoch,"from":9000,"to":9100}]
+                })),
+                StatusCode::OK,
+            )
+            .await;
+        } else {
+            ingest(
+                app,
+                token,
+                "adec",
+                "fixture",
+                PROJECT,
+                vec![outcome(1, "retried")],
+            )
+            .await;
+        }
+        let conflict = request(app, token, &next, None, StatusCode::CONFLICT).await;
+        assert_eq!(conflict["error"], "dataset_changed");
+    }
+    assert!(paged(app, token).await.is_empty());
+}
+
+#[tokio::test]
+async fn adec_dataset_cursors_are_project_policy_and_request_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token, policy) = app(dir.path());
+    ingest(&app, &token, "ahub", "fixture", PROJECT, hub_rows()).await;
+    let first = request(
+        &app,
+        &token,
+        &format!("{URL}&limit=1"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let cursor = first["nextCursor"].as_str().unwrap();
+    let next = format!("{URL}&cursor={cursor}");
+    let other = format!("/v1/export/adec-dataset?projectId=other&cursor={cursor}");
+    request(&app, &token, &other, None, StatusCode::BAD_REQUEST).await;
+    let second = request(
+        &app,
+        &token,
+        &format!("{next}&limit=1"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    request(&app, &token, &next, None, StatusCode::BAD_REQUEST).await;
+    *policy.write().await = asrv_index::ScreenPolicy::new(&[], &["fast"]).unwrap();
+    let next = format!("{URL}&cursor={}", second["nextCursor"].as_str().unwrap());
+    request(&app, &token, &next, None, StatusCode::BAD_REQUEST).await;
 }
 
 async fn check_pre_route_rework(app: &Router, token: &str, lost: bool) {
@@ -431,6 +594,13 @@ async fn check_pre_route_rework(app: &Router, token: &str, lost: bool) {
             "epoch":change["epoch"],"from":change["offset"],"to":rows[3]["offset"]
         }));
     }
+    // More than one history slice before the change request. Each extra
+    // observation is still part of the first review, not a new round.
+    for offset in 422..445 {
+        let mut review = rows[2].clone();
+        review["offset"] = json!(offset);
+        rows.push(review);
+    }
     request(
         app,
         token,
@@ -449,6 +619,7 @@ async fn check_pre_route_rework(app: &Router, token: &str, lost: bool) {
     )
     .await;
     let result = request(app, token, URL, None, StatusCode::OK).await;
+    assert_eq!(json!(paged(app, token).await), result);
     if lost {
         assert_eq!(result, json!([]));
     } else {
@@ -489,6 +660,7 @@ async fn adec_dataset_matches_golden_after_replay_and_respects_active_policy() {
         ingest(&app, &token, "adec", "fixture", PROJECT, rows.clone()).await;
         let exported = request(&app, &token, URL, None, StatusCode::OK).await;
         assert_eq!(exported, json!(golden));
+        assert_eq!(paged(&app, &token).await, golden);
     }
     // Even values admitted under an older policy are screened again on export.
     *policy.write().await = asrv_index::ScreenPolicy::new(&["review/large"], &["fast"]).unwrap();
@@ -510,6 +682,9 @@ async fn adec_dataset_requires_owner_and_one_project_and_never_joins_across_scop
     for url in [
         "/v1/export/adec-dataset",
         "/v1/export/adec-dataset?projectId=one&projectId=two",
+        "/v1/export/adec-dataset?projectId=one&limit=0",
+        "/v1/export/adec-dataset?projectId=one&limit=257",
+        "/v1/export/adec-dataset?projectId=one&cursor=invalid",
     ] {
         request(&app, &token, url, None, StatusCode::BAD_REQUEST).await;
     }

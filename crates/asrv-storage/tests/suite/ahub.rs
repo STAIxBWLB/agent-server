@@ -70,6 +70,75 @@ fn conflict(error: Box<dyn std::error::Error + Send + Sync>) -> AhubConflict {
     *error.downcast_ref::<AhubConflict>().expect("ahub conflict")
 }
 
+pub fn adec_dataset_seeks_routes_tasks_and_loss_ends(factory: Factory) {
+    let data = TempDir::new().unwrap();
+    let db = factory(&data);
+    let events = [
+        event(0, SHA_A),
+        route_event(1, SHA_A, ADEC_CHANGED_ID_ROW),
+        route_event(2, SHA_A, BASE_ROUTE_ROW),
+        route_event(3, SHA_A, ADEC_FULL_ROUTE_ROW),
+        route_event(4, SHA_B, ADEC_ID_ROUTE_ROW),
+        event(5, SHA_C),
+    ];
+    let loss = AhubLoss {
+        epoch: EPOCH.into(),
+        from: 2,
+        to: 10,
+    };
+    let losses = [
+        loss.clone(),
+        AhubLoss {
+            from: 3,
+            to: 5,
+            ..loss
+        },
+    ];
+    let batch = AhubIngest {
+        machine_id: "fixture",
+        project_id: "one",
+        source: "ahub:one",
+        events: &events,
+        losses: &losses,
+        cursor: None,
+    };
+    assert_eq!(db.adec_dataset_revision("one").unwrap(), 0);
+    db.ingest_ahub(&batch, 1).unwrap();
+    let revision = db.adec_dataset_revision("one").unwrap();
+    assert!(revision > 0);
+    db.ingest_ahub(&batch, 2).unwrap();
+    assert_eq!(db.adec_dataset_revision("one").unwrap(), revision);
+    assert_eq!(db.adec_dataset_revision("two").unwrap(), 0);
+    let mut after = None;
+    for offset in [3, 4, 1] {
+        let page = db.ahub_route_page("one", after.as_ref(), 1).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].offset, offset);
+        let row: serde_json::Value = serde_json::from_str(&page[0].row).unwrap();
+        after = Some(asrv_storage::AhubRouteKey {
+            id: row["adecId"].as_str().unwrap().into(),
+            epoch: EPOCH.into(),
+            offset,
+        });
+    }
+    assert!(
+        db.ahub_route_page("one", after.as_ref(), 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(db.ahub_route_page("two", None, 1).unwrap().is_empty());
+    let key = asrv_storage::AhubTaskKey {
+        machine: "fixture".into(),
+        epoch: EPOCH.into(),
+        task_id: 7,
+    };
+    assert_eq!(db.ahub_task_page("one", &key, -1, 1).unwrap()[0].offset, 0);
+    assert_eq!(db.ahub_task_page("one", &key, 0, 1).unwrap()[0].offset, 5);
+    assert!(db.ahub_task_page("one", &key, 5, 1).unwrap().is_empty());
+    assert_eq!(db.ahub_loss_end("one", "fixture", EPOCH).unwrap(), 10);
+    assert_eq!(db.ahub_loss_end("one", "other", EPOCH).unwrap(), 0);
+}
+
 pub fn ahub_losses_are_scoped_idempotent_and_atomic(factory: Factory) {
     let data = TempDir::new().unwrap();
     let storage = factory(&data);
@@ -592,7 +661,9 @@ pub fn ahub_adec_route_replays_persist_the_fuller_row(factory: Factory, stored: 
     let storage: &dyn StorageBackend = storage.as_ref();
     assert_eq!(ingest_line(storage, &bare, 1).unwrap().uploaded, 1);
     assert_eq!(at(&data), row(&bare));
+    let revision = storage.adec_dataset_revision(project).unwrap();
     assert_eq!(ingest_line(storage, &id_only, 2).unwrap().deduped, 1);
+    assert!(storage.adec_dataset_revision(project).unwrap() > revision);
     assert_eq!(at(&data), row(&id_only));
     assert_eq!(ingest_line(storage, &bare, 3).unwrap().deduped, 1);
     assert_eq!(at(&data), row(&id_only));

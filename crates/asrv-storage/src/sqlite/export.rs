@@ -60,6 +60,9 @@ fn source_preflight(source: &Connection) -> MigrationResult<(u32, SkippedStages,
             || (schema < 23 && matches!(name.as_str(), "ahub_events" | "ahub_cursors"))
             || (schema < 27 && matches!(name.as_str(), "skill_candidate_jobs" | "skill_candidates"))
             || (schema < 28 && name == "ahub_losses")
+            // Export continuations belong to one running server. The target
+            // starts its own revision sequence, independent of the source.
+            || (schema < 29 && name == "adec_dataset_revisions")
             || (!tables::SOURCE_TABLES.contains(&name.as_str())
                 && !matches!(name.as_str(), "sqlite_schema" | "adec_shadows"))
         {

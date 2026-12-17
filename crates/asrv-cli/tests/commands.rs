@@ -1868,6 +1868,12 @@ fn jobs_api_reply(
     status: &'static str,
     body: &str,
 ) -> (String, std::thread::JoinHandle<()>) {
+    api_replies(vec![(expected_request.to_owned(), status, body.to_owned())])
+}
+
+fn api_replies(
+    replies: Vec<(String, &'static str, String)>,
+) -> (String, std::thread::JoinHandle<()>) {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
@@ -1876,36 +1882,100 @@ fn jobs_api_reply(
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let body = body.to_owned();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+        for (expected_request, status, body) in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), expected_request);
+            let mut length = 0;
+            loop {
+                line.clear();
+                assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            request.read_exact(&mut vec![0; length]).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
             .unwrap();
-        let mut request = BufReader::new(&mut stream);
-        let mut line = String::new();
-        request.read_line(&mut line).unwrap();
-        assert_eq!(line.trim_end(), expected_request);
-        let mut length = 0;
-        loop {
-            line.clear();
-            assert_ne!(request.read_line(&mut line).unwrap(), 0);
-            if line == "\r\n" {
-                break;
-            }
-            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = value.trim().parse().unwrap();
-            }
         }
-        request.read_exact(&mut vec![0; length]).unwrap();
-        write!(
-            stream,
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
     });
     (endpoint, server)
+}
+
+#[test]
+fn adec_dataset_follows_empty_pages_and_validates_before_writing() {
+    use serde_json::json;
+    let golden = include_str!("fixtures/adec-dataset.jsonl");
+    let rows: Vec<Value> = golden
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let base = "/v1/export/adec-dataset?projectId=example%2Fdemo";
+    let a = "a".repeat(32);
+    let b = "b".repeat(32);
+    let export = |status, last: Value| {
+        let (endpoint, server) = api_replies(vec![
+            (
+                format!("GET {base} HTTP/1.1"),
+                "200 OK",
+                json!({"rows":&rows[..2],"nextCursor":a}).to_string(),
+            ),
+            (
+                format!("GET {base}&cursor={a} HTTP/1.1"),
+                "200 OK",
+                json!({"rows":[],"nextCursor":b}).to_string(),
+            ),
+            (
+                format!("GET {base}&cursor={b} HTTP/1.1"),
+                status,
+                last.to_string(),
+            ),
+        ]);
+        let data = tempdir().unwrap();
+        let output = run(
+            data.path(),
+            &[
+                "export",
+                "adec-dataset",
+                "--project",
+                "example/demo",
+                "--endpoint",
+                &endpoint,
+            ],
+        );
+        server.join().unwrap();
+        output
+    };
+    let result = export("200 OK", json!({"rows":&rows[2..],"nextCursor":null}));
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert_eq!(result.stdout, golden.as_bytes());
+    for invalid in [
+        json!({"rows":[rows[1]],"nextCursor":null}),
+        json!({"rows":[],"nextCursor":a}),
+        json!({"rows":[],"nextCursor":"invalid"}),
+        json!({"rows":[]}),
+        json!([]),
+    ] {
+        let refused = export("200 OK", invalid);
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+    }
+    let changed = export("409 Conflict", json!({"error":"dataset_changed"}));
+    assert!(!changed.status.success() && changed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("Restart the export"));
 }
 
 #[test]

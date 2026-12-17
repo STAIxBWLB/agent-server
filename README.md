@@ -147,6 +147,10 @@ A task starting at or beyond the exclusive end of the last loss remains eligible
 
 The CLI emits `agent-decide.route-outcome-set/v1` in ID order, with only the schema, shadow ID, policy ID, alias, optional effort, margin, outcome label and privacy flag. Use the policy ID from your routes in the evaluation command.
 
+The CLI follows pages automatically, including empty pages while the server checks a long task history. It validates the full export before writing to stdout and uses temporary storage for large results. Back up the database and upgrade the server first (SQLite schema 29, PostgreSQL schema 21), then the CLI. Older clients can only read exports that fit in one response.
+
+HTTP clients can add `limit=1` through `limit=256` to request a page with `rows` and `nextCursor`. The limit counts route events in decision ID, epoch and byte offset order. The server also bounds task history reads, so a short or empty page can have a continuation. Pass each non-null `nextCursor` as `cursor` with the same project on the same server instance. Stop at `nextCursor: null`. Cursors expire after five minutes and work once. Restart from the beginning if the cursor expires or the screening policy changes. If collection changes the project's evidence mid-export, the server returns HTTP 409 (`dataset_changed`). Discard earlier pages and restart after collection finishes. Without either parameter the server returns the original JSON array for a complete single page and the paged response otherwise.
+
 ### Model-derived proposals
 
 Use `asrv proposals list --target vmem --scope VAULT --token-file FILE` to list pending proposals. For amem, set `--target amem` and pass the project ID as `--scope`. Add `--json` for the complete proposal records. Each page defaults to 20 items and can contain up to 50. Pass the returned `nextAfterId` as `--after-id` for the next page.
@@ -244,7 +248,7 @@ Use `pg_dump` and the PostgreSQL restore tooling for database backups. `asrv bac
 
 ### Cut over from SQLite to PostgreSQL
 
-The source must be at SQLite schema 13 through 28. Upgrade a 0.2.0 archive first: stop the 0.2.0 instance, back the archive up, then start 0.3.0 `asrv serve` once on the SQLite driver against the existing data directory (its `--data-dir`, `ASRV_HOME` or Compose volume mount), not the default `./data`. The commands below mount `ASRV_DATA_DIR` at `/data` and target the bundled `asrv-postgres` service: export `ASRV_DATA_DIR` to the upgraded directory and leave `ASRV_STORAGE_URL` unset for every command, including the PostgreSQL-backed startup. Stop asrv and any other writers to the SQLite database. Preserve a backup of the database, auth registry and config. Start only the target PostgreSQL service. Use a fresh database with an empty asrv schema, and keep PostgreSQL credentials in the Compose secret.
+The source must be at SQLite schema 13 through 29. Upgrade a 0.2.0 archive first: stop the 0.2.0 instance, back the archive up, then start 0.3.0 `asrv serve` once on the SQLite driver against the existing data directory (its `--data-dir`, `ASRV_HOME` or Compose volume mount), not the default `./data`. The commands below mount `ASRV_DATA_DIR` at `/data` and target the bundled `asrv-postgres` service: export `ASRV_DATA_DIR` to the upgraded directory and leave `ASRV_STORAGE_URL` unset for every command, including the PostgreSQL-backed startup. Stop asrv and any other writers to the SQLite database. Preserve a backup of the database, auth registry and config. Start only the target PostgreSQL service. Use a fresh database with an empty asrv schema, and keep PostgreSQL credentials in the Compose secret.
 
 ```sh
 docker compose --env-file .env.example stop asrv asrv-tunnel asrv-pg
@@ -266,7 +270,7 @@ Start only `asrv-pg` and check health, status and representative queries. Preser
 - `asrv token create` initializes the owner principal. Use `--out FILE` to write the raw token to a new file with mode `0600`.
 - `asrv token rotate` adds a successor bearer key.
 - `asrv token revoke` revokes one bearer key by ID.
-- `asrv storage migrate` copies a SQLite schema 13 through 28 snapshot to PostgreSQL and verifies the manifest. Available in the PostgreSQL-enabled image.
+- `asrv storage migrate` copies a SQLite schema 13 through 29 snapshot to PostgreSQL and verifies the manifest. Available in the PostgreSQL-enabled image.
 - `asrv backup` writes an online SQLite snapshot to a new path given by `--out FILE`.
 - `asrv digest` summarizes task throughput, usage, skill candidates, pending consolidation proposals and stalled tasks by collector machine within configured insight groups. Use `--window 7d` to change the interval and `--json` for structured output.
 - `asrv export adec-dataset` writes screened route outcomes for one `--project ID` as agent-decide v1 JSONL. Requires an owner token.

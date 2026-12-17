@@ -70,7 +70,7 @@ static PATH_CANDIDATE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("built-in path expression is valid")
 });
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ScreenPolicy {
     normalized_deny_paths: Vec<String>,
     pii_patterns: Vec<String>,
