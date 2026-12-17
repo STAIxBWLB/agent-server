@@ -157,13 +157,14 @@ type Status = { jobs?: Record<string, number>; vmemEnrichment?: { state: string 
 
 function openProvider(options: Options): ConsoleProvider {
   const access = accessHeaders(options);
-  const sensitive = Object.values(access).map(value => JSON.stringify(value).slice(1, -1));
   const base = new URL(options.endpoint);
   const loopback = ["127.0.0.1", "[::1]", "localhost"].includes(base.hostname);
   if ((base.protocol !== "https:" && !(loopback && base.protocol === "http:"))
       || base.username || base.password || base.search || base.hash || !options.token) {
     throw new Error("Invalid Agent server endpoint or bearer token. Configure ASRV_ENDPOINT and ASRV_TOKEN_FILE.");
   }
+  const accessValues = Object.values(access);
+  const sensitive = [options.token, ...accessValues].map(value => JSON.stringify(value).slice(1, -1));
   const prefix = base.pathname.replace(/\/$/, "");
   let deadLetterObserved: string | undefined;
   let truncatedObserved: string | undefined;
@@ -184,11 +185,12 @@ function openProvider(options: Options): ConsoleProvider {
     });
     if (response.status === 401) throw new RequestFailure(authFailure);
     const data = await response.json().catch(() => {
+      if (response.status === 403 && accessValues.length) throw new RequestFailure(authFailure);
       if (response.ok) throw new RequestFailure(transportFailure);
       return null;
     });
     // An intermediary can echo headers in a JSON error or even a successful response.
-    if (sensitive.length) {
+    if (data !== null) {
       const json = JSON.stringify(data);
       if (sensitive.some(value => json.includes(value))) throw new RequestFailure(authFailure);
     }

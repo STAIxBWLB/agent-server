@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The console plugin rejects JSON responses that echo the bearer token, including errors and lineage results, with or without Cloudflare Access (#127).
+- When Cloudflare Access is configured, a non-JSON HTTP 403 now prompts console users to check both `ASRV_ACCESS_CLIENT_ID_FILE` and `ASRV_ACCESS_CLIENT_SECRET_FILE` (#125).
+
 ## 0.7.3
 
 - Export screened, project-scoped route outcomes as agent-decide v1 JSONL with `asrv export adec-dataset --project ID`. Only explicitly applied routes with matching evidence qualify (#5).

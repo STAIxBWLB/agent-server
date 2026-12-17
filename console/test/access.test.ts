@@ -19,7 +19,10 @@ function safe(value: unknown) {
 }
 
 for (const configured of [true, false]) {
-  test(`uses the bearer ${configured ? "with" : "without"} Access credentials on every route`, async () => {
+  const mode = configured ? "with Access" : "without Access";
+  const credentials = configured ? pair : {};
+
+  test(`uses the bearer ${mode} on every route`, async () => {
     const requests: string[] = [];
     using server = Bun.serve({
       hostname: "127.0.0.1", port: 0,
@@ -34,7 +37,7 @@ for (const configured of [true, false]) {
       },
     });
     const plugin = createPlugin({ endpoint: server.url.origin + "/prefix", token,
-      project: "fixture", vault: "fixture", ...(configured ? pair : {}) });
+      project: "fixture", vault: "fixture", ...credentials });
     const provider = await plugin.open(context);
     const snapshots = await Promise.all(["system", "inbox", "search", "lineage"].map(panel =>
       provider.snapshot({ panel, after: 0, q: "fixture", ref: "test" })));
@@ -44,6 +47,50 @@ for (const configured of [true, false]) {
       "GET /prefix/v1/status", "GET /prefix/v1/status", "POST /prefix/v1/search",
     ]);
     safe([plugin.manifest, provider.assets, snapshots]);
+  });
+
+  for (const panel of ["system", "lineage"]) {
+    test(`rejects a reflected bearer in ${panel} ${mode}`, async () => {
+      const bearer = `${token}"\\suffix`;
+      using server = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        fetch({ url, headers }) {
+          const authorization = headers.get("Authorization");
+          return new URL(url).pathname === "/v1/lineage"
+            ? Response.json({ nodes: [{ ref: authorization?.slice("Bearer ".length) }], edges: [] })
+            : Response.json({ error: "denied", cause: authorization }, { status: 403 });
+        },
+      });
+      const provider = await createPlugin({ endpoint: server.url.origin, token: bearer, ...credentials }).open(context);
+      const result = await provider.snapshot({ panel, after: 0, ref: "test" });
+      expect(result.error).toBe("unauthorized");
+      expect(result.nextStep).toContain("ASRV_TOKEN_FILE");
+      safe(result);
+    });
+  }
+
+  test(`handles HTML and JSON 403 responses ${mode}`, async () => {
+    const denied = { error: "forbidden", cause: "Project access denied.", nextStep: "Check project permissions." };
+    using server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch({ url }) {
+        return new URL(url).pathname === "/v1/status"
+          ? new Response("<html>Forbidden</html>", { status: 403, headers: { "Content-Type": "text/html" } })
+          : Response.json(denied, { status: 403 });
+      },
+    });
+    const provider = await createPlugin({ endpoint: server.url.origin, token, ...credentials }).open(context);
+    const html = await provider.snapshot({ panel: "system", after: 0 });
+    if (configured) {
+      expect(html.error).toBe("unauthorized");
+      expect(html.nextStep).toContain(idFile);
+      expect(html.nextStep).toContain(secretFile);
+    } else {
+      expect(html).toMatchObject({ error: "api_error", cause: "The Agent server returned HTTP 403." });
+    }
+    const json = await provider.snapshot({ panel: "lineage", after: 0, ref: "test" });
+    expect(json).toMatchObject(denied);
+    safe([html, json]);
   });
 }
 
@@ -174,6 +221,7 @@ test("default open trims files and rejects missing, unreadable or blank credenti
     const files = { [idFile]: id, [secretFile]: secret };
     expect(JSON.parse(await run({}))).toMatchObject({ jobs: { queued: 1 } });
     expect(JSON.parse(await run(files))).toMatchObject({ jobs: { queued: 3 } });
+    expect(await run({ ...files, ASRV_TOKEN_FILE: blank })).toContain("ASRV_TOKEN_FILE");
     for (const key of [idFile, secretFile]) {
       for (const invalid of [undefined, "", blank, join(dir, "absent")]) {
         const inputs = { ...files };
