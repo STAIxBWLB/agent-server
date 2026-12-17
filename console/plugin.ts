@@ -1,9 +1,11 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import type { ConsoleHost, ConsolePlugin, ConsoleProvider, InboxItem } from "@staix/agent-console/contract";
 
 interface Options {
   endpoint: string;
   token: string;
+  accessClientId?: string;
+  accessClientSecret?: string;
   project?: string;
   vault?: string;
 }
@@ -102,11 +104,37 @@ const transportFailure = {
   nextStep: "Check ASRV_ENDPOINT and the server status, then retry.",
 };
 
+const accessHelp = "Set both ASRV_ACCESS_CLIENT_ID_FILE and ASRV_ACCESS_CLIENT_SECRET_FILE to readable, nonempty service-token files.";
 const authFailure = {
   error: "unauthorized",
-  cause: "The Agent server refused the bearer credential.",
-  nextStep: "Check ASRV_TOKEN_FILE and the server permissions.",
+  cause: "The Agent server refused authentication.",
+  nextStep: `Check ASRV_TOKEN_FILE and the server permissions. Using Cloudflare Access? ${accessHelp}`,
 };
+
+function invalidAccess() {
+  return new Error(`The Cloudflare Access service token is incomplete or invalid. ${accessHelp}`);
+}
+
+async function accessCredential(file: string): Promise<string> {
+  try {
+    const info = await stat(file);
+    if (info.isFile() && info.size <= 2048) return await readFile(file, "utf8");
+  } catch {
+    // Never propagate filesystem errors containing credential paths.
+  }
+  throw invalidAccess();
+}
+
+function accessHeaders(options: Options): Record<string, string> {
+  if (options.accessClientId === undefined && options.accessClientSecret === undefined) return {};
+  const id = options.accessClientId?.trim();
+  const secret = options.accessClientSecret?.trim();
+  // Match the CLI's printable ASCII and size bounds after trimming.
+  if (!id || !secret || !/^[!-~]{1,2048}$/.test(id) || !/^[!-~]{1,2048}$/.test(secret)) {
+    throw invalidAccess();
+  }
+  return { "CF-Access-Client-Id": id, "CF-Access-Client-Secret": secret };
+}
 
 class RequestFailure extends Error {
   constructor(readonly details: { error: string; cause: string; nextStep: string }) {
@@ -128,6 +156,8 @@ type Hit = { entryId?: string; vaultId?: string; stem?: string; origin: string; 
 type Status = { jobs?: Record<string, number>; vmemEnrichment?: { state: string } };
 
 function openProvider(options: Options): ConsoleProvider {
+  const access = accessHeaders(options);
+  const sensitive = Object.values(access).map(value => JSON.stringify(value).slice(1, -1));
   const base = new URL(options.endpoint);
   const loopback = ["127.0.0.1", "[::1]", "localhost"].includes(base.hostname);
   if ((base.protocol !== "https:" && !(loopback && base.protocol === "http:"))
@@ -138,16 +168,32 @@ function openProvider(options: Options): ConsoleProvider {
   let deadLetterObserved: string | undefined;
   let truncatedObserved: string | undefined;
   async function request<T>(route: string, body?: Record<string, unknown>): Promise<T> {
-    const response = await fetch(new URL(prefix + route, base), {
+    // Keep even a path prefix beginning with // on the configured origin.
+    const response = await fetch(base.origin + prefix + route, {
       redirect: "error",
-      headers: { Authorization: `Bearer ${options.token}`,
+      headers: { Authorization: `Bearer ${options.token}`, ...access,
         ...(body ? { "Content-Type": "application/json" } : {}) },
       ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
       signal: AbortSignal.timeout(3_000),
+    }).catch((error: unknown) => {
+      // Bun rejects a redirect before a Response is available.
+      if (error instanceof Error && "code" in error && error.code === "UnexpectedRedirect") {
+        throw new RequestFailure(authFailure);
+      }
+      throw new RequestFailure(transportFailure);
     });
     if (response.status === 401) throw new RequestFailure(authFailure);
+    const data = await response.json().catch(() => {
+      if (response.ok) throw new RequestFailure(transportFailure);
+      return null;
+    });
+    // An intermediary can echo headers in a JSON error or even a successful response.
+    if (sensitive.length) {
+      const json = JSON.stringify(data);
+      if (sensitive.some(value => json.includes(value))) throw new RequestFailure(authFailure);
+    }
     if (!response.ok) {
-      const body = await response.json().catch(() => null) as Record<string, unknown> | null;
+      const body = data as Record<string, unknown> | null;
       const field = (key: string, fallback: string) => {
         const text = body?.[key];
         return typeof text === "string" && text.trim() && text.length <= 1024 ? text : fallback;
@@ -158,7 +204,7 @@ function openProvider(options: Options): ConsoleProvider {
         nextStep: field("nextStep", "Check the requested resource and server status."),
       });
     }
-    return await response.json() as T;
+    return data as T;
   }
   const getStatus = () => request<Status>("/v1/status");
 
@@ -261,10 +307,15 @@ export default {
   manifest,
   async open() {
     const file = process.env.ASRV_TOKEN_FILE;
+    const idFile = process.env.ASRV_ACCESS_CLIENT_ID_FILE;
+    const secretFile = process.env.ASRV_ACCESS_CLIENT_SECRET_FILE;
+    if ((idFile === undefined) !== (secretFile === undefined)) throw invalidAccess();
     const token = file ? (await readFile(file, "utf8").catch(() => "")).trim() : "";
     return openProvider({
       endpoint: process.env.ASRV_ENDPOINT ?? "http://127.0.0.1:8796",
       token,
+      accessClientId: idFile === undefined ? undefined : await accessCredential(idFile),
+      accessClientSecret: secretFile === undefined ? undefined : await accessCredential(secretFile),
       project: process.env.ASRV_CONSOLE_AMEM_PROJECT,
       vault: process.env.ASRV_CONSOLE_VMEM_VAULT,
     });

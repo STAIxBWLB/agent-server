@@ -283,6 +283,8 @@ The worker uses the same non-root UID/GID and data volume as the API and publish
 
 Set `ASRV_ENDPOINT` and `ASRV_TOKEN_FILE` in the console server environment. Set `ASRV_CONSOLE_AMEM_PROJECT` and/or `ASRV_CONSOLE_VMEM_VAULT` to read pending proposals from those scopes. Search displays origin and scores. Lineage displays attested links. System displays queue health and vault enrichment availability.
 
+For an HTTPS endpoint behind Cloudflare Access, also set `ASRV_ACCESS_CLIENT_ID_FILE` and `ASRV_ACCESS_CLIENT_SECRET_FILE` in the console server environment. Point them to the two service-token files. The plugin trims both values and sends them alongside the bearer token on every request. It refuses to open if either file is missing, unreadable or empty when the pair is configured. Leave both variables unset for bearer-only access. The plugin never follows login redirects.
+
 ## License
 
 MIT, STAIx Inc.
