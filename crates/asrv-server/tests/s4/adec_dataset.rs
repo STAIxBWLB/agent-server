@@ -436,6 +436,49 @@ async fn paged(app: &Router, token: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn adec_dataset_expired_deadlines_still_advance_routes_and_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    let (app, token, policy) = app_with_storage(dir.path(), storage.clone());
+    let events: Vec<_> = hub_rows()
+        .into_iter()
+        .filter(|r| r["taskId"] == 1 || r["taskId"] == 2)
+        .collect();
+    // Each task has one route. Allow one page per event plus a final
+    // history exhaustion check for each route.
+    let max_pages = events.len() + 2;
+    ingest(&app, &token, "ahub", "fixture", PROJECT, events).await;
+    ingest(
+        &app,
+        &token,
+        "adec",
+        "fixture",
+        PROJECT,
+        vec![shadow(1), shadow(2)],
+    )
+    .await;
+    let expected = request(&app, &token, URL, None, StatusCode::OK).await;
+    assert_eq!(expected.as_array().unwrap().len(), 2);
+
+    let policy = policy.read().await;
+    let mut scan = crate::adec_dataset::Scan::default();
+    let mut actual = Vec::new();
+    let expired = Instant::now();
+    for page in 1..=max_pages {
+        let (rows, done) = scan
+            .page(storage.as_ref(), PROJECT, &policy, 16, expired)
+            .unwrap();
+        actual.extend(rows);
+        if done {
+            assert!(page > 1);
+            assert_eq!(json!(actual), expected);
+            return;
+        }
+    }
+    panic!("an expired deadline stalled the dataset scan");
+}
+
+#[tokio::test]
 async fn adec_dataset_pages_default_limit_and_ambiguous_claims() {
     let dir = tempfile::tempdir().unwrap();
     let (app, token, _) = app(dir.path());

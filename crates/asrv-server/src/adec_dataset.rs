@@ -187,7 +187,7 @@ struct Claim {
 }
 
 #[derive(Default)]
-struct Scan {
+pub(crate) struct Scan {
     revision: Option<i64>,
     after: Option<AhubRouteKey>,
     pending: Option<Claim>,
@@ -196,6 +196,15 @@ struct Scan {
 struct Budget {
     deadline: Instant,
     history_rows: usize,
+    progressed: bool,
+}
+
+impl Budget {
+    // A slow first read can exhaust the time budget. A fresh cursor is only
+    // useful once this page has consumed a route or advanced its task history.
+    fn should_yield(&self) -> bool {
+        self.progressed && Instant::now() >= self.deadline
+    }
 }
 
 fn parse_event(stored: &AhubDigestRow, project: &str) -> asrv_storage::Result<AhubRow> {
@@ -233,7 +242,7 @@ impl Scan {
         };
         let key = &history.key;
         loop {
-            if budget.history_rows == 0 || Instant::now() >= budget.deadline {
+            if budget.history_rows == 0 || budget.should_yield() {
                 return Ok(false);
             }
             let n = READ_BATCH.min(budget.history_rows);
@@ -244,7 +253,8 @@ impl Scan {
                 history.task.observe(&row, policy);
                 history.after = stored.offset;
                 budget.history_rows -= 1;
-                if Instant::now() >= budget.deadline {
+                budget.progressed = true;
+                if budget.should_yield() {
                     return Ok(false);
                 }
             }
@@ -269,17 +279,19 @@ impl Scan {
         Ok(true)
     }
 
-    fn page(
+    pub(crate) fn page(
         &mut self,
         storage: &dyn StorageBackend,
         project: &str,
         policy: &ScreenPolicy,
         limit: usize,
+        deadline: Instant,
     ) -> asrv_storage::Result<(Vec<RouteOutcome>, bool)> {
         let mut rows = Vec::new();
         let mut budget = Budget {
-            deadline: Instant::now() + PAGE_TIME,
+            deadline,
             history_rows: limit * 8,
+            progressed: false,
         };
         let mut remaining = limit;
         loop {
@@ -298,7 +310,7 @@ impl Scan {
                 {
                     return Ok((rows, false));
                 }
-                if remaining == 0 || rows.len() == limit || Instant::now() >= budget.deadline {
+                if remaining == 0 || rows.len() == limit || budget.should_yield() {
                     return Ok((rows, false));
                 }
                 self.after = Some(AhubRouteKey {
@@ -307,6 +319,7 @@ impl Scan {
                     offset: stored.offset,
                 });
                 remaining -= 1;
+                budget.progressed = true;
                 if !screen_identifier(&stored.machine_id, policy) {
                     continue;
                 }
@@ -469,6 +482,7 @@ pub(crate) async fn adec_dataset(
             &query.project_id,
             &policy,
             query.limit.unwrap_or(MAX_PAGE),
+            Instant::now() + PAGE_TIME,
         )?;
         if state.storage.adec_dataset_revision(&query.project_id)? != revision {
             return Ok(None);
