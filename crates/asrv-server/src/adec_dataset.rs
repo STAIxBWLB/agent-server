@@ -83,7 +83,7 @@ impl RouteOutcome {
 struct Task {
     incomplete: bool,
     reworked: bool,
-    start_offset: u64,
+    start_offset: Option<u64>,
     in_review: bool,
     review_rounds: usize,
     approval_offset: Option<u64>,
@@ -99,7 +99,7 @@ impl Task {
         // A board reset can reuse a task number even in a retained log.
         if matches!(event, "proposed" | "backlogged") {
             *self = Self {
-                start_offset: row.offset,
+                start_offset: Some(row.offset),
                 ..Self::default()
             };
         }
@@ -120,8 +120,10 @@ impl Task {
         }
     }
 
-    fn label(&self, route_offset: u64, outcome: Option<&str>) -> Option<Label> {
-        if self.incomplete || route_offset < self.start_offset {
+    fn label(&self, route_offset: u64, outcome: Option<&str>, last_loss_end: u64) -> Option<Label> {
+        let start = self.start_offset?;
+        // Even a later approved state cannot rule out a missed review cycle.
+        if self.incomplete || route_offset < start || last_loss_end > start {
             return None;
         }
         match outcome {
@@ -178,7 +180,9 @@ fn dataset(
         if !screen_identifier(&stored.machine_id, policy) {
             continue;
         }
-        let key = row.task_id.map(|id| (stored.machine_id, stored.epoch, id));
+        let key = row
+            .task_id
+            .map(|id| ((stored.machine_id, stored.epoch), id));
         if row.kind == "task" {
             if let Some(key) = key {
                 tasks
@@ -201,6 +205,14 @@ fn dataset(
                 .or_insert(applied.map(|key| (key, row.offset)));
         }
     }
+    // Read after events so an approval cannot be visible ahead of a loss
+    // committed with it. No loss record is inferred from sparse offsets.
+    // Only the greatest exclusive end in each stream matters for a task start.
+    let mut loss_ends = BTreeMap::<_, u64>::new();
+    for (machine, loss) in storage.ahub_losses(project)? {
+        let end = loss_ends.entry((machine, loss.epoch)).or_default();
+        *end = (*end).max(loss.to);
+    }
     let mut result = Vec::new();
     for (id, binding) in routes {
         let Some((key, offset)) = binding else {
@@ -209,9 +221,11 @@ fn dataset(
         let Some(task) = tasks.get(&key) else {
             continue;
         };
-        if let Some(shadow) = storage.adec_shadow(&key.0, &id)?
+        let (stream, _) = &key;
+        let last_loss_end = loss_ends.get(stream).copied().unwrap_or_default();
+        if let Some(shadow) = storage.adec_shadow(&stream.0, &id)?
             && shadow.project_id == project
-            && let Some(label) = task.label(offset, shadow.outcome_label.as_deref())
+            && let Some(label) = task.label(offset, shadow.outcome_label.as_deref(), last_loss_end)
             && let Some(row) = project_route(id, shadow, label)
             && row.valid(policy)
         {

@@ -3181,6 +3181,7 @@ exit $code
     assert_eq!(upload["machineId"], "fixture");
     assert_eq!(upload["rows"].as_array().unwrap().len(), 4);
     assert_eq!(upload["rows"][0]["epoch"].as_str().unwrap().len(), 32);
+    assert!(upload.get("losses").is_none());
     assert_eq!(stored.lock().unwrap().as_deref(), Some(next(page).as_str()));
 
     // A rotated range is gone upstream: rows after it are sent and the cursor moves past.
@@ -3191,6 +3192,10 @@ exit $code
     assert_eq!(report["ahubCursorAdvanced"], true);
     assert!(String::from_utf8_lossy(&output.stderr).contains("ahub export gap"));
     let upload = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        upload["losses"],
+        json!([{"epoch":upload["rows"][0]["epoch"], "from":176, "to":613}])
+    );
     assert_eq!(upload["rows"].as_array().unwrap().len(), 2);
     assert_eq!(
         stored.lock().unwrap().as_deref(),
@@ -3211,6 +3216,32 @@ exit $code
         stored.lock().unwrap().as_deref(),
         Some(next(rotated).as_str())
     );
+
+    // A replacement can race discovery. Without a retained row we cannot
+    // attribute the unparsed range to the new log yet.
+    let start = next(rotated);
+    fs::remove_file(fake.path().join(format!("code-{start}"))).unwrap();
+    let replaced = json!({
+        "type":"trailer","schema":"agent-hub.events-export/v1","exported":0,
+        "nextCursor":"uncommitted","complete":false,"reason":"replaced",
+        "gap":{"epoch":upload["rows"][0]["epoch"],"from":767},
+        "unparsed":{"count":1,"from":0,"to":40}
+    });
+    fs::write(
+        fake.path().join(format!("export-{start}")),
+        replaced.to_string(),
+    )
+    .unwrap();
+    let blocked = push();
+    assert!(!blocked.status.success());
+    let message = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        message.contains("cursor was kept") && message.contains("next parseable event"),
+        "{message}"
+    );
+    assert!(!message.contains("Install agent-hub"));
+    assert!(received.try_recv().is_err());
+    assert_eq!(stored.lock().unwrap().as_deref(), Some(start.as_str()));
 
     // v0.65.0: a page of maximum-size snapshots fits the request bound. A
     // refused next page must resume at the first page's exact trailer cursor.
@@ -3240,8 +3271,6 @@ exit $code
         full.push('\n');
     }
     full.push_str(r#"{"type":"trailer","schema":"agent-hub.events-export/v1","exported":128,"nextCursor":"middle","complete":true}"#);
-    let start = next(rotated);
-    fs::remove_file(fake.path().join(format!("code-{start}"))).unwrap();
     fs::write(fake.path().join(format!("export-{start}")), full).unwrap();
     let tail = include_str!("fixtures/ahub-v0.65.0-spec.jsonl");
     let bad = tail.replacen(
@@ -3279,6 +3308,32 @@ exit $code
             .unwrap()
             .contains("--cursor middle --limit 128")
     );
+
+    // Even an entirely screened page reports task offsets, never the dropped
+    // contents. An unrelated screened turn does not create a task loss.
+    let mut task: Value = serde_json::from_str(page.lines().next().unwrap()).unwrap();
+    task["turnId"] = json!("TOKEN = fixture-secret-value");
+    let mut turn: Value = serde_json::from_str(page.lines().nth(1).unwrap()).unwrap();
+    turn["turnId"] = task["turnId"].clone();
+    let trailer = json!({"type":"trailer","schema":"agent-hub.events-export/v1",
+        "exported":2,"nextCursor":"after-screening","complete":true});
+    fs::write(
+        fake.path().join(format!("export-{}", next(tail))),
+        format!("{task}\n{turn}\n{trailer}\n"),
+    )
+    .unwrap();
+    let output = push();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["droppedSecret"], 2);
+    let upload = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(upload["rows"], json!([]));
+    assert_eq!(
+        upload["losses"],
+        json!([{"epoch":task["epoch"],"from":0,"to":1}])
+    );
+    assert!(!upload.to_string().contains("fixture-secret-value"));
+    assert_eq!(stored.lock().unwrap().as_deref(), Some("after-screening"));
 
     // A refusal (person-only export asked from an agent session) fails the push.
     fs::write(fake.path().join("export-start"), "").unwrap();

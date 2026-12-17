@@ -313,6 +313,11 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
     storage
         .ingest_ahub(
             &crate::AhubIngest {
+                losses: &[crate::AhubLoss {
+                    epoch: "59e49638dfc77f63dfffdd05cbdd1119".into(),
+                    from: 11,
+                    to: 50,
+                }],
                 machine_id: "fixture",
                 project_id: "local:fixture",
                 source: "ahub:local:fixture",
@@ -571,6 +576,10 @@ fn copies_canonical_rows_and_matches_read_apis() {
     );
     let postgres = PostgresStorageBackend::connect(&url, &schema).unwrap();
     assert_eq!(
+        sqlite.ahub_losses("local:fixture").unwrap(),
+        postgres.ahub_losses("local:fixture").unwrap()
+    );
+    assert_eq!(
         serde_json::to_value(sqlite.list_skill_candidates(10).unwrap()).unwrap(),
         serde_json::to_value(postgres.list_skill_candidates(10).unwrap()).unwrap()
     );
@@ -742,7 +751,7 @@ fn migrates_schema_13_without_inventing_a_ledger_timestamp() {
 
 #[test]
 fn projects_capture_ares_takeover_and_skill_candidates_at_their_schema_versions() {
-    for schema in [19, 20, 21, 22, 23, 24, 25, 26, 27] {
+    for schema in 19..=28 {
         let data = tempfile::tempdir().unwrap();
         let path = data.path().join("server.db");
         asrv_index::open_with_migrations(&path, &crate::sqlite::MIGRATIONS[..schema]).unwrap();
@@ -759,6 +768,7 @@ fn projects_capture_ares_takeover_and_skill_candidates_at_their_schema_versions(
             for table in ["ares_pending_owners", "ares_takeovers"] {
                 assert_eq!(includes(table), schema >= 21, "schema {schema}: {table}");
             }
+            assert_eq!(includes("ahub_losses"), schema >= 28);
             for table in ["ahub_events", "ahub_cursors"] {
                 assert_eq!(includes(table), schema >= 23, "schema {schema}: {table}");
             }

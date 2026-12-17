@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    AhubConflict, AhubDigestRow, AhubIngest, IngestReport, Result,
+    AhubConflict, AhubDigestRow, AhubIngest, AhubLoss, IngestReport, Result,
     ahub::{AhubReplay, classify_ahub_replay, validate},
 };
 
@@ -32,6 +32,17 @@ CREATE TABLE ahub_cursors (
 ) STRICT;
 ";
 
+pub(super) const LOSS_SCHEMA: &str = "
+CREATE TABLE ahub_losses (
+    project_id TEXT NOT NULL,
+    machine_id TEXT NOT NULL,
+    epoch TEXT NOT NULL CHECK (length(epoch) = 32),
+    from_offset INTEGER NOT NULL CHECK (from_offset >= 0),
+    to_offset INTEGER NOT NULL CHECK (to_offset > from_offset),
+    PRIMARY KEY (project_id, machine_id, epoch, from_offset, to_offset)
+) STRICT;
+";
+
 pub(super) fn ingest(
     db: &mut Connection,
     batch: &AhubIngest<'_>,
@@ -51,6 +62,19 @@ pub(super) fn ingest(
         if stored.as_deref() != advance.expected {
             return Err(AhubConflict::Cursor.into());
         }
+    }
+    for loss in batch.losses {
+        tx.execute(
+            "INSERT INTO ahub_losses (project_id,machine_id,epoch,from_offset,to_offset)
+             VALUES (?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
+            params![
+                batch.project_id,
+                batch.machine_id,
+                loss.epoch,
+                loss.from as i64,
+                loss.to as i64
+            ],
+        )?;
     }
     for event in batch.events {
         let offset = event.offset as i64;
@@ -137,6 +161,24 @@ pub(super) fn digest_rows(db: &Connection) -> Result<Vec<AhubDigestRow>> {
          ORDER BY project_id,epoch,byte_offset",
     )?;
     let rows = statement.query_map([], event_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn losses(db: &Connection, project: &str) -> Result<Vec<(String, AhubLoss)>> {
+    let mut statement = db.prepare(
+        "SELECT machine_id,epoch,from_offset,to_offset FROM ahub_losses WHERE project_id=?1
+         ORDER BY machine_id,epoch,from_offset,to_offset",
+    )?;
+    let rows = statement.query_map([project], |row| {
+        Ok((
+            row.get(0)?,
+            AhubLoss {
+                epoch: row.get(1)?,
+                from: row.get::<_, i64>(2)? as u64,
+                to: row.get::<_, i64>(3)? as u64,
+            },
+        ))
+    })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 

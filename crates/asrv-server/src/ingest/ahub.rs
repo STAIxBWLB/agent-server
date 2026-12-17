@@ -9,7 +9,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use asrv_index::{ScreenItem, ScreenOutcome, ScreenPolicy, screen_item};
-use asrv_storage::{AhubConflict, AhubCursorAdvance, AhubEvent, AhubIngest};
+use asrv_storage::{AhubConflict, AhubCursorAdvance, AhubEvent, AhubIngest, AhubLoss};
 use axum::{
     Extension, Json,
     extract::{Query, State, rejection::JsonRejection},
@@ -31,6 +31,8 @@ pub struct AhubBundle {
     pub machine_id: String,
     pub project_id: String,
     pub rows: Vec<AhubRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub losses: Vec<AhubLoss>,
     /// Present only when the collector may move the stored cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<AhubCursor>,
@@ -279,6 +281,17 @@ pub fn ahub_row_valid(row: &AhubRow, project: &str) -> bool {
 }
 
 impl AhubRow {
+    /// A screened task can hide a review transition. Mark only its starting
+    /// byte, since the export does not give the row length. Validate and
+    /// screen this range along with the other losses before advancing.
+    pub fn screened_task_loss(&self) -> Option<AhubLoss> {
+        (self.kind == "task").then(|| AhubLoss {
+            epoch: self.epoch.clone(),
+            from: self.offset,
+            to: self.offset.saturating_add(1),
+        })
+    }
+
     pub fn is_read_receipt(&self) -> bool {
         matches!(self.kind.as_str(), "skill_read" | "spec_read")
     }
@@ -525,7 +538,7 @@ pub(crate) async fn ingest_ahub(
     Extension(identity): Extension<Authenticated>,
     input: Result<Json<AhubBundle>, JsonRejection>,
 ) -> Response {
-    let Json(bundle) = match input {
+    let Json(mut bundle) = match input {
         Ok(bundle) => bundle,
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
             return error(StatusCode::PAYLOAD_TOO_LARGE, "bundle_too_large");
@@ -534,7 +547,7 @@ pub(crate) async fn ingest_ahub(
     };
     if !valid_id(&bundle.machine_id)
         || !valid_project_id(&bundle.project_id)
-        || bundle.rows.len() > MAX_INGEST_ITEMS
+        || bundle.rows.len() + bundle.losses.len() > MAX_INGEST_ITEMS
         || !bundle
             .rows
             .iter()
@@ -568,8 +581,21 @@ pub(crate) async fn ingest_ahub(
                     )
                         .into_response());
                 }
-                Err(dropped) => counts.add_drop(dropped),
+                Err(dropped) => {
+                    bundle.losses.extend(row.screened_task_loss());
+                    counts.add_drop(dropped);
+                }
             }
+        }
+        if !bundle.losses.iter().all(AhubLoss::valid) {
+            return Ok(error(StatusCode::BAD_REQUEST, "invalid_ahub_bundle"));
+        }
+        if bundle
+            .losses
+            .iter()
+            .any(|loss| !super::screen_envelope(&[&loss.epoch], &policy))
+        {
+            return Ok(super::envelope_refusal());
         }
         let hashed: Vec<_> = accepted
             .iter()
@@ -602,6 +628,7 @@ pub(crate) async fn ingest_ahub(
                 project_id: &bundle.project_id,
                 source: &source,
                 events: &events,
+                losses: &bundle.losses,
                 cursor: bundle.cursor.as_ref().map(|cursor| AhubCursorAdvance {
                     expected: cursor.expected.as_deref(),
                     next: &cursor.next,

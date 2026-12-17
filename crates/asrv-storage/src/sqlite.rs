@@ -108,6 +108,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     skill_mining::SCHEMA,
     llm::SKILL_MINER_TASK,
     skill_candidates::SCHEMA,
+    ahub::LOSS_SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -919,6 +920,10 @@ impl StorageBackend for SqliteStorageBackend {
 
     fn ahub_route_rows(&self, project_id: &str) -> Result<Vec<crate::AhubDigestRow>> {
         ahub::route_rows(&*self.lock()?, project_id)
+    }
+
+    fn ahub_losses(&self, project_id: &str) -> Result<Vec<(String, crate::AhubLoss)>> {
+        ahub::losses(&*self.lock()?, project_id)
     }
 
     fn ingest_adec(&self, batch: &crate::AdecIngest<'_>, now: i64) -> Result<IngestReport> {
