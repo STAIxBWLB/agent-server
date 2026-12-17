@@ -60,6 +60,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("postgres/skill_candidates.sql"),
     include_str!("postgres/ahub_losses.sql"),
     include_str!("postgres/adec_paging.sql"),
+    include_str!("postgres/adec_snapshot.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -830,34 +831,39 @@ impl StorageBackend for PostgresStorageBackend {
         ahub::route_rows(&mut *self.client()?, project_id)
     }
 
-    fn adec_dataset_revision(&self, project: &str) -> Result<i64> {
-        Ok(self
+    fn adec_dataset_window(&self, project: &str) -> Result<(i64, i64)> {
+        let row = self
             .client()?
-            .query_one(crate::ahub::DATASET_REVISION, &[&project])?
-            .get(0))
+            .query_one(crate::ahub::DATASET_WINDOW, &[&project])?;
+        Ok((row.get(0), row.get(1)))
     }
 
     fn ahub_route_page(
         &self,
-        project: &str,
+        snapshot: crate::DatasetSnapshot<'_>,
         after: Option<&AhubRouteKey>,
         limit: usize,
     ) -> Result<Vec<AhubDigestRow>> {
-        ahub::route_page(&mut *self.client()?, project, after, limit)
+        ahub::route_page(&mut *self.client()?, snapshot, after, limit)
     }
 
     fn ahub_task_page(
         &self,
-        project: &str,
+        snapshot: crate::DatasetSnapshot<'_>,
         key: &AhubTaskKey,
         after: i64,
         limit: usize,
     ) -> Result<Vec<AhubDigestRow>> {
-        ahub::task_page(&mut *self.client()?, project, key, after, limit)
+        ahub::task_page(&mut *self.client()?, snapshot, key, after, limit)
     }
 
-    fn ahub_loss_end(&self, project: &str, machine: &str, epoch: &str) -> Result<u64> {
-        ahub::loss_end(&mut *self.client()?, project, machine, epoch)
+    fn ahub_loss_end(
+        &self,
+        snapshot: crate::DatasetSnapshot<'_>,
+        machine: &str,
+        epoch: &str,
+    ) -> Result<u64> {
+        ahub::loss_end(&mut *self.client()?, snapshot, machine, epoch)
     }
 
     fn ahub_losses(&self, project_id: &str) -> Result<Vec<(String, crate::AhubLoss)>> {
@@ -873,7 +879,17 @@ impl StorageBackend for PostgresStorageBackend {
     }
 
     fn adec_shadow(&self, machine_id: &str, shadow_id: &str) -> Result<Option<AdecShadow>> {
-        adec::shadow(&mut *self.client()?, machine_id, shadow_id)
+        adec::shadow(&mut *self.client()?, machine_id, shadow_id, None)
+    }
+
+    /// Proposal and outcome visible in the specified project at the pinned revision.
+    fn adec_shadow_at(
+        &self,
+        snapshot: crate::DatasetSnapshot<'_>,
+        machine_id: &str,
+        shadow_id: &str,
+    ) -> Result<Option<crate::AdecShadow>> {
+        adec::shadow(&mut *self.client()?, machine_id, shadow_id, Some(snapshot))
     }
 
     fn ingest_ares(&self, batch: &crate::AresSnapshot<'_>, now: i64) -> Result<crate::AresReport> {

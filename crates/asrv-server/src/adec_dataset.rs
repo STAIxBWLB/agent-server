@@ -8,7 +8,9 @@ use std::{
 };
 
 use asrv_index::{ScreenPolicy, screen_identifier};
-use asrv_storage::{AdecShadow, AhubDigestRow, AhubRouteKey, AhubTaskKey, StorageBackend};
+use asrv_storage::{
+    AdecShadow, AhubDigestRow, AhubRouteKey, AhubTaskKey, DatasetSnapshot, StorageBackend,
+};
 use axum::{
     Extension, Json,
     extract::{Query, State, rejection::QueryRejection},
@@ -227,7 +229,7 @@ impl Scan {
     fn finish(
         &mut self,
         storage: &dyn StorageBackend,
-        project: &str,
+        snapshot: DatasetSnapshot<'_>,
         policy: &ScreenPolicy,
         budget: &mut Budget,
         rows: &mut Vec<RouteOutcome>,
@@ -246,10 +248,10 @@ impl Scan {
                 return Ok(false);
             }
             let n = READ_BATCH.min(budget.history_rows);
-            let events = storage.ahub_task_page(project, key, history.after, n)?;
+            let events = storage.ahub_task_page(snapshot, key, history.after, n)?;
             let count = events.len();
             for stored in events {
-                let row = parse_event(&stored, project)?;
+                let row = parse_event(&stored, snapshot.project)?;
                 history.task.observe(&row, policy);
                 history.after = stored.offset;
                 budget.history_rows -= 1;
@@ -262,10 +264,10 @@ impl Scan {
                 break;
             }
         }
-        // A loss committed with the last approval must already be visible.
-        let end = storage.ahub_loss_end(project, &key.machine, &key.epoch)?;
-        if let Some(shadow) = storage.adec_shadow(&key.machine, id)?
-            && shadow.project_id == project
+        // Use the same snapshot for the full loss range and the shadow.
+        let end = storage.ahub_loss_end(snapshot, &key.machine, &key.epoch)?;
+        if let Some(shadow) = storage.adec_shadow_at(snapshot, &key.machine, id)?
+            && shadow.project_id == snapshot.project
             && let Some(label) =
                 history
                     .task
@@ -282,7 +284,7 @@ impl Scan {
     pub(crate) fn page(
         &mut self,
         storage: &dyn StorageBackend,
-        project: &str,
+        snapshot: DatasetSnapshot<'_>,
         policy: &ScreenPolicy,
         limit: usize,
         deadline: Instant,
@@ -298,15 +300,15 @@ impl Scan {
             // One extra key distinguishes an ID boundary from a duplicate.
             // Never advance past a route until its preceding group is settled.
             let n = READ_BATCH.min(remaining + 1);
-            let events = storage.ahub_route_page(project, self.after.as_ref(), n)?;
+            let events = storage.ahub_route_page(snapshot, self.after.as_ref(), n)?;
             let count = events.len();
             for stored in events {
-                let row = parse_event(&stored, project)?;
+                let row = parse_event(&stored, snapshot.project)?;
                 let Some(id) = row.adec_id.as_ref() else {
                     return Err("route key missing".into());
                 };
                 if self.pending.as_ref().is_some_and(|claim| claim.id != *id)
-                    && !self.finish(storage, project, policy, &mut budget, &mut rows)?
+                    && !self.finish(storage, snapshot, policy, &mut budget, &mut rows)?
                 {
                     return Ok((rows, false));
                 }
@@ -351,15 +353,15 @@ impl Scan {
                 });
             }
             if count < n {
-                let done = self.finish(storage, project, policy, &mut budget, &mut rows)?;
+                let done = self.finish(storage, snapshot, policy, &mut budget, &mut rows)?;
                 return Ok((rows, done));
             }
         }
     }
 }
 
-// A cursor holds one incremental task, never a project snapshot or a live
-// database connection. Keep private join keys and screening state off the wire.
+// A cursor holds a revision and one incremental task. Keep private join keys
+// and screening state off the wire, and release connections between requests.
 struct Continuation {
     token: String,
     project: String,
@@ -475,22 +477,24 @@ pub(crate) async fn adec_dataset(
     };
     let legacy = query.limit.is_none() && query.cursor.is_none();
     let result = tokio::task::spawn_blocking(move || {
-        // A new loss, duplicate claim or enriched replay can invalidate even
-        // rows from previous pages. Check both sides of the read without
-        // holding a transaction open while a client decides to continue.
-        let revision = state.storage.adec_dataset_revision(&query.project_id)?;
-        if scan.revision.is_some_and(|prior| prior != revision) {
+        // Both drivers reconstruct the same committed revision for every
+        // lookup. Compaction can race any of them, so check again before
+        // publishing a page. No transaction survives the HTTP request.
+        let project = query.project_id.as_str();
+        let (floor, current) = state.storage.adec_dataset_window(project)?;
+        let revision = *scan.revision.get_or_insert(current);
+        if !(floor..=current).contains(&revision) {
             return Ok(None);
         }
-        scan.revision = Some(revision);
         let (rows, done) = scan.page(
             state.storage.as_ref(),
-            &query.project_id,
+            DatasetSnapshot { project, revision },
             &policy,
             query.limit.unwrap_or(MAX_PAGE),
             Instant::now() + PAGE_TIME,
         )?;
-        if state.storage.adec_dataset_revision(&query.project_id)? != revision {
+        let (floor, current) = state.storage.adec_dataset_window(project)?;
+        if !(floor..=current).contains(&revision) {
             return Ok(None);
         }
         let next_cursor = if done {
@@ -515,8 +519,8 @@ pub(crate) async fn adec_dataset(
         Ok(Ok(None)) => refusal(
             StatusCode::CONFLICT,
             "dataset_changed",
-            "The route evidence changed during export.",
-            "Restart the export after collection finishes.",
+            "The route evidence for this snapshot is no longer available.",
+            "Restart the export from the first page to use a new snapshot.",
         ),
         _ => refusal(
             StatusCode::SERVICE_UNAVAILABLE,

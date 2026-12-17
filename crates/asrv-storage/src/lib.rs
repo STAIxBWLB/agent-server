@@ -39,7 +39,7 @@ pub use adec::{
 };
 pub use ahub::{
     AhubConflict, AhubCursorAdvance, AhubDigestRow, AhubEvent, AhubIngest, AhubLoss, AhubRouteKey,
-    AhubTaskKey,
+    AhubTaskKey, DatasetSnapshot,
 };
 pub use ares::{
     AresConflict, AresCursorAdvance, AresReport, AresRow, AresSnapshot, AresStoredRow,
@@ -463,25 +463,34 @@ pub trait StorageBackend: Send + Sync {
     fn ahub_digest_rows(&self) -> Result<Vec<AhubDigestRow>>;
     /// Project-local route and task evidence, in byte order within each event epoch.
     fn ahub_route_rows(&self, project_id: &str) -> Result<Vec<AhubDigestRow>>;
-    /// Monotonic within a database. A change invalidates pending pages for this project.
-    fn adec_dataset_revision(&self, project: &str) -> Result<i64>;
+    /// Inclusive oldest readable and current committed revisions. Check both
+    /// bounds around every page so compaction can never publish a mixed page.
+    fn adec_dataset_window(&self, project: &str) -> Result<(i64, i64)>;
+    fn adec_dataset_revision(&self, project: &str) -> Result<i64> {
+        Ok(self.adec_dataset_window(project)?.1)
+    }
     /// All claims with an ADEc ID, including ineligible and duplicate claims.
     fn ahub_route_page(
         &self,
-        project: &str,
+        snapshot: crate::DatasetSnapshot<'_>,
         after: Option<&AhubRouteKey>,
         limit: usize,
     ) -> Result<Vec<AhubDigestRow>>;
     /// Read the task's complete stream in offset slices, starting after -1.
     fn ahub_task_page(
         &self,
-        project: &str,
+        snapshot: crate::DatasetSnapshot<'_>,
         key: &AhubTaskKey,
         after: i64,
         limit: usize,
     ) -> Result<Vec<AhubDigestRow>>;
     /// Greatest exclusive loss end for a single stream, or zero for no losses.
-    fn ahub_loss_end(&self, project: &str, machine: &str, epoch: &str) -> Result<u64>;
+    fn ahub_loss_end(
+        &self,
+        snapshot: crate::DatasetSnapshot<'_>,
+        machine: &str,
+        epoch: &str,
+    ) -> Result<u64>;
     /// Permanent loss ranges paired with their machine, scoped to one project.
     fn ahub_losses(&self, project_id: &str) -> Result<Vec<(String, AhubLoss)>>;
 
@@ -492,6 +501,14 @@ pub trait StorageBackend: Send + Sync {
     fn adec_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>>;
     /// The stored content-free view of one shadow.
     fn adec_shadow(&self, machine_id: &str, shadow_id: &str) -> Result<Option<AdecShadow>>;
+
+    /// Proposal and outcome visible in the specified project at the pinned revision.
+    fn adec_shadow_at(
+        &self,
+        snapshot: crate::DatasetSnapshot<'_>,
+        machine_id: &str,
+        shadow_id: &str,
+    ) -> Result<Option<crate::AdecShadow>>;
 
     /// Replace every stored row of one ares study with a complete snapshot and, when
     /// given, move the upstream cursor in the same write. Rows absent from the snapshot

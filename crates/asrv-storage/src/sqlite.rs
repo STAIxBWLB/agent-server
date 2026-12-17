@@ -110,6 +110,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     skill_candidates::SCHEMA,
     ahub::LOSS_SCHEMA,
     ahub::PAGING_SCHEMA,
+    ahub::SNAPSHOT_SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -923,33 +924,40 @@ impl StorageBackend for SqliteStorageBackend {
         ahub::route_rows(&*self.lock()?, project_id)
     }
 
-    fn adec_dataset_revision(&self, project: &str) -> Result<i64> {
+    fn adec_dataset_window(&self, project: &str) -> Result<(i64, i64)> {
         Ok(self
             .lock()?
-            .query_row(crate::ahub::DATASET_REVISION, [project], |r| r.get(0))?)
+            .query_row(crate::ahub::DATASET_WINDOW, [project], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?)
     }
 
     fn ahub_route_page(
         &self,
-        project: &str,
+        snapshot: crate::DatasetSnapshot<'_>,
         after: Option<&crate::AhubRouteKey>,
         limit: usize,
     ) -> Result<Vec<crate::AhubDigestRow>> {
-        ahub::route_page(&*self.lock()?, project, after, limit)
+        ahub::route_page(&*self.lock()?, snapshot, after, limit)
     }
 
     fn ahub_task_page(
         &self,
-        project: &str,
+        snapshot: crate::DatasetSnapshot<'_>,
         key: &crate::AhubTaskKey,
         after: i64,
         limit: usize,
     ) -> Result<Vec<crate::AhubDigestRow>> {
-        ahub::task_page(&*self.lock()?, project, key, after, limit)
+        ahub::task_page(&*self.lock()?, snapshot, key, after, limit)
     }
 
-    fn ahub_loss_end(&self, project: &str, machine: &str, epoch: &str) -> Result<u64> {
-        ahub::loss_end(&*self.lock()?, project, machine, epoch)
+    fn ahub_loss_end(
+        &self,
+        snapshot: crate::DatasetSnapshot<'_>,
+        machine: &str,
+        epoch: &str,
+    ) -> Result<u64> {
+        ahub::loss_end(&*self.lock()?, snapshot, machine, epoch)
     }
 
     fn ahub_losses(&self, project_id: &str) -> Result<Vec<(String, crate::AhubLoss)>> {
@@ -965,7 +973,17 @@ impl StorageBackend for SqliteStorageBackend {
     }
 
     fn adec_shadow(&self, machine_id: &str, shadow_id: &str) -> Result<Option<crate::AdecShadow>> {
-        adec::shadow(&*self.lock()?, machine_id, shadow_id)
+        adec::shadow(&*self.lock()?, machine_id, shadow_id, None)
+    }
+
+    /// Proposal and outcome visible in the specified project at the pinned revision.
+    fn adec_shadow_at(
+        &self,
+        snapshot: crate::DatasetSnapshot<'_>,
+        machine_id: &str,
+        shadow_id: &str,
+    ) -> Result<Option<crate::AdecShadow>> {
+        adec::shadow(&*self.lock()?, machine_id, shadow_id, Some(snapshot))
     }
 
     fn ingest_ares(&self, batch: &crate::AresSnapshot<'_>, now: i64) -> Result<crate::AresReport> {

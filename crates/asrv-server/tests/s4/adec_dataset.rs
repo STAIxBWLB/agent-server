@@ -237,6 +237,8 @@ fn adec_dataset_postgres_loss_scope() {
     runtime.block_on(check_route_pages(&app, &token));
     let (_dir, app, token) = postgres_app(&url);
     runtime.block_on(check_changed_evidence(&app, &token));
+    let (_dir, app, token) = postgres_app(&url);
+    runtime.block_on(check_snapshot_retention(&app, &token));
     for late in [false, true] {
         let (_dir, app, token) = postgres_app(&url);
         runtime.block_on(check_loss_scope(&app, &token, late));
@@ -462,11 +464,16 @@ async fn adec_dataset_expired_deadlines_still_advance_routes_and_history() {
 
     let policy = policy.read().await;
     let mut scan = crate::adec_dataset::Scan::default();
+    let snapshot = asrv_storage::DatasetSnapshot {
+        project: PROJECT,
+        revision: asrv_storage::StorageBackend::adec_dataset_revision(storage.as_ref(), PROJECT)
+            .unwrap(),
+    };
     let mut actual = Vec::new();
     let expired = Instant::now();
     for page in 1..=max_pages {
         let (rows, done) = scan
-            .page(storage.as_ref(), PROJECT, &policy, 16, expired)
+            .page(storage.as_ref(), snapshot, &policy, 16, expired)
             .unwrap();
         actual.extend(rows);
         if done {
@@ -542,48 +549,188 @@ async fn check_route_pages(app: &Router, token: &str) {
 }
 
 #[tokio::test]
-async fn adec_dataset_refuses_changes_to_earlier_pages() {
+async fn adec_dataset_pins_evidence_during_collection() {
     let dir = tempfile::tempdir().unwrap();
     let (app, token, _) = app(dir.path());
     check_changed_evidence(&app, &token).await;
 }
 
 async fn check_changed_evidence(app: &Router, token: &str) {
-    let events = hub_rows();
-    let epoch = events.iter().find(|r| r["taskId"] == 1).unwrap()["epoch"].clone();
-    ingest(app, token, "ahub", "fixture", PROJECT, events).await;
-    ingest(app, token, "adec", "fixture", PROJECT, vec![shadow(1)]).await;
-    for loss in [false, true] {
-        let first = request(app, token, &format!("{URL}&limit=1"), None, StatusCode::OK).await;
-        assert_eq!(first["rows"][0]["id"], "1".repeat(32));
-        let next = format!("{URL}&cursor={}", first["nextCursor"].as_str().unwrap());
-        if loss {
-            request(
-                app,
-                token,
-                "/v1/ingest/ahub",
-                Some(json!({
-                    "machineId":"fixture","projectId":PROJECT,"rows":[],
-                    "losses":[{"epoch":epoch,"from":9000,"to":9100}]
-                })),
-                StatusCode::OK,
-            )
-            .await;
-        } else {
-            ingest(
-                app,
-                token,
-                "adec",
-                "fixture",
-                PROJECT,
-                vec![outcome(1, "retried")],
-            )
-            .await;
+    // Independent streams keep a late loss from masking other changes.
+    let template: Vec<_> = hub_rows()
+        .into_iter()
+        .filter(|r| r["taskId"] == 1)
+        .collect();
+    let mut events = Vec::new();
+    let mut changes = Vec::new();
+    let mut enrichments = Vec::new();
+    let mut decisions = Vec::new();
+    for id in 1..=9 {
+        let mut rows = template.clone();
+        for row in &mut rows {
+            row["epoch"] = json!(format!("{id:032x}"));
         }
-        let conflict = request(app, token, &next, None, StatusCode::CONFLICT).await;
-        assert_eq!(conflict["error"], "dataset_changed");
+        rows[1]["adecId"] = json!(id.to_string().repeat(32));
+        match id {
+            3 => {
+                let mut duplicate = rows[1].clone();
+                duplicate["offset"] = json!(3000);
+                changes.push(duplicate);
+            }
+            4 => {
+                let mut reset = rows[0].clone();
+                reset["offset"] = json!(3000);
+                changes.push(reset);
+            }
+            5 => {
+                enrichments.push(rows[1].clone());
+                rows[1].as_object_mut().unwrap().remove("adecApplied");
+            }
+            6 => {
+                enrichments.push(rows[3].clone());
+                rows[3].as_object_mut().unwrap().remove("event");
+            }
+            9 => {
+                // An existing anonymous row becomes a second claim.
+                let mut duplicate = rows[1].clone();
+                duplicate["offset"] = json!(3000);
+                enrichments.push(duplicate.clone());
+                duplicate.as_object_mut().unwrap().remove("adecId");
+                duplicate.as_object_mut().unwrap().remove("adecApplied");
+                rows.push(duplicate);
+            }
+            _ => {}
+        }
+        events.extend(rows);
+        if id == 7 {
+            decisions.push(outcome(id, "failed"));
+        } else {
+            decisions.push(shadow(id));
+        }
     }
-    assert!(paged(app, token).await.is_empty());
+    ingest(app, token, "ahub", "fixture", PROJECT, events).await;
+    ingest(app, token, "adec", "fixture", PROJECT, decisions).await;
+    let expected = request(app, token, URL, None, StatusCode::OK).await;
+    let ids = |rows: &Value| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().chars().next().unwrap())
+            .collect::<String>()
+    };
+    assert_eq!(ids(&expected), "123489");
+    let first = request(app, token, &format!("{URL}&limit=1"), None, StatusCode::OK).await;
+    let mut actual = first["rows"].as_array().unwrap().clone();
+    let mut next = first["nextCursor"].as_str().unwrap().to_owned();
+
+    let mut late_route = template[1].clone();
+    late_route["epoch"] = json!(format!("{:032x}", 1));
+    late_route["offset"] = json!(1600);
+    late_route["adecId"] = json!("a".repeat(32));
+    changes.push(late_route);
+    ingest(app, token, "ahub", "fixture", PROJECT, changes).await;
+    ingest(app, token, "ahub", "fixture", PROJECT, enrichments).await;
+    request(
+        app,
+        token,
+        "/v1/ingest/ahub",
+        Some(json!({
+            "machineId":"fixture","projectId":PROJECT,"rows":[],
+            "losses":[{"epoch":format!("{:032x}", 2),"from":9000,"to":9100}]
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    let mut late_shadow = shadow(1);
+    late_shadow["id"] = json!("a".repeat(32));
+    ingest(
+        app,
+        token,
+        "adec",
+        "fixture",
+        PROJECT,
+        vec![shadow(7), outcome(8, "retried"), late_shadow],
+    )
+    .await;
+
+    for n in 0..20 {
+        let mut task = template[0].clone();
+        task["offset"] = json!(10000 + n);
+        ingest(app, token, "ahub", "fixture", PROJECT, vec![task]).await;
+        let url = format!("{URL}&limit=1&cursor={next}");
+        let page = request(app, token, &url, None, StatusCode::OK).await;
+        actual.extend_from_slice(page["rows"].as_array().unwrap());
+        if page["nextCursor"].is_null() {
+            assert_eq!(json!(actual), expected);
+            let fresh = request(app, token, URL, None, StatusCode::OK).await;
+            assert_eq!(ids(&fresh), "15678a");
+            assert_eq!(fresh[3]["outcomeLabel"], "failed");
+            assert_eq!(fresh[4]["outcomeLabel"], "retried");
+            return;
+        }
+        next = page["nextCursor"].as_str().unwrap().to_owned();
+    }
+    panic!("collection prevented export from completing");
+}
+
+#[tokio::test]
+async fn adec_dataset_restarts_only_after_snapshot_history_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token, _) = app(dir.path());
+    check_snapshot_retention(&app, &token).await;
+}
+
+async fn check_snapshot_retention(app: &Router, token: &str) {
+    ingest(app, token, "ahub", "fixture", PROJECT, hub_rows()).await;
+    ingest(
+        app,
+        token,
+        "adec",
+        "fixture",
+        PROJECT,
+        vec![shadow(1), shadow(2)],
+    )
+    .await;
+    let start = async || {
+        let page = request(app, token, &format!("{URL}&limit=1"), None, StatusCode::OK).await;
+        format!("{URL}&cursor={}", page["nextCursor"].as_str().unwrap())
+    };
+    let relabel = async |i: usize| {
+        let mut row = outcome(
+            2,
+            if i.is_multiple_of(2) {
+                "retried"
+            } else {
+                "failed"
+            },
+        );
+        row["at"] = json!(format!("2026-12-15T10:10:00.{i:03}Z"));
+        ingest(app, token, "adec", "fixture", PROJECT, vec![row]).await;
+    };
+
+    let oldest = start().await;
+    let expires = start().await;
+    relabel(0).await;
+    let boundary = start().await;
+    for i in 1..128 {
+        relabel(i).await;
+    }
+    let retained = request(app, token, &oldest, None, StatusCode::OK).await;
+    assert_eq!(
+        retained["rows"][0]["outcomeLabel"],
+        "completed_after_rework"
+    );
+    relabel(128).await;
+    let conflict = request(app, token, &expires, None, StatusCode::CONFLICT).await;
+    assert_eq!(conflict["error"], "dataset_changed");
+    assert!(
+        conflict["nextStep"]
+            .as_str()
+            .unwrap()
+            .contains("Restart the export")
+    );
+    let retained = request(app, token, &boundary, None, StatusCode::OK).await;
+    assert_eq!(retained["rows"][0]["outcomeLabel"], "retried");
 }
 
 #[tokio::test]

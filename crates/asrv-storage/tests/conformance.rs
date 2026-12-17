@@ -251,6 +251,7 @@ mod sqlite_backend {
             adec,
             sqlite,
             true,
+            adec_snapshot_reconstructs_proposals_and_batched_labels,
             adec_legacy_hash_replay_preserves_the_proposal_and_outcome,
             adec_shadows_keep_pii_and_outcomes_and_fence_the_cursor
         );
@@ -430,6 +431,7 @@ mod postgres_backend {
             adec,
             postgres,
             enabled(),
+            adec_snapshot_reconstructs_proposals_and_batched_labels,
             adec_legacy_hash_replay_preserves_the_proposal_and_outcome,
             adec_shadows_keep_pii_and_outcomes_and_fence_the_cursor
         );

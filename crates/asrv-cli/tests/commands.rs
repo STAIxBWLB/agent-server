@@ -1975,7 +1975,9 @@ fn adec_dataset_follows_empty_pages_and_validates_before_writing() {
     }
     let changed = export("409 Conflict", json!({"error":"dataset_changed"}));
     assert!(!changed.status.success() && changed.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&changed.stderr).contains("Restart the export"));
+    assert!(
+        String::from_utf8_lossy(&changed.stderr).contains("Restart the export from the first page")
+    );
 }
 
 #[test]

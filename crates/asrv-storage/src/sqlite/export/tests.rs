@@ -698,6 +698,72 @@ fn source_update_rolls_back_target_copy() {
 }
 
 #[test]
+fn upgrades_pre_snapshot_route_evidence_at_revision_zero() {
+    let data = tempfile::tempdir().unwrap();
+    let epoch = "a".repeat(32);
+    let id = "1".repeat(32);
+    let seed = format!(
+        r#"
+        INSERT INTO ahub_events (project_id,epoch,byte_offset,machine_id,at,kind,task_id,
+            pii,private,content_sha256,"row",ingested_at)
+        VALUES ('demo','{epoch}',10,'fixture','now','task',1,0,0,'{HASH}','{{}}',1),
+               ('demo','{epoch}',20,'fixture','now','route',1,0,0,'{HASH}','{{"adecId":"{id}"}}',1);
+        INSERT INTO ahub_losses VALUES ('demo','fixture','{epoch}',1,5);
+        INSERT INTO adec_shadow_rows (project_id,machine_id,shadow_id,kind,proposal_sha256,
+            outcome_label,outcome_sha256,ingested_at)
+        VALUES ('demo','fixture','{id}','route','{HASH}','failed','{HASH}',1);
+    "#
+    );
+    let verify = |db: &dyn StorageBackend| {
+        assert_eq!(db.adec_dataset_window("demo").unwrap(), (0, 0));
+        let snapshot = DatasetSnapshot {
+            project: "demo",
+            revision: 0,
+        };
+        let task = AhubTaskKey {
+            machine: "fixture".into(),
+            epoch: epoch.clone(),
+            task_id: 1,
+        };
+        assert_eq!(db.ahub_route_page(snapshot, None, 1).unwrap()[0].offset, 20);
+        assert_eq!(
+            db.ahub_task_page(snapshot, &task, -1, 1).unwrap()[0].offset,
+            10
+        );
+        assert_eq!(db.ahub_loss_end(snapshot, "fixture", &epoch).unwrap(), 5);
+        let shadow = db
+            .adec_shadow_at(snapshot, "fixture", &id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(shadow.outcome_label.as_deref(), Some("failed"));
+    };
+    let source = data.path().join("server.db");
+    let old = asrv_index::open_with_migrations(&source, &crate::sqlite::MIGRATIONS[..29]).unwrap();
+    old.execute_batch(&seed).unwrap();
+    drop(old);
+    verify(&SqliteStorageBackend::open(data.path()).unwrap());
+
+    let Ok(url) = std::env::var("ASRV_TEST_PG_URL") else {
+        return;
+    };
+    let schema = temp_schema(&data);
+    let mut old = crate::postgres::inspect_target(&url, &schema, None).unwrap();
+    old.batch_execute(&format!(
+        "CREATE SCHEMA {schema};
+        CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;
+        CREATE TABLE schema_version(version INTEGER NOT NULL);
+        INSERT INTO schema_version VALUES (21);"
+    ))
+    .unwrap();
+    for migration in &crate::postgres::MIGRATIONS[..21] {
+        old.batch_execute(migration).unwrap();
+    }
+    old.batch_execute(&seed).unwrap();
+    drop(old);
+    verify(&PostgresStorageBackend::connect(&url, &schema).unwrap());
+}
+
+#[test]
 fn migrates_schema_13_without_inventing_a_ledger_timestamp() {
     let data = tempfile::tempdir().unwrap();
     let source = data.path().join("server.db");
