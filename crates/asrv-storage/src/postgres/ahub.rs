@@ -24,8 +24,9 @@ pub(super) fn ingest(
             return Err(AhubConflict::Cursor.into());
         }
     }
+    let mut changed = false;
     for loss in batch.losses {
-        tx.execute(
+        changed |= tx.execute(
             "INSERT INTO ahub_losses (project_id,machine_id,epoch,from_offset,to_offset)
              VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
             &[
@@ -35,9 +36,10 @@ pub(super) fn ingest(
                 &(loss.from as i64),
                 &(loss.to as i64),
             ],
-        )?;
+        )? != 0;
     }
     for event in batch.events {
+        let relevant = matches!(event.kind, "route" | "task");
         let offset = event.offset as i64;
         let task_id = event.task_id.map(|id| id as i64);
         let (pii, private) = (i64::from(event.pii), i64::from(event.private));
@@ -61,6 +63,7 @@ pub(super) fn ingest(
             ],
         )?;
         if inserted == 1 {
+            changed |= relevant;
             report.uploaded += 1;
             continue;
         }
@@ -75,6 +78,7 @@ pub(super) fn ingest(
             match classify_ahub_replay(&stored_row, event.row) {
                 AhubReplay::KeepStored => {}
                 AhubReplay::ReplaceStored => {
+                    changed |= relevant;
                     tx.execute(
                         "UPDATE ahub_events SET content_sha256=$1, \"row\"=$2
                          WHERE project_id=$3 AND epoch=$4 AND byte_offset=$5",
@@ -108,6 +112,9 @@ pub(super) fn ingest(
         if written != 1 {
             return Err(AhubConflict::Cursor.into());
         }
+    }
+    if changed {
+        tx.execute(crate::ahub::BUMP_DATASET, &[&batch.project_id])?;
     }
     Ok(report)
 }
@@ -175,6 +182,66 @@ pub(super) fn route_rows(db: &mut impl GenericClient, project: &str) -> Result<V
         .into_iter()
         .map(event_row)
         .collect())
+}
+
+pub(super) fn route_page(
+    db: &mut impl GenericClient,
+    project: &str,
+    after: Option<&crate::AhubRouteKey>,
+    limit: usize,
+) -> Result<Vec<AhubDigestRow>> {
+    let first = crate::AhubRouteKey::default();
+    let key = after.unwrap_or(&first);
+    Ok(db.query(
+        r#"SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,"row"
+           FROM ahub_events WHERE project_id=$1 AND kind='route' AND ("row"::json ->> 'adecId') IS NOT NULL
+             AND (("row"::json ->> 'adecId') COLLATE "C",epoch COLLATE "C",byte_offset) > ($2,$3,$4)
+           ORDER BY ("row"::json ->> 'adecId') COLLATE "C",epoch COLLATE "C",byte_offset LIMIT $5"#,
+        &[&project,&key.id,&key.epoch,&key.offset,&i64::try_from(limit)?],
+    )?.into_iter().map(event_row).collect())
+}
+
+pub(super) fn task_page(
+    db: &mut impl GenericClient,
+    project: &str,
+    key: &crate::AhubTaskKey,
+    after: i64,
+    limit: usize,
+) -> Result<Vec<AhubDigestRow>> {
+    Ok(db
+        .query(
+            "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,\"row\"
+         FROM ahub_events WHERE project_id=$1 AND machine_id=$2 AND epoch=$3
+           AND task_id=$4 AND kind='task' AND byte_offset>$5
+         ORDER BY byte_offset LIMIT $6",
+            &[
+                &project,
+                &key.machine,
+                &key.epoch,
+                &key.task_id,
+                &after,
+                &i64::try_from(limit)?,
+            ],
+        )?
+        .into_iter()
+        .map(event_row)
+        .collect())
+}
+
+pub(super) fn loss_end(
+    db: &mut impl GenericClient,
+    project: &str,
+    machine: &str,
+    epoch: &str,
+) -> Result<u64> {
+    let end: i64 = db
+        .query_one(
+            "SELECT COALESCE(MAX(to_offset),0) FROM ahub_losses
+         WHERE project_id=$1 AND machine_id=$2 AND epoch=$3",
+            &[&project, &machine, &epoch],
+        )?
+        .get(0);
+    Ok(end.try_into()?)
 }
 
 fn event_row(row: ::postgres::Row) -> AhubDigestRow {

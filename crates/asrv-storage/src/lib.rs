@@ -37,7 +37,10 @@ pub use asrv_index::lineage::{LineageEdge, LineageGraph, LineageNode, LineageSco
 pub use adec::{
     AdecConflict, AdecCursorAdvance, AdecIngest, AdecOutcome, AdecProposal, AdecShadow,
 };
-pub use ahub::{AhubConflict, AhubCursorAdvance, AhubDigestRow, AhubEvent, AhubIngest, AhubLoss};
+pub use ahub::{
+    AhubConflict, AhubCursorAdvance, AhubDigestRow, AhubEvent, AhubIngest, AhubLoss, AhubRouteKey,
+    AhubTaskKey,
+};
 pub use ares::{
     AresConflict, AresCursorAdvance, AresReport, AresRow, AresSnapshot, AresStoredRow,
     StudyTakeover, StudyUnclaimed, valid_ares_cursor, valid_study_id,
@@ -460,6 +463,25 @@ pub trait StorageBackend: Send + Sync {
     fn ahub_digest_rows(&self) -> Result<Vec<AhubDigestRow>>;
     /// Project-local route and task evidence, in byte order within each event epoch.
     fn ahub_route_rows(&self, project_id: &str) -> Result<Vec<AhubDigestRow>>;
+    /// Monotonic within a database. A change invalidates pending pages for this project.
+    fn adec_dataset_revision(&self, project: &str) -> Result<i64>;
+    /// All claims with an ADEc ID, including ineligible and duplicate claims.
+    fn ahub_route_page(
+        &self,
+        project: &str,
+        after: Option<&AhubRouteKey>,
+        limit: usize,
+    ) -> Result<Vec<AhubDigestRow>>;
+    /// Read the task's complete stream in offset slices, starting after -1.
+    fn ahub_task_page(
+        &self,
+        project: &str,
+        key: &AhubTaskKey,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<AhubDigestRow>>;
+    /// Greatest exclusive loss end for a single stream, or zero for no losses.
+    fn ahub_loss_end(&self, project: &str, machine: &str, epoch: &str) -> Result<u64>;
     /// Permanent loss ranges paired with their machine, scoped to one project.
     fn ahub_losses(&self, project_id: &str) -> Result<Vec<(String, AhubLoss)>>;
 

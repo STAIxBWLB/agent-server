@@ -109,6 +109,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     llm::SKILL_MINER_TASK,
     skill_candidates::SCHEMA,
     ahub::LOSS_SCHEMA,
+    ahub::PAGING_SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -920,6 +921,35 @@ impl StorageBackend for SqliteStorageBackend {
 
     fn ahub_route_rows(&self, project_id: &str) -> Result<Vec<crate::AhubDigestRow>> {
         ahub::route_rows(&*self.lock()?, project_id)
+    }
+
+    fn adec_dataset_revision(&self, project: &str) -> Result<i64> {
+        Ok(self
+            .lock()?
+            .query_row(crate::ahub::DATASET_REVISION, [project], |r| r.get(0))?)
+    }
+
+    fn ahub_route_page(
+        &self,
+        project: &str,
+        after: Option<&crate::AhubRouteKey>,
+        limit: usize,
+    ) -> Result<Vec<crate::AhubDigestRow>> {
+        ahub::route_page(&*self.lock()?, project, after, limit)
+    }
+
+    fn ahub_task_page(
+        &self,
+        project: &str,
+        key: &crate::AhubTaskKey,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<crate::AhubDigestRow>> {
+        ahub::task_page(&*self.lock()?, project, key, after, limit)
+    }
+
+    fn ahub_loss_end(&self, project: &str, machine: &str, epoch: &str) -> Result<u64> {
+        ahub::loss_end(&*self.lock()?, project, machine, epoch)
     }
 
     fn ahub_losses(&self, project_id: &str) -> Result<Vec<(String, crate::AhubLoss)>> {

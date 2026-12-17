@@ -165,6 +165,9 @@ pub(super) fn ingest(
             return Err(AdecConflict::Cursor.into());
         }
     }
+    if report.uploaded > 0 {
+        tx.execute(crate::ahub::BUMP_DATASET, &[&batch.project_id])?;
+    }
     Ok(report)
 }
 

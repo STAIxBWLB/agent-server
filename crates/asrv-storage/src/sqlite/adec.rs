@@ -186,6 +186,9 @@ pub(super) fn ingest(
             params![batch.machine_id, batch.source, advance.next, now],
         )?;
     }
+    if report.uploaded > 0 {
+        tx.execute(crate::ahub::BUMP_DATASET, [batch.project_id])?;
+    }
     tx.commit()?;
     Ok(report)
 }

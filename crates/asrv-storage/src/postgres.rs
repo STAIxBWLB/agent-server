@@ -59,6 +59,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("postgres/llm_skill_miner.sql"),
     include_str!("postgres/skill_candidates.sql"),
     include_str!("postgres/ahub_losses.sql"),
+    include_str!("postgres/adec_paging.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -827,6 +828,36 @@ impl StorageBackend for PostgresStorageBackend {
 
     fn ahub_route_rows(&self, project_id: &str) -> Result<Vec<AhubDigestRow>> {
         ahub::route_rows(&mut *self.client()?, project_id)
+    }
+
+    fn adec_dataset_revision(&self, project: &str) -> Result<i64> {
+        Ok(self
+            .client()?
+            .query_one(crate::ahub::DATASET_REVISION, &[&project])?
+            .get(0))
+    }
+
+    fn ahub_route_page(
+        &self,
+        project: &str,
+        after: Option<&AhubRouteKey>,
+        limit: usize,
+    ) -> Result<Vec<AhubDigestRow>> {
+        ahub::route_page(&mut *self.client()?, project, after, limit)
+    }
+
+    fn ahub_task_page(
+        &self,
+        project: &str,
+        key: &AhubTaskKey,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<AhubDigestRow>> {
+        ahub::task_page(&mut *self.client()?, project, key, after, limit)
+    }
+
+    fn ahub_loss_end(&self, project: &str, machine: &str, epoch: &str) -> Result<u64> {
+        ahub::loss_end(&mut *self.client()?, project, machine, epoch)
     }
 
     fn ahub_losses(&self, project_id: &str) -> Result<Vec<(String, crate::AhubLoss)>> {

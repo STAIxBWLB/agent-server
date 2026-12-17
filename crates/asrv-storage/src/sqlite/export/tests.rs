@@ -751,7 +751,7 @@ fn migrates_schema_13_without_inventing_a_ledger_timestamp() {
 
 #[test]
 fn projects_capture_ares_takeover_and_skill_candidates_at_their_schema_versions() {
-    for schema in 19..=28 {
+    for schema in 19..=SQLITE_SCHEMA as usize {
         let data = tempfile::tempdir().unwrap();
         let path = data.path().join("server.db");
         asrv_index::open_with_migrations(&path, &crate::sqlite::MIGRATIONS[..schema]).unwrap();

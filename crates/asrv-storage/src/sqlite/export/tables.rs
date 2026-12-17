@@ -174,6 +174,7 @@ pub(super) const SOURCE_TABLES: &[&str] = &[
     "skill_candidates",
     "arev_cursors",
     "adec_shadow_rows",
+    "adec_dataset_revisions",
     "adec_cursors",
     "ares_links",
     "ares_pending_owners",

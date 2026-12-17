@@ -622,7 +622,8 @@ fn router(state: AppState) -> Router {
         .route("/v1/insights/digest", get(crate::digest::digest))
         .route(
             "/v1/export/adec-dataset",
-            get(crate::adec_dataset::adec_dataset),
+            get(crate::adec_dataset::adec_dataset)
+                .layer(axum::Extension(crate::adec_dataset::Cursors::default())),
         )
         .route(
             "/v1/vmem/{vault}/enrichment-delta",

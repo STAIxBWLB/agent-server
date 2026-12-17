@@ -45,6 +45,29 @@ pub struct AhubEvent<'a> {
     pub row: &'a str,
 }
 
+// A paged export must not combine results from two versions of the evidence.
+// Writers bump this in the same transaction, including loss-only batches and
+// richer replays at an existing offset. Both drivers accept these statements.
+pub(crate) const BUMP_DATASET: &str =
+    "INSERT INTO adec_dataset_revisions (project_id,revision) VALUES ($1,1)
+     ON CONFLICT (project_id) DO UPDATE SET revision=adec_dataset_revisions.revision+1";
+pub(crate) const DATASET_REVISION: &str =
+    "SELECT COALESCE((SELECT revision FROM adec_dataset_revisions WHERE project_id=$1),0)";
+
+/// Route events use the export's ID order, then the event's unique log position.
+#[derive(Default)]
+pub struct AhubRouteKey {
+    pub id: String,
+    pub epoch: String,
+    pub offset: i64,
+}
+
+pub struct AhubTaskKey {
+    pub machine: String,
+    pub epoch: String,
+    pub task_id: i64,
+}
+
 /// Stored task and usage rows used by the deterministic digest. Task history is retained so
 /// the current task state can be reconstructed; the server parses timestamps for windowing.
 #[derive(Clone, Debug, Eq, PartialEq)]

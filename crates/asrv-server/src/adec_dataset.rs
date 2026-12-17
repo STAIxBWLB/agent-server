@@ -1,10 +1,14 @@
 //! Project-scoped route outcomes. The hub's review events carry task IDs. The
 //! review ledger carries PRs without a task binding, so it cannot supply this join.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use asrv_index::{ScreenPolicy, screen_identifier};
-use asrv_storage::{AdecShadow, StorageBackend};
+use asrv_storage::{AdecShadow, AhubDigestRow, AhubRouteKey, AhubTaskKey, StorageBackend};
 use axum::{
     Extension, Json,
     extract::{Query, State, rejection::QueryRejection},
@@ -159,91 +163,272 @@ fn project_route(id: String, shadow: AdecShadow, label: Label) -> Option<RouteOu
     })
 }
 
-fn dataset(
-    storage: &dyn StorageBackend,
-    project: &str,
-    policy: &ScreenPolicy,
-) -> asrv_storage::Result<Vec<RouteOutcome>> {
-    let mut tasks = BTreeMap::new();
-    let mut routes = BTreeMap::new();
-    for stored in storage.ahub_route_rows(project)? {
-        let row: AhubRow = serde_json::from_str(&stored.row)?;
-        if stored.project_id != project
-            || !ahub_row_valid(&row, project)
-            || row.kind != stored.kind
-            || row.epoch != stored.epoch
-            || row.offset as i64 != stored.offset
-            || row.task_id.map(|id| id as i64) != stored.task_id
-        {
-            return Err("inconsistent hub event".into());
-        }
-        if !screen_identifier(&stored.machine_id, policy) {
-            continue;
-        }
-        let key = row
-            .task_id
-            .map(|id| ((stored.machine_id, stored.epoch), id));
-        if row.kind == "task" {
-            if let Some(key) = key {
-                tasks
-                    .entry(key)
-                    .or_insert_with(Task::default)
-                    .observe(&row, policy);
+// Candidate and history limits apply even when every row is filtered out.
+// A validated RouteOutcome has at most 162 ASCII token bytes plus fixed
+// JSON fields and a bounded JSON number. 256 rows fit well below 16 MiB.
+const MAX_PAGE: usize = 256;
+const READ_BATCH: usize = 16;
+const PAGE_TIME: Duration = Duration::from_secs(6);
+const CURSOR_TTL: Duration = Duration::from_secs(300);
+const MAX_CURSORS: usize = 128;
+
+struct History {
+    key: AhubTaskKey,
+    route_offset: u64,
+    after: i64,
+    task: Task,
+}
+
+// All claims for an ID are adjacent. Delay evaluation until the next ID or
+// EOF, so even a duplicate in another epoch or on the next page disqualifies it.
+struct Claim {
+    id: String,
+    history: Option<History>,
+}
+
+#[derive(Default)]
+pub(crate) struct Scan {
+    revision: Option<i64>,
+    after: Option<AhubRouteKey>,
+    pending: Option<Claim>,
+}
+
+struct Budget {
+    deadline: Instant,
+    history_rows: usize,
+    progressed: bool,
+}
+
+impl Budget {
+    // A slow first read can exhaust the time budget. A fresh cursor is only
+    // useful once this page has consumed a route or advanced its task history.
+    fn should_yield(&self) -> bool {
+        self.progressed && Instant::now() >= self.deadline
+    }
+}
+
+fn parse_event(stored: &AhubDigestRow, project: &str) -> asrv_storage::Result<AhubRow> {
+    let row: AhubRow = serde_json::from_str(&stored.row)?;
+    if stored.project_id != project
+        || !ahub_row_valid(&row, project)
+        || row.kind != stored.kind
+        || row.epoch != stored.epoch
+        || row.offset as i64 != stored.offset
+        || row.task_id.map(|id| id as i64) != stored.task_id
+    {
+        return Err("inconsistent hub event".into());
+    }
+    Ok(row)
+}
+
+impl Scan {
+    // Return false when the current task needs another slice. No outcome is
+    // visible until the last event has been examined, including later resets.
+    fn finish(
+        &mut self,
+        storage: &dyn StorageBackend,
+        project: &str,
+        policy: &ScreenPolicy,
+        budget: &mut Budget,
+        rows: &mut Vec<RouteOutcome>,
+    ) -> asrv_storage::Result<bool> {
+        let Some(Claim {
+            id,
+            history: Some(history),
+        }) = self.pending.as_mut()
+        else {
+            self.pending = None;
+            return Ok(true);
+        };
+        let key = &history.key;
+        loop {
+            if budget.history_rows == 0 || budget.should_yield() {
+                return Ok(false);
             }
-        } else if let Some(id) = &row.adec_id {
-            let applied = key.filter(|_| {
-                row.adec_applied == Some(true)
-                    && !row.private
-                    && !row.pii
-                    && screen_ahub(&row, policy).is_ok()
-            });
-            // The output ID has no machine or task qualifier. A second claim
-            // for it must not pick a winner by insertion order.
-            routes
-                .entry(id.clone())
-                .and_modify(|prior| *prior = None)
-                .or_insert(applied.map(|key| (key, row.offset)));
+            let n = READ_BATCH.min(budget.history_rows);
+            let events = storage.ahub_task_page(project, key, history.after, n)?;
+            let count = events.len();
+            for stored in events {
+                let row = parse_event(&stored, project)?;
+                history.task.observe(&row, policy);
+                history.after = stored.offset;
+                budget.history_rows -= 1;
+                budget.progressed = true;
+                if budget.should_yield() {
+                    return Ok(false);
+                }
+            }
+            if count < n {
+                break;
+            }
         }
-    }
-    // Read after events so an approval cannot be visible ahead of a loss
-    // committed with it. No loss record is inferred from sparse offsets.
-    // Only the greatest exclusive end in each stream matters for a task start.
-    let mut loss_ends = BTreeMap::<_, u64>::new();
-    for (machine, loss) in storage.ahub_losses(project)? {
-        let end = loss_ends.entry((machine, loss.epoch)).or_default();
-        *end = (*end).max(loss.to);
-    }
-    let mut result = Vec::new();
-    for (id, binding) in routes {
-        let Some((key, offset)) = binding else {
-            continue;
-        };
-        let Some(task) = tasks.get(&key) else {
-            continue;
-        };
-        let (stream, _) = &key;
-        let last_loss_end = loss_ends.get(stream).copied().unwrap_or_default();
-        if let Some(shadow) = storage.adec_shadow(&stream.0, &id)?
+        // A loss committed with the last approval must already be visible.
+        let end = storage.ahub_loss_end(project, &key.machine, &key.epoch)?;
+        if let Some(shadow) = storage.adec_shadow(&key.machine, id)?
             && shadow.project_id == project
-            && let Some(label) = task.label(offset, shadow.outcome_label.as_deref(), last_loss_end)
-            && let Some(row) = project_route(id, shadow, label)
+            && let Some(label) =
+                history
+                    .task
+                    .label(history.route_offset, shadow.outcome_label.as_deref(), end)
+            && let Some(row) = project_route(id.clone(), shadow, label)
             && row.valid(policy)
         {
-            result.push(row);
+            rows.push(row);
+        }
+        self.pending = None;
+        Ok(true)
+    }
+
+    pub(crate) fn page(
+        &mut self,
+        storage: &dyn StorageBackend,
+        project: &str,
+        policy: &ScreenPolicy,
+        limit: usize,
+        deadline: Instant,
+    ) -> asrv_storage::Result<(Vec<RouteOutcome>, bool)> {
+        let mut rows = Vec::new();
+        let mut budget = Budget {
+            deadline,
+            history_rows: limit * 8,
+            progressed: false,
+        };
+        let mut remaining = limit;
+        loop {
+            // One extra key distinguishes an ID boundary from a duplicate.
+            // Never advance past a route until its preceding group is settled.
+            let n = READ_BATCH.min(remaining + 1);
+            let events = storage.ahub_route_page(project, self.after.as_ref(), n)?;
+            let count = events.len();
+            for stored in events {
+                let row = parse_event(&stored, project)?;
+                let Some(id) = row.adec_id.as_ref() else {
+                    return Err("route key missing".into());
+                };
+                if self.pending.as_ref().is_some_and(|claim| claim.id != *id)
+                    && !self.finish(storage, project, policy, &mut budget, &mut rows)?
+                {
+                    return Ok((rows, false));
+                }
+                if remaining == 0 || rows.len() == limit || budget.should_yield() {
+                    return Ok((rows, false));
+                }
+                self.after = Some(AhubRouteKey {
+                    id: id.clone(),
+                    epoch: stored.epoch.clone(),
+                    offset: stored.offset,
+                });
+                remaining -= 1;
+                budget.progressed = true;
+                if !screen_identifier(&stored.machine_id, policy) {
+                    continue;
+                }
+                if let Some(claim) = &mut self.pending {
+                    claim.history = None;
+                    continue;
+                }
+                let history = stored
+                    .task_id
+                    .filter(|_| {
+                        row.adec_applied == Some(true)
+                            && !row.private
+                            && !row.pii
+                            && screen_ahub(&row, policy).is_ok()
+                    })
+                    .map(|task_id| History {
+                        key: AhubTaskKey {
+                            machine: stored.machine_id,
+                            epoch: stored.epoch,
+                            task_id,
+                        },
+                        route_offset: row.offset,
+                        after: -1,
+                        task: Task::default(),
+                    });
+                self.pending = Some(Claim {
+                    id: id.clone(),
+                    history,
+                });
+            }
+            if count < n {
+                let done = self.finish(storage, project, policy, &mut budget, &mut rows)?;
+                return Ok((rows, done));
+            }
         }
     }
-    Ok(result)
+}
+
+// A cursor holds one incremental task, never a project snapshot or a live
+// database connection. Keep private join keys and screening state off the wire.
+struct Continuation {
+    token: String,
+    project: String,
+    policy: ScreenPolicy,
+    scan: Scan,
+    expires: Instant,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Cursors(Arc<Mutex<VecDeque<Continuation>>>);
+
+impl Cursors {
+    fn take(&self, token: &str, project: &str, policy: &ScreenPolicy) -> Option<Scan> {
+        let mut cursors = self.0.lock().ok()?;
+        let now = Instant::now();
+        let index = cursors.iter().position(|entry| {
+            entry.token == token
+                && entry.project == project
+                && entry.expires > now
+                && entry.policy == *policy
+        })?;
+        cursors.remove(index).map(|entry| entry.scan)
+    }
+
+    fn save(&self, project: String, policy: &ScreenPolicy, scan: Scan) -> Option<String> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).ok()?;
+        let token = hex::encode(nonce);
+        let mut cursors = self.0.lock().ok()?;
+        let now = Instant::now();
+        // Insertion order breaks ties even when several cursors share a deadline.
+        // Abandoned exports must not block new ones.
+        while cursors.front().is_some_and(|entry| entry.expires <= now) {
+            cursors.pop_front();
+        }
+        if cursors.len() >= MAX_CURSORS {
+            cursors.pop_front();
+        }
+        cursors.push_back(Continuation {
+            token: token.clone(),
+            project,
+            policy: policy.clone(),
+            scan,
+            expires: now + CURSOR_TTL,
+        });
+        Some(token)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DatasetPage {
+    pub rows: Vec<RouteOutcome>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct DatasetQuery {
     project_id: String,
+    limit: Option<usize>,
+    cursor: Option<String>,
 }
 
 pub(crate) async fn adec_dataset(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Authenticated>,
+    Extension(cursors): Extension<Cursors>,
     query: Result<Query<DatasetQuery>, QueryRejection>,
 ) -> Response {
     let refusal = |status, error: &str, cause: &str, next: &str| {
@@ -262,28 +447,82 @@ pub(crate) async fn adec_dataset(
         );
     }
     let policy = Arc::clone(&state.screen_policy).read_owned().await;
-    let Some(Query(query)) = query
-        .ok()
-        .filter(|q| valid_project_id(&q.project_id) && screen_identifier(&q.project_id, &policy))
-    else {
+    let Some(Query(query)) = query.ok().filter(|q| {
+        valid_project_id(&q.project_id)
+            && screen_identifier(&q.project_id, &policy)
+            && q.limit.is_none_or(|n| (1..=MAX_PAGE).contains(&n))
+    }) else {
         return refusal(
             StatusCode::BAD_REQUEST,
             "invalid_dataset_query",
-            "The export requires one screened project.",
-            "Supply a single valid projectId.",
+            "The export requires one screened project and a valid page size.",
+            "Supply a single projectId and an optional limit from 1 to 256.",
         );
     };
-    match tokio::task::spawn_blocking(move || {
-        dataset(state.storage.as_ref(), &query.project_id, &policy)
+    let mut scan = match &query.cursor {
+        None => Scan::default(),
+        Some(token) => {
+            let Some(scan) = cursors.take(token, &query.project_id, &policy) else {
+                return refusal(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_dataset_cursor",
+                    "The export cursor is invalid, expired or no longer matches the project or policy.",
+                    "Restart the export from its first page.",
+                );
+            };
+            scan
+        }
+    };
+    let legacy = query.limit.is_none() && query.cursor.is_none();
+    let result = tokio::task::spawn_blocking(move || {
+        // A new loss, duplicate claim or enriched replay can invalidate even
+        // rows from previous pages. Check both sides of the read without
+        // holding a transaction open while a client decides to continue.
+        let revision = state.storage.adec_dataset_revision(&query.project_id)?;
+        if scan.revision.is_some_and(|prior| prior != revision) {
+            return Ok(None);
+        }
+        scan.revision = Some(revision);
+        let (rows, done) = scan.page(
+            state.storage.as_ref(),
+            &query.project_id,
+            &policy,
+            query.limit.unwrap_or(MAX_PAGE),
+            Instant::now() + PAGE_TIME,
+        )?;
+        if state.storage.adec_dataset_revision(&query.project_id)? != revision {
+            return Ok(None);
+        }
+        let next_cursor = if done {
+            None
+        } else {
+            Some(
+                cursors
+                    .save(query.project_id, &policy, scan)
+                    .ok_or("export cursor unavailable")?,
+            )
+        };
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some(DatasetPage { rows, next_cursor }))
     })
-    .await
-    {
-        Ok(Ok(rows)) => Json(rows).into_response(),
+    .await;
+    match result {
+        // A legacy array must always be complete. An older CLI will refuse
+        // the envelope instead of silently accepting the first page.
+        Ok(Ok(Some(page))) if legacy && page.next_cursor.is_none() => {
+            Json(page.rows).into_response()
+        }
+        Ok(Ok(Some(page))) => Json(page).into_response(),
+        Ok(Ok(None)) => refusal(
+            StatusCode::CONFLICT,
+            "dataset_changed",
+            "The route evidence changed during export.",
+            "Restart the export after collection finishes.",
+        ),
         _ => refusal(
             StatusCode::SERVICE_UNAVAILABLE,
             "dataset_unavailable",
-            "Could not read route evidence.",
-            "Check server storage health and retry.",
+            "Could not read route evidence or reserve a continuation.",
+            "Check server storage health and restart the export.",
         ),
     }
 }
