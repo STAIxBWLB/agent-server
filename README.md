@@ -126,7 +126,7 @@ Use `asrv digest [--window 7d]` with an owner bearer key to summarize each confi
 
 ### Route outcomes for agent-decide
 
-Use an owner token and the project ID shared by the hub and decision collectors. The command writes one JSON object per line to stdout. When the export succeeds, an empty file means no route had enough evidence. A failed export, such as an older server or a rejected token, exits nonzero and can leave the file empty, so run the evaluation only after a successful export.
+Use an owner token and the project ID shared by the hub and decision collectors. The command writes one JSON object per line to stdout. When the export succeeds, an empty file means no route both had enough evidence and passed the server's screening policy. A failed export, such as an older server or a rejected token, exits nonzero and can leave the file empty, so run the evaluation only after a successful export.
 
 ```sh
 asrv export adec-dataset --project example/demo --token-file FILE > routes.jsonl \
