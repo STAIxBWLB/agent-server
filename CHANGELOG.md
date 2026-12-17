@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Accept the `skill_read` and `spec_read` receipts added in agent-hub v0.65.0. Preserve unobserved skill counts, private counts and existing event hashes. Limit collection to 128 rows per page and keep the cursor on a rejected receipt. Upgrade the asrv server first, then the asrv CLI collector, then agent-hub. No storage migration is needed.
+
 ## 0.7.1
 
 - The Agent Console plugin reaches an asrv endpoint behind Cloudflare Access. When `ASRV_ACCESS_CLIENT_ID_FILE` and `ASRV_ACCESS_CLIENT_SECRET_FILE` are both set, as for the CLI, every console request also sends the Access service-token headers. Setting only one, or an unreadable or empty file, refuses with a cause and next step naming both variables. Leaving both unset keeps requests bearer-only. A login redirect is now reported as an authentication failure that names both variables, where 0.7.0 reported a transport error (#121).

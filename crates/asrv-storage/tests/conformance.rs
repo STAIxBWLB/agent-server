@@ -139,6 +139,11 @@ mod sqlite_backend {
     }
 
     #[test]
+    fn ahub_receipt_rows_persist_verbatim() {
+        crate::ahub::ahub_receipt_rows_persist_verbatim(sqlite, stored_ahub);
+    }
+
+    #[test]
     fn ahub_adec_route_replays_persist_the_fuller_row() {
         crate::ahub::ahub_adec_route_replays_persist_the_fuller_row(sqlite, stored_ahub);
     }
@@ -289,6 +294,13 @@ mod postgres_backend {
     fn ahub_legacy_fixture_rows_persist_verbatim() {
         if enabled() {
             crate::ahub::ahub_legacy_fixture_rows_persist_verbatim(postgres, stored_ahub);
+        }
+    }
+
+    #[test]
+    fn ahub_receipt_rows_persist_verbatim() {
+        if enabled() {
+            crate::ahub::ahub_receipt_rows_persist_verbatim(postgres, stored_ahub);
         }
     }
 

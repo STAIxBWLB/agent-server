@@ -456,3 +456,200 @@ async fn ahub_ingest_refuses_text_foreign_projects_bad_epochs_and_other_machines
     assert_eq!(counts["droppedSecret"], 1);
     assert_eq!(counts["uploaded"], 3);
 }
+
+const SPEC_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-spec.jsonl");
+const SKILL_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-skill.jsonl");
+
+fn receipt_rows(page: &str) -> Vec<serde_json::Value> {
+    let mut rows: Vec<_> = page
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    rows.pop();
+    rows
+}
+
+#[tokio::test]
+async fn ahub_receipts_round_trip_and_replay_as_distinct_snapshots() {
+    for page in [SPEC_PAGE, SKILL_PAGE] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, token) = app(dir.path());
+        let rows = receipt_rows(page);
+        let trailer: serde_json::Value =
+            serde_json::from_str(page.lines().last().unwrap()).unwrap();
+        let mut bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":rows,
+            "cursor":{"expected":null,"next":trailer["nextCursor"]}});
+        for (uploaded, deduped) in [(rows.len(), 0), (0, rows.len())] {
+            let (status, counts) = call(
+                &app,
+                &token,
+                "POST",
+                "/v1/ingest/ahub",
+                Some(bundle.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{counts}");
+            assert_eq!(counts["uploaded"], uploaded);
+            assert_eq!(counts["deduped"], deduped);
+            bundle.as_object_mut().unwrap().remove("cursor");
+        }
+        // A different digest on the same snapshot conflicts even if its counts match.
+        let field = if rows[3]["kind"] == "spec_read" {
+            "specsRead"
+        } else {
+            "skillsRead"
+        };
+        bundle["rows"][3][field][0]["sha256"] = json!("a".repeat(64));
+        let (status, body) = call(&app, &token, "POST", "/v1/ingest/ahub", Some(bundle)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "entry_conflict");
+    }
+}
+
+async fn receipt_refused(app: &Router, token: &str, row: serde_json::Value) -> serde_json::Value {
+    let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":[rows().0[0],row],
+        "cursor":{"expected":null,"next":"must-not-advance"}});
+    let (status, body) = call(app, token, "POST", "/v1/ingest/ahub", Some(bundle)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_ahub_bundle");
+    let cursor = format!("/v1/ingest/ahub/cursor?machineId=fixture&projectId={PROJECT}");
+    let (status, state) = call(app, token, "GET", &cursor, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state, json!({"cursor":null}));
+    body
+}
+
+#[tokio::test]
+async fn ahub_invalid_receipts_reject_the_page_without_echo_or_cursor_movement() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token) = app(dir.path());
+    let spec = receipt_rows(SPEC_PAGE);
+    let skill = receipt_rows(SKILL_PAGE);
+    let mut cases = Vec::new();
+    for (base, key, bad) in [
+        (&spec[0], "specsReadRatio", json!(null)),
+        (&spec[0], "skillsRead", json!([])),
+        (&spec[1], "skillsReadCount", json!(0)),
+        (&spec[1], "specsCoveringCount", json!(65)),
+        (&spec[1], "specsReadRatio", json!(1)),
+        (&spec[1], "specsCovering", json!(["raw"])),
+        (&spec[2], "turnId", json!(null)),
+        (&spec[2], "specsReadRatio", json!(0.5)),
+        (&spec[3], "specsReadCount", json!(1)),
+        (&spec[3], "private", json!(true)),
+        (&spec[4], "specsReadRatio", json!(0)),
+        (&spec[5], "specsRead", json!([])),
+        (&spec[5], "specsReadCount", json!(65)),
+        (&spec[6], "turnId", json!("turn")),
+        (&spec[6], "specsReadRatio", json!(0)),
+        (&skill[1], "skillsAvailableCount", json!(0)),
+        (&skill[1], "skillsReadCount", json!("unknown")),
+        (&skill[1], "skillsReadRatio", json!(0)),
+        (&skill[1], "skillsAvailable", json!([])),
+        (&skill[2], "taskId", json!(null)),
+        (&skill[2], "turnId", json!("invalid turn")),
+        (&skill[2], "turnId", json!(null)),
+        (&skill[2], "skillsAvailableCount", json!(4)),
+        (&skill[3], "skillsReadRatio", json!(0.5)),
+        (&skill[3], "skillsReadRatio", json!(null)),
+        (&skill[3], "skillsReadCount", json!(2)),
+        (&skill[3], "pii", json!(true)),
+        (&skill[4], "usage", json!({"tokens":1})),
+        (&skill[5], "skillsReadRatio", json!(0)),
+        (&skill[5], "skillsRead", json!(null)),
+        (&skill[6], "skillsRead", json!([])),
+        (&skill[6], "skillsAvailableCount", json!(129)),
+        (&skill[6], "skillsReadCount", json!(4)),
+        (&skill[7], "turnId", json!("turn")),
+        (&skill[7], "skillsReadRatio", json!(0)),
+        (&skill[7], "skillsAvailable", json!([])),
+    ] {
+        let mut row = base.clone();
+        row[key] = bad;
+        cases.push(row);
+    }
+    for (base, field, ratio) in [
+        (&spec[3], "specsRead", "specsReadRatio"),
+        (&skill[4], "skillsRead", "skillsReadRatio"),
+    ] {
+        let mut missing = base.clone();
+        missing.as_object_mut().unwrap().remove(ratio);
+        cases.push(missing);
+        let mut repeated = base.clone();
+        repeated[field][1]["id"] = base[field][0]["id"].clone();
+        cases.push(repeated);
+        let mut tuple = base.clone();
+        tuple[field][0] = json!([base[field][0]["id"], base[field][0]["sha256"]]);
+        cases.push(tuple);
+        for (key, bad) in [
+            ("id", "raw-id".to_owned()),
+            ("sha256", "A".repeat(64)),
+            ("text", "private detail".to_owned()),
+        ] {
+            let mut row = base.clone();
+            row[field][0][key] = json!(bad);
+            cases.push(row);
+        }
+    }
+    let mut outside = skill[3].clone();
+    outside["skillsRead"][0]["id"] = json!("a".repeat(64));
+    cases.push(outside);
+    for bad in [json!("raw-id"), skill[2]["skillsAvailable"][1].clone()] {
+        let mut invalid = skill[2].clone();
+        invalid["skillsAvailable"][0] = bad;
+        cases.push(invalid);
+    }
+    let mut oversized = skill[2].clone();
+    oversized["skillsAvailableCount"] = json!(129);
+    oversized["skillsAvailable"] = json!((0..129).map(|i| format!("{i:064x}")).collect::<Vec<_>>());
+    cases.push(oversized);
+    for row in cases {
+        let body = receipt_refused(&app, &token, row).await;
+        assert_eq!(body, json!({"error":"invalid_ahub_bundle"}));
+    }
+    // The valid prefix of each rejected page also stayed out of storage.
+    let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":[rows().0[0]]});
+    let (_, counts) = call(&app, &token, "POST", "/v1/ingest/ahub", Some(bundle)).await;
+    assert_eq!(counts["uploaded"], 1);
+}
+
+#[tokio::test]
+async fn ahub_receipts_screen_all_exported_strings_before_advancing() {
+    let skill = receipt_rows(SKILL_PAGE);
+    let spec = receipt_rows(SPEC_PAGE);
+    for (row, needle) in [
+        (&skill[1], "unobserved"),
+        (&skill[2], skill[2]["skillsAvailable"][0].as_str().unwrap()),
+        (
+            &skill[3],
+            skill[3]["skillsRead"][0]["sha256"].as_str().unwrap(),
+        ),
+        (&spec[2], spec[2]["specsRead"][0]["id"].as_str().unwrap()),
+        (
+            &spec[2],
+            spec[2]["specsRead"][0]["sha256"].as_str().unwrap(),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = asrv_index::ScreenPolicy::new(&[], &[needle]).unwrap();
+        let (app, token) = app_with_policy(dir.path(), policy);
+        let body = receipt_refused(&app, &token, row.clone()).await;
+        assert!(
+            body["cause"]
+                .as_str()
+                .unwrap()
+                .contains("receipt failed screening")
+        );
+        let next = body["next"].as_str().unwrap();
+        for hint in [
+            "config.json",
+            "denyPaths",
+            "piiPatterns",
+            "cursor was kept",
+            "resume",
+        ] {
+            assert!(next.contains(hint), "{body}");
+        }
+        assert!(!body.to_string().contains(needle));
+    }
+}
