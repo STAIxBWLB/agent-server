@@ -126,11 +126,11 @@ Use `asrv digest [--window 7d]` with an owner bearer key to summarize each confi
 
 ### Route outcomes for agent-decide
 
-Use an owner token and the project ID shared by the hub and decision collectors. The command writes one JSON object per line to stdout. An empty file means no route had enough evidence.
+Use an owner token and the project ID shared by the hub and decision collectors. The command writes one JSON object per line to stdout. When the export succeeds, an empty file means no route had enough evidence. A failed export, such as an older server or a rejected token, exits nonzero and can leave the file empty, so run the evaluation only after a successful export.
 
 ```sh
-asrv export adec-dataset --project example/demo --token-file FILE > routes.jsonl
-adec eval --policy coding --set routes.jsonl --json
+asrv export adec-dataset --project example/demo --token-file FILE > routes.jsonl \
+  && adec eval --policy coding --set routes.jsonl --json
 ```
 
 The collector needs [agent-hub v0.64.0](https://github.com/STAIxBWLB/agent-hub/blob/v0.64.0/docs/events.md) or later for route attribution. The server reads one project at a time through `GET /v1/export/adec-dataset?projectId=PROJECT`. It matches an explicitly applied route (`adecApplied: true`) by `adecId` to a route shadow on the same machine and project. Missing IDs and omitted flags remain unknown. Unapplied proposals, decision rows such as `ahub.task-model`, ambiguous IDs, private or sensitive evidence and shadows with unknown privacy are excluded. The export makes no model calls and writes nothing to client stores.
