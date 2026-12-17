@@ -3217,6 +3217,32 @@ exit $code
         Some(next(rotated).as_str())
     );
 
+    // A replacement can race discovery. Without a retained row we cannot
+    // attribute the unparsed range to the new log yet.
+    let start = next(rotated);
+    fs::remove_file(fake.path().join(format!("code-{start}"))).unwrap();
+    let replaced = json!({
+        "type":"trailer","schema":"agent-hub.events-export/v1","exported":0,
+        "nextCursor":"uncommitted","complete":false,"reason":"replaced",
+        "gap":{"epoch":upload["rows"][0]["epoch"],"from":767},
+        "unparsed":{"count":1,"from":0,"to":40}
+    });
+    fs::write(
+        fake.path().join(format!("export-{start}")),
+        replaced.to_string(),
+    )
+    .unwrap();
+    let blocked = push();
+    assert!(!blocked.status.success());
+    let message = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        message.contains("cursor was kept") && message.contains("next parseable event"),
+        "{message}"
+    );
+    assert!(!message.contains("Install agent-hub"));
+    assert!(received.try_recv().is_err());
+    assert_eq!(stored.lock().unwrap().as_deref(), Some(start.as_str()));
+
     // v0.65.0: a page of maximum-size snapshots fits the request bound. A
     // refused next page must resume at the first page's exact trailer cursor.
     fs::write(fake.path().join("version"), "0.65.0\n").unwrap();
@@ -3245,8 +3271,6 @@ exit $code
         full.push('\n');
     }
     full.push_str(r#"{"type":"trailer","schema":"agent-hub.events-export/v1","exported":128,"nextCursor":"middle","complete":true}"#);
-    let start = next(rotated);
-    fs::remove_file(fake.path().join(format!("code-{start}"))).unwrap();
     fs::write(fake.path().join(format!("export-{start}")), full).unwrap();
     let tail = include_str!("fixtures/ahub-v0.65.0-spec.jsonl");
     let bad = tail.replacen(

@@ -184,24 +184,34 @@ async fn adec_dataset_withholds_only_routes_crossing_a_loss_in_the_same_stream()
 }
 
 #[cfg(feature = "postgres")]
-#[test]
-fn adec_dataset_postgres_loss_scope() {
-    let Ok(url) = std::env::var("ASRV_TEST_PG_URL") else {
-        return;
-    };
+fn postgres_app(url: &str) -> (tempfile::TempDir, Router, String) {
     let dir = tempfile::tempdir().unwrap();
     let schema = format!(
         "asrv_test_{}",
         hex::encode(getrandom::u64().unwrap().to_le_bytes())
     );
-    let backend = asrv_storage::PostgresStorageBackend::connect(&url, &schema).unwrap();
+    let backend = asrv_storage::PostgresStorageBackend::connect(url, &schema).unwrap();
     let (app, token, _) = app_with_storage(dir.path(), Arc::new(backend));
+    (dir, app, token)
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn adec_dataset_postgres_loss_scope() {
+    let Ok(url) = std::env::var("ASRV_TEST_PG_URL") else {
+        return;
+    };
     // Drop the synchronous PostgreSQL pool outside the request runtime.
-    tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap()
-        .block_on(check_loss_scope(&app, &token));
+        .unwrap();
+    let (_dir, app, token) = postgres_app(&url);
+    runtime.block_on(check_loss_scope(&app, &token));
+    for lost in [false, true] {
+        let (_dir, app, token) = postgres_app(&url);
+        runtime.block_on(check_pre_route_rework(&app, &token, lost));
+    }
 }
 
 async fn check_loss_scope(app: &Router, token: &str) {
@@ -212,6 +222,7 @@ async fn check_loss_scope(app: &Router, token: &str) {
     rows[0]["event"] = json!("backlogged");
     rows[0]["state"] = json!("backlog");
     let epoch = rows[0]["epoch"].clone();
+    let start = rows[0]["offset"].as_u64().unwrap();
     let route = rows[1]["offset"].as_u64().unwrap();
     let approved = rows[3]["offset"].as_u64().unwrap();
     ingest(app, token, "ahub", "fixture", PROJECT, rows).await;
@@ -228,7 +239,7 @@ async fn check_loss_scope(app: &Router, token: &str) {
             PROJECT,
             json!([
                 {"epoch":"b".repeat(32),"from":route+1,"to":approved},
-                {"epoch":epoch,"from":0,"to":route},
+                {"epoch":epoch,"from":0,"to":start},
                 {"epoch":epoch,"from":approved+1,"to":approved+2}
             ]),
         ),
@@ -259,6 +270,64 @@ async fn check_loss_scope(app: &Router, token: &str) {
             request(app, token, URL, None, StatusCode::OK).await,
             json!([])
         );
+    }
+}
+
+#[tokio::test]
+async fn adec_dataset_withholds_later_routes_when_pre_route_rework_is_lost() {
+    for lost in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, token, _) = app(dir.path());
+        check_pre_route_rework(&app, &token, lost).await;
+    }
+}
+
+async fn check_pre_route_rework(app: &Router, token: &str, lost: bool) {
+    let mut rows: Vec<_> = hub_rows()
+        .into_iter()
+        .filter(|r| r["taskId"] == 2)
+        .collect();
+    // Replace the reopening with a second route. Only the change request
+    // between reviews shows that these are two distinct rounds.
+    let mut later = rows[1].clone();
+    later["offset"] = rows[4]["offset"].clone();
+    later["adecId"] = "3".repeat(32).into();
+    later["turnId"] = "later".into();
+    rows[4] = later;
+    let mut losses = Vec::new();
+    if lost {
+        let change = rows.remove(3);
+        assert_eq!(change["event"], "changes_requested");
+        losses.push(json!({
+            "epoch":change["epoch"],"from":change["offset"],"to":rows[3]["offset"]
+        }));
+    }
+    request(
+        app,
+        token,
+        "/v1/ingest/ahub",
+        Some(json!({"machineId":"fixture","projectId":PROJECT,"rows":rows,"losses":losses})),
+        StatusCode::OK,
+    )
+    .await;
+    ingest(
+        app,
+        token,
+        "adec",
+        "fixture",
+        PROJECT,
+        vec![shadow(2), shadow(3)],
+    )
+    .await;
+    let result = request(app, token, URL, None, StatusCode::OK).await;
+    if lost {
+        assert_eq!(result, json!([]));
+    } else {
+        let routes = result.as_array().unwrap();
+        assert_eq!(routes.len(), 2);
+        for row in routes {
+            assert_eq!(row["outcomeLabel"], "completed_after_rework");
+        }
     }
 }
 

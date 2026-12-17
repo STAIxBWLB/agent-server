@@ -126,14 +126,17 @@ impl Task {
         outcome: Option<&str>,
         losses: &[AhubLoss],
     ) -> Option<Label> {
-        if self.incomplete || route_offset < self.start_offset? {
+        let start = self.start_offset?;
+        if self.incomplete || route_offset < start {
             return None;
         }
+        // Review rounds and rework accumulate from the task start, even
+        // when a later route follows a change request.
         if let Some(approval) = self.approval_offset
             && approval > route_offset
             && losses
                 .iter()
-                .any(|gap| gap.from < approval && gap.to > route_offset)
+                .any(|gap| gap.from < approval && gap.to > start)
         {
             return None;
         }

@@ -339,9 +339,11 @@ pub(super) async fn push(
         if let Some(first) = page.rows.first() {
             epoch.clone_from(&first.epoch);
         } else if matches!(trailer.gap, Some(Gap::Replaced { .. })) && trailer.unparsed.is_some() {
-            // No row identifies the new stream. Retry without moving the cursor.
-            return Err(source_error(
-                "the replaced ahub log has no retained row identifying its epoch",
+            // The log may have been replaced after the discovery probe.
+            return Err(Failure::new(
+                "could not push ahub events",
+                "the replaced ahub log has unparsed events but no row identifying the new epoch",
+                "The cursor was kept. Rerun the same push after agent-hub writes the next parseable event so the collector can identify the new log and record the loss.",
             ));
         }
         let losses = trailer.losses(&epoch, &prefix)?;
