@@ -84,6 +84,7 @@ struct Task {
     incomplete: bool,
     reworked: bool,
     start_offset: Option<u64>,
+    last_task_offset: u64,
     in_review: bool,
     review_rounds: usize,
     approval_offset: Option<u64>,
@@ -103,6 +104,7 @@ impl Task {
                 ..Self::default()
             };
         }
+        self.last_task_offset = row.offset;
         self.incomplete |= row.pii || row.private || screen_ahub(row, policy).is_err();
         if state == "in_review" && !self.in_review {
             self.review_rounds += 1;
@@ -130,13 +132,18 @@ impl Task {
         if self.incomplete || route_offset < start {
             return None;
         }
-        // Review rounds and rework accumulate from the task start, even
-        // when a later route follows a change request.
         if let Some(approval) = self.approval_offset
             && approval > route_offset
-            && losses
-                .iter()
-                .any(|gap| gap.from < approval && gap.to > start)
+            && losses.iter().any(|gap| {
+                if gap.from < approval {
+                    // Review rounds accumulate from task start, even before this route.
+                    gap.to > start
+                } else {
+                    // A later gap could hide a reopening. Only this task's
+                    // state at or beyond the end can confirm the approval.
+                    gap.to > self.last_task_offset
+                }
+            })
         {
             return None;
         }

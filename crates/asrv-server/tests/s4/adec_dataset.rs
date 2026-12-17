@@ -225,6 +225,8 @@ async fn check_loss_scope(app: &Router, token: &str) {
     let start = rows[0]["offset"].as_u64().unwrap();
     let route = rows[1]["offset"].as_u64().unwrap();
     let approved = rows[3]["offset"].as_u64().unwrap();
+    let mut confirmation = rows[3].clone();
+    confirmation["event"] = json!("merge observed");
     ingest(app, token, "ahub", "fixture", PROJECT, rows).await;
     ingest(app, token, "adec", "fixture", PROJECT, vec![shadow(1)]).await;
     let control = request(app, token, URL, None, StatusCode::OK).await;
@@ -239,8 +241,7 @@ async fn check_loss_scope(app: &Router, token: &str) {
             PROJECT,
             json!([
                 {"epoch":"b".repeat(32),"from":route+1,"to":approved},
-                {"epoch":epoch,"from":0,"to":start},
-                {"epoch":epoch,"from":approved+1,"to":approved+2}
+                {"epoch":epoch,"from":0,"to":start}
             ]),
         ),
     ] {
@@ -257,6 +258,46 @@ async fn check_loss_scope(app: &Router, token: &str) {
             control
         );
     }
+    // A gap can hide a reopening. Even a later approved row for another
+    // task cannot confirm this one. A wider loss needs fresh evidence again.
+    for (from, to) in [(approved + 1, approved + 2), (approved, approved + 4)] {
+        let mut other = confirmation.clone();
+        other["taskId"] = json!(7);
+        other["offset"] = json!(to + 10);
+        request(
+            app,
+            token,
+            "/v1/ingest/ahub",
+            Some(json!({
+                "machineId":"fixture","projectId":PROJECT,"rows":[other],
+                "losses":[{"epoch":epoch,"from":from,"to":to}]
+            })),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            request(app, token, URL, None, StatusCode::OK).await,
+            json!([])
+        );
+
+        // The first byte outside [from, to) is enough to confirm approval.
+        confirmation["offset"] = json!(to);
+        ingest(
+            app,
+            token,
+            "ahub",
+            "fixture",
+            PROJECT,
+            vec![confirmation.clone()],
+        )
+        .await;
+        assert_eq!(
+            request(app, token, URL, None, StatusCode::OK).await,
+            control
+        );
+    }
+
+    // A later confirmation cannot repair a missing part of the review itself.
     for _ in 0..2 {
         request(
             app,
