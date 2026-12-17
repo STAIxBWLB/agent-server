@@ -122,15 +122,33 @@ pub(super) fn digest_rows(db: &mut impl GenericClient) -> Result<Vec<AhubDigestR
             &[],
         )?
         .into_iter()
-        .map(|row| AhubDigestRow {
-            project_id: row.get(0),
-            machine_id: row.get(1),
-            epoch: row.get(2),
-            offset: row.get(3),
-            at: row.get(4),
-            kind: row.get(5),
-            task_id: row.get(6),
-            row: row.get(7),
-        })
+        .map(event_row)
         .collect())
+}
+
+pub(super) fn route_rows(db: &mut impl GenericClient, project: &str) -> Result<Vec<AhubDigestRow>> {
+    Ok(db
+        .query(
+            "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,\"row\"
+         FROM ahub_events
+         WHERE project_id=$1 AND kind IN ('task','route')
+         ORDER BY epoch,byte_offset",
+            &[&project],
+        )?
+        .into_iter()
+        .map(event_row)
+        .collect())
+}
+
+fn event_row(row: ::postgres::Row) -> AhubDigestRow {
+    AhubDigestRow {
+        project_id: row.get(0),
+        machine_id: row.get(1),
+        epoch: row.get(2),
+        offset: row.get(3),
+        at: row.get(4),
+        kind: row.get(5),
+        task_id: row.get(6),
+        row: row.get(7),
+    }
 }

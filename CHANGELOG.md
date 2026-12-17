@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Export screened, project-scoped route outcomes as agent-decide v1 JSONL with `asrv export adec-dataset --project ID`. Only explicitly applied routes with matching evidence qualify (#5).
+
 ## 0.7.2
 
 - Accept the `skill_read` and `spec_read` receipts added in agent-hub v0.65.0. Preserve unobserved skill counts, private counts and existing event hashes. Limit collection to 128 rows per page and keep the cursor on a rejected receipt. Upgrade the asrv server first, then the asrv CLI collector, then agent-hub. No storage migration is needed (#122).

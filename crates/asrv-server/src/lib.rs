@@ -1,4 +1,5 @@
 mod access_jwt;
+pub mod adec_dataset;
 mod auth;
 pub mod broker;
 pub mod digest;

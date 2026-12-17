@@ -1,0 +1,4 @@
+{"schema":"agent-decide.route-outcome-set/v1","id":"11111111111111111111111111111111","policyId":"coding","alias":"fast","effort":"low","margin":0.2,"outcomeLabel":"completed_first_pass","pii":false}
+{"schema":"agent-decide.route-outcome-set/v1","id":"22222222222222222222222222222222","policyId":"coding","alias":"review/large","margin":0.75,"outcomeLabel":"completed_after_rework","pii":false}
+{"schema":"agent-decide.route-outcome-set/v1","id":"33333333333333333333333333333333","policyId":"coding","alias":"fast","effort":"low","margin":0.2,"outcomeLabel":"failed","pii":false}
+{"schema":"agent-decide.route-outcome-set/v1","id":"44444444444444444444444444444444","policyId":"coding","alias":"fast","effort":"low","margin":0.2,"outcomeLabel":"retried","pii":false}

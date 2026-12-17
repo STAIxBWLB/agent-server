@@ -222,6 +222,39 @@ pub fn ahub_replay_conflicts_on_incomparable_new_field_sets(factory: Factory) {
     assert_eq!(conflict(failure), AhubConflict::Row);
 }
 
+pub fn adec_dataset_reads_only_project_routes_and_task_history(factory: Factory) {
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    let events = [
+        event(30, SHA_A),
+        usage_event(20, SHA_B, "{}"),
+        route_event(10, SHA_C, "{}"),
+    ];
+    for project in ["one", "two"] {
+        storage
+            .ingest_ahub(
+                &AhubIngest {
+                    machine_id: "fixture",
+                    project_id: project,
+                    source: &format!("ahub:{project}"),
+                    events: &events,
+                    cursor: None,
+                },
+                1,
+            )
+            .unwrap();
+    }
+    let rows = storage.ahub_route_rows("one").unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|r| r.project_id == "one" && r.machine_id == "fixture" && r.epoch == EPOCH)
+    );
+    assert_eq!((rows[0].kind.as_str(), rows[0].offset), ("route", 10));
+    assert_eq!((rows[1].kind.as_str(), rows[1].offset), ("task", 30));
+    assert!(storage.ahub_route_rows("others").unwrap().is_empty());
+}
+
 pub fn ahub_digest_rows_keep_task_history_and_usage_rows(factory: Factory) {
     let data = TempDir::new().unwrap();
     let storage = factory(&data);

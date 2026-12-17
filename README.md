@@ -124,6 +124,21 @@ Skill candidate drafting is disabled by default. Set `activeSkillMiner` to a pro
 
 Use `asrv digest [--window 7d]` with an owner bearer key to summarize each configured project insight group. The window accepts hours, days or weeks up to 365 days. Default output uses the shared CLI report format; add `--json` for the structured response. Throughput counts task transitions into `approved` or `cancelled`; task history without an event or state is unknown. Missing v0.62.0 metadata stays `null` or `unknown`, never zero. The digest lists supported T4a failure clusters, pending amem consolidation proposals and stalled tasks whose latest state is `in_progress` and whose last task event predates the window. Task IDs are scoped by project and collector machine; the export does not link the same task across machines, so each machine's tasks are reported independently with its machine ID. Unparseable task and usage timestamps are counted as unknown and are not assigned to the requested window. Agent-hub exports token counts but no billed currency, so `spendUsd` is unknown. Consolidation proposal records do not persist a margin, so their margin is also reported as unknown.
 
+### Route outcomes for agent-decide
+
+Use an owner token and the project ID shared by the hub and decision collectors. The command writes one JSON object per line to stdout. An empty file means no route had enough evidence.
+
+```sh
+asrv export adec-dataset --project example/demo --token-file FILE > routes.jsonl
+adec eval --policy coding --set routes.jsonl --json
+```
+
+The collector needs [agent-hub v0.64.0](https://github.com/STAIxBWLB/agent-hub/blob/v0.64.0/docs/events.md) or later for route attribution. The server reads one project at a time through `GET /v1/export/adec-dataset?projectId=PROJECT`. It matches an explicitly applied route (`adecApplied: true`) by `adecId` to a route shadow on the same machine and project. Missing IDs and omitted flags remain unknown. Unapplied proposals, decision rows such as `ahub.task-model`, ambiguous IDs, private or sensitive evidence and shadows with unknown privacy are excluded. The export makes no model calls and writes nothing to client stores.
+
+Task IDs are scoped to the same project, machine and log epoch. Log offsets establish event order. Timestamps and PR numbers never serve as join keys. Explicit `failed` and `retried` shadow labels describe the route itself. Cancellation alone supplies neither label. For completion, the hub must record an approval after the route. A change request, reopening, failed check or second review round yields `completed_after_rework`. Other approvals yield `completed_first_pass`. A bare `completed` shadow label cannot establish review history. Incomplete task history and approvals superseded by a reopening cannot establish completion.
+
+The CLI emits `agent-decide.route-outcome-set/v1` in ID order, with only the schema, shadow ID, policy ID, alias, optional effort, margin, outcome label and privacy flag. Use the policy ID from your routes in the evaluation command.
+
 ### Model-derived proposals
 
 Use `asrv proposals list --target vmem --scope VAULT --token-file FILE` to list pending proposals. For amem, set `--target amem` and pass the project ID as `--scope`. Add `--json` for the complete proposal records. Each page defaults to 20 items and can contain up to 50. Pass the returned `nextAfterId` as `--after-id` for the next page.
@@ -246,6 +261,7 @@ Start only `asrv-pg` and check health, status and representative queries. Preser
 - `asrv storage migrate` copies a SQLite schema 13 through 27 snapshot to PostgreSQL and verifies the manifest. Available in the PostgreSQL-enabled image.
 - `asrv backup` writes an online SQLite snapshot to a new path given by `--out FILE`.
 - `asrv digest` summarizes task throughput, usage, skill candidates, pending consolidation proposals and stalled tasks by collector machine within configured insight groups. Use `--window 7d` to change the interval and `--json` for structured output.
+- `asrv export adec-dataset` writes screened route outcomes for one `--project ID` as agent-decide v1 JSONL. Requires an owner token.
 - `asrv health` probes the public health endpoint.
 - `asrv status` reports storage and queue counts using an owner token supplied by `--token-file FILE`.
 - `asrv index rebuild` queues a background embedding rebuild.

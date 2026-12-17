@@ -117,6 +117,11 @@ pub enum Command {
     Lineage(crate::lineage::LineageCommand),
     /// Summarize activity across configured insight groups.
     Digest(crate::digest::DigestCommand),
+    /// Export screened evaluation data from stored events.
+    Export {
+        #[command(subcommand)]
+        command: crate::export::ExportCommand,
+    },
     /// Search indexed content.
     Search(crate::search::SearchCommand),
     /// Read model-derived proposals.
