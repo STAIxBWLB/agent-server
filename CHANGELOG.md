@@ -3,10 +3,10 @@
 ## 0.7.5
 
 - Upgrade order: back up the database, upgrade the server (SQLite schema 29, PostgreSQL schema 21), then the CLI. CLIs before 0.7.5 cannot follow paged export responses.
-- A paged export returns HTTP 409 `dataset_changed` when collection for the project commits while it runs; rerun it while collection is paused (#139).
+- A paged export returns HTTP 409 `dataset_changed` when collection changes the project's route evidence while it runs; rerun it, or run it while collection is paused (#139).
 - `asrv export adec-dataset` follows bounded pages and checks the full task history before labeling each route. JSONL order and fields stay the same. Back up the database, upgrade the server for the new indexes (SQLite schema 29, PostgreSQL schema 21), then upgrade the CLI (#131).
 - Preserve correctly rounded JSON numbers when collecting and storing ahub receipts and adec shadows. Upgrade the server first, then the CLI collector. Replays recognize existing hashes without rewriting stored rows or migrating the database (#129).
-- `asrv export adec-dataset` omits routes with missing task starts or any recorded loss ending after the task started in the same stream. Both the collector and server mark screened task rows as losses. Back up the database and upgrade the server first (SQLite schema 28, PostgreSQL schema 20), then upgrade the `asrv push --ahub` collector to report losses (#133).
+- `asrv export adec-dataset` omits routes with missing task starts or any recorded loss ending after the task started in the same stream. Both the collector and server mark screened task rows as losses. Upgrade the server first, then the `asrv push --ahub` collector so it reports losses (#133).
 
 ## 0.7.4
 
