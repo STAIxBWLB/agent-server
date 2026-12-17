@@ -378,12 +378,26 @@ fn offset_of(line: &str) -> u64 {
 /// Every legacy fixture row, the rotated page's token rows included, is persisted
 /// byte-for-byte under its own content hash and dedupes on replay.
 pub fn ahub_legacy_fixture_rows_persist_verbatim(factory: Factory, stored: AhubStored) {
-    let project = "local:0123456789abcdef";
     let lines: Vec<&str> = LEGACY_PAGES.iter().flat_map(|page| rows_of(page)).collect();
     assert_eq!(lines.len(), 8);
-    // The v0.58.0 and v0.62.0 pages share offset 0 and 176 of one epoch; each page
-    // gets its own store so no row is mistaken for a replay of another.
-    for page in LEGACY_PAGES {
+    check_pages(factory, stored, &LEGACY_PAGES);
+}
+
+pub fn ahub_receipt_rows_persist_verbatim(factory: Factory, stored: AhubStored) {
+    check_pages(
+        factory,
+        stored,
+        &[
+            include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-spec.jsonl"),
+            include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-skill.jsonl"),
+        ],
+    );
+}
+
+fn check_pages(factory: Factory, stored: AhubStored, pages: &[&str]) {
+    let project = "local:0123456789abcdef";
+    // Some pages share stream positions. Use a new store per fixture.
+    for page in pages {
         let data = TempDir::new().unwrap();
         let storage = factory(&data);
         let storage: &dyn StorageBackend = storage.as_ref();

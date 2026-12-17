@@ -3141,6 +3141,68 @@ exit $code
         Some(next(rotated).as_str())
     );
 
+    // v0.65.0: a page of maximum-size snapshots fits the request bound. A
+    // refused next page must resume at the first page's exact trailer cursor.
+    fs::write(fake.path().join("version"), "0.65.0\n").unwrap();
+    let mut row: Value = serde_json::from_str(
+        include_str!("fixtures/ahub-v0.65.0-skill.jsonl")
+            .lines()
+            .nth(2)
+            .unwrap(),
+    )
+    .unwrap();
+    let inventory: Vec<_> = (0..128).map(|i| format!("{i:064x}")).collect();
+    row["skillsAvailable"] = json!(inventory);
+    row["skillsRead"] = json!(
+        inventory
+            .iter()
+            .map(|id| json!({"id":id,"sha256":"a".repeat(64)}))
+            .collect::<Vec<_>>()
+    );
+    row["skillsAvailableCount"] = json!(128);
+    row["skillsReadCount"] = json!(128);
+    row["skillsReadRatio"] = json!(1);
+    let mut full = String::new();
+    for offset in 0..128 {
+        row["offset"] = json!(offset);
+        full.push_str(&row.to_string());
+        full.push('\n');
+    }
+    full.push_str(r#"{"type":"trailer","schema":"agent-hub.events-export/v1","exported":128,"nextCursor":"middle","complete":true}"#);
+    let start = next(rotated);
+    fs::remove_file(fake.path().join(format!("code-{start}"))).unwrap();
+    fs::write(fake.path().join(format!("export-{start}")), full).unwrap();
+    let tail = include_str!("fixtures/ahub-v0.65.0-spec.jsonl");
+    let bad = tail.replacen(
+        "\"specsRead\":[]",
+        "\"specsRead\":[\"identifying-detail\"]",
+        1,
+    );
+    fs::write(fake.path().join("export-middle"), bad).unwrap();
+    let refused = push();
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("invalid ahub events export"), "{message}");
+    assert!(!message.contains("identifying-detail"));
+    let first = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(first["rows"].as_array().unwrap().len(), 128);
+    assert_eq!(first["rows"][127], row);
+    assert!(serde_json::to_vec(&first).unwrap().len() < asrv_server::ingest::MAX_INGEST_BYTES);
+    assert_eq!(stored.lock().unwrap().as_deref(), Some("middle"));
+    assert!(received.try_recv().is_err());
+    fs::write(fake.path().join("export-middle"), tail).unwrap();
+    let resumed = push();
+    assert!(resumed.status.success(), "{:?}", resumed.stderr);
+    let last = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(last["cursor"]["expected"], "middle");
+    assert_eq!(last["rows"].as_array().unwrap().len(), 7);
+    assert_eq!(stored.lock().unwrap().as_deref(), Some(next(tail).as_str()));
+    assert!(
+        fs::read_to_string(fake.path().join("args"))
+            .unwrap()
+            .contains("--cursor middle --limit 128")
+    );
+
     // A refusal (person-only export asked from an agent session) fails the push.
     fs::write(fake.path().join("export-start"), "").unwrap();
     fs::write(fake.path().join("code-start"), "1").unwrap();
@@ -3164,6 +3226,73 @@ exit $code
         assert!(args == "--version" || args.starts_with("export --format jsonl --read-only"));
     }
     assert_eq!(fs::read_dir(project.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn ahub_v065_dry_run_screens_receipts_and_preserves_both_mixed_pages() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    let stub = dir.join("ahub");
+    fs::write(
+        &stub,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 0.65.0; else /bin/cat page; fi\n",
+    )
+    .unwrap();
+    fs::set_permissions(stub, fs::Permissions::from_mode(0o700)).unwrap();
+    let policy = dir.join("policy.json");
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_asrv"))
+            .env_clear()
+            .env("PATH", dir)
+            .env("ASRV_HOME", dir)
+            .args(["push", "--ahub"])
+            .arg(dir)
+            .args([
+                "--machine-id",
+                "fixture",
+                "--dry-run",
+                "--json",
+                "--policy-file",
+            ])
+            .arg(&policy)
+            .output()
+            .unwrap()
+    };
+    for (page, count, field) in [
+        (
+            include_str!("fixtures/ahub-v0.65.0-skill.jsonl"),
+            8,
+            "skillsRead",
+        ),
+        (
+            include_str!("fixtures/ahub-v0.65.0-spec.jsonl"),
+            7,
+            "specsRead",
+        ),
+    ] {
+        fs::write(dir.join("page"), page).unwrap();
+        fs::write(&policy, "{}").unwrap();
+        let output = run();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["candidates"], count);
+        assert_eq!(report["ahubCursorAdvanced"], false);
+        let read: Value = serde_json::from_str(page.lines().nth(3).unwrap()).unwrap();
+        let digest = read[field][0]["sha256"].as_str().unwrap();
+        fs::write(
+            &policy,
+            serde_json::json!({"piiPatterns":[digest]}).to_string(),
+        )
+        .unwrap();
+        let blocked = run();
+        assert!(!blocked.status.success());
+        let message = String::from_utf8_lossy(&blocked.stderr);
+        assert!(message.contains("receipt failed screening"), "{message}");
+        assert!(!message.contains(digest));
+        assert!(blocked.stdout.is_empty());
+    }
 }
 
 #[cfg(unix)]

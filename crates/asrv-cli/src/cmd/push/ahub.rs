@@ -19,7 +19,9 @@ use super::*;
 
 /// The first agent-hub release with the read-only events export (agent-hub#1959).
 pub(super) const AHUB_MIN: (u64, u64, u64) = (0, 58, 0);
-const PAGE: usize = MAX_INGEST_ITEMS;
+// A full skill snapshot (128 IDs and 128 read pairs) takes under 30 KiB.
+// Bound the upstream page so every upload fits with its own trailer cursor.
+const PAGE: usize = 128;
 const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
 /// Pages discovery reads past row-free lost ranges before giving up for this run.
 const MAX_DISCOVERY_PAGES: usize = 100;
@@ -167,7 +169,7 @@ fn parse_page(output: &Output) -> Result<Page, Failure> {
         rows.push(row);
     }
     let project = rows.first().map(|row| row.project_id.clone());
-    if rows.len() != trailer.exported
+    if rows.len() > PAGE || rows.len() != trailer.exported
         || !rows
             .iter()
             .all(|row| ahub_row_valid(row, project.as_deref().unwrap_or_default()))
@@ -257,17 +259,16 @@ pub(super) async fn push(
         let advance = (trailer.complete || trailer.permanent_gap())
             .then(|| trailer.next_cursor.clone())
             .flatten();
-        let rows: Vec<AhubRow> = page
-            .rows
-            .into_iter()
-            .filter(|row| match screen_ahub(row, policy) {
-                Ok(()) => true,
-                Err(dropped) => {
-                    counts.add_drop(dropped);
-                    false
+        let mut rows = Vec::new();
+        for row in page.rows {
+            match screen_ahub(&row, policy) {
+                Ok(()) => rows.push(row),
+                Err(_) if row.is_read_receipt() => {
+                    return Err(source_error("an ahub read receipt failed screening"));
                 }
-            })
-            .collect();
+                Err(dropped) => counts.add_drop(dropped),
+            }
+        }
         let bundle = AhubBundle {
             machine_id: machine.into(),
             project_id: project.clone(),
@@ -378,6 +379,28 @@ mod tests {
             serde_json::to_string(&page.rows[1]).unwrap(),
             V062_FIXTURE.lines().nth(1).unwrap()
         );
+    }
+
+    #[test]
+    fn ahub_v065_mixed_pages_keep_the_tagged_projection() {
+        // Synthetic exportEvents pages from agent-hub v0.65.0 (f6fa5996c02c).
+        for (fixture, count) in [
+            (
+                include_str!("../../../tests/fixtures/ahub-v0.65.0-spec.jsonl"),
+                7,
+            ),
+            (
+                include_str!("../../../tests/fixtures/ahub-v0.65.0-skill.jsonl"),
+                8,
+            ),
+        ] {
+            let page = parse_page(&output(fixture, 0)).unwrap_or_else(|e| panic!("{}", e.why));
+            assert!(page.trailer.complete);
+            assert_eq!(page.rows.len(), count);
+            for (row, line) in page.rows.iter().zip(fixture.lines()) {
+                assert_eq!(serde_json::to_string(row).unwrap(), line);
+            }
+        }
     }
 
     #[test]

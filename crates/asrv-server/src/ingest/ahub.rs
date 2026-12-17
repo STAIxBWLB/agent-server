@@ -6,7 +6,7 @@
 //! the exporting project, the event-log epoch and the content hash of its canonical
 //! form. The hub's own stores are only read through the export.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use asrv_index::{ScreenItem, ScreenOutcome, ScreenPolicy, screen_item};
 use asrv_storage::{AhubConflict, AhubCursorAdvance, AhubEvent, AhubIngest};
@@ -71,8 +71,118 @@ pub struct AhubRow {
     pub adec_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adec_applied: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    skills_available_count: Option<SkillCount>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    skills_read_count: Option<SkillCount>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    skills_read_ratio: Option<Option<serde_json::Number>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    skills_available: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    skills_read: Option<Vec<AhubRead>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    specs_covering_count: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    specs_read_count: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    specs_read_ratio: Option<Option<serde_json::Number>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    specs_read: Option<Vec<AhubRead>>,
     pub pii: bool,
     pub private: bool,
+}
+
+// Missing receipt fields stay absent on legacy rows. Only ratios may be explicitly
+// null, and their null is part of the tagged receipt and its canonical hash.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum SkillCount {
+    Known(u8),
+    Marker(String),
+}
+
+#[derive(Clone, Serialize)]
+struct AhubRead {
+    id: String,
+    sha256: String,
+}
+
+// A derived struct decoder would also accept a positional [id, sha256] array.
+// The producer emits only objects with these two named, unique fields.
+impl<'de> Deserialize<'de> for AhubRead {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct ReadObject;
+        impl<'de> serde::de::Visitor<'de> for ReadObject {
+            type Value = AhubRead;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a read object with id and sha256")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<AhubRead, M::Error> {
+                use serde::de::Error;
+                let (mut id, mut sha256) = (None, None);
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "id" if id.is_none() => id = Some(map.next_value()?),
+                        "sha256" if sha256.is_none() => sha256 = Some(map.next_value()?),
+                        _ => return Err(M::Error::custom("invalid read object")),
+                    }
+                }
+                Ok(AhubRead {
+                    id: id.ok_or_else(|| M::Error::missing_field("id"))?,
+                    sha256: sha256.ok_or_else(|| M::Error::missing_field("sha256"))?,
+                })
+            }
+        }
+        d.deserialize_map(ReadObject)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -157,6 +267,131 @@ pub fn ahub_row_valid(row: &AhubRow, project: &str) -> bool {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         })
         && (row.adec_applied.is_none() || row.adec_id.is_some())
+        && receipt_valid(row)
+}
+
+impl AhubRow {
+    pub fn is_read_receipt(&self) -> bool {
+        matches!(self.kind.as_str(), "skill_read" | "spec_read")
+    }
+}
+
+fn receipt_valid(row: &AhubRow) -> bool {
+    let skill = row.kind == "skill_read";
+    let spec = row.kind == "spec_read";
+    let has_skill = row.skills_available_count.is_some()
+        || row.skills_read_count.is_some()
+        || row.skills_read_ratio.is_some()
+        || row.skills_available.is_some()
+        || row.skills_read.is_some();
+    let has_spec = row.specs_covering_count.is_some()
+        || row.specs_read_count.is_some()
+        || row.specs_read_ratio.is_some()
+        || row.specs_read.is_some();
+    if skill != has_skill || spec != has_spec {
+        return false;
+    }
+    if !row.is_read_receipt() {
+        return true;
+    }
+    let hidden = row.pii || row.private;
+    if !matches!(row.task_id, Some(1..=9_007_199_254_740_991))
+        || row.usage.is_some()
+        || row.turn_id.as_deref().is_some_and(|turn| {
+            hidden
+                || turn.len() > 128
+                || !turn.starts_with(|c: char| c.is_ascii_alphanumeric())
+                || !turn
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".#_:-".contains(&b))
+        })
+    {
+        return false;
+    }
+    if skill {
+        (hidden || row.turn_id.is_some()) && skill_valid(row, hidden)
+    } else {
+        spec_valid(row, hidden)
+    }
+}
+
+fn reads_valid(reads: &[AhubRead], count: u8) -> bool {
+    let mut seen = HashSet::new();
+    reads.len() == usize::from(count)
+        && reads.iter().all(|read| {
+            super::valid_sha(&read.id) && super::valid_sha(&read.sha256) && seen.insert(&read.id)
+        })
+}
+
+fn ratio_matches(ratio: Option<&serde_json::Number>, numerator: u8, denominator: u8) -> bool {
+    if denominator == 0 {
+        return ratio.is_none();
+    }
+    // The collector and server may each round the producer's JSON decimal.
+    let expected = f64::from(numerator) / f64::from(denominator);
+    ratio
+        .and_then(serde_json::Number::as_f64)
+        .is_some_and(|value| {
+            (0.0..=1.0).contains(&value) && (value - expected).abs() <= f64::EPSILON * expected
+        })
+}
+
+fn skill_valid(row: &AhubRow, hidden: bool) -> bool {
+    let (Some(available), Some(read), Some(ratio)) = (
+        &row.skills_available_count,
+        &row.skills_read_count,
+        &row.skills_read_ratio,
+    ) else {
+        return false;
+    };
+    let counts_only =
+        row.skills_available.is_none() && row.skills_read.is_none() && ratio.is_none();
+    match (available, read) {
+        (SkillCount::Marker(a), SkillCount::Marker(r)) => {
+            a == "unobserved" && r == "unobserved" && counts_only
+        }
+        (SkillCount::Known(a), SkillCount::Known(r)) if *a <= 128 && r <= a => {
+            if hidden {
+                return counts_only;
+            }
+            let (Some(ids), Some(reads)) = (&row.skills_available, &row.skills_read) else {
+                return false;
+            };
+            let mut inventory = HashSet::new();
+            ids.len() == usize::from(*a)
+                && ids
+                    .iter()
+                    .all(|id| super::valid_sha(id) && inventory.insert(id))
+                && reads_valid(reads, *r)
+                && reads.iter().all(|read| inventory.contains(&read.id))
+                && ratio_matches(ratio.as_ref(), *r, *a)
+        }
+        _ => false,
+    }
+}
+
+fn spec_valid(row: &AhubRow, hidden: bool) -> bool {
+    let (Some(covering), Some(count), Some(ratio)) = (
+        row.specs_covering_count,
+        row.specs_read_count,
+        &row.specs_read_ratio,
+    ) else {
+        return false;
+    };
+    if covering > 64 || count > 64 {
+        return false;
+    }
+    if hidden {
+        return ratio.is_none() && row.specs_read.is_none();
+    }
+    // The projection omits covering IDs. Only the possible intersection sizes
+    // can be checked: a read outside the covering set does not raise the ratio.
+    (row.turn_id.is_some() || count == 0)
+        && row
+            .specs_read
+            .as_ref()
+            .is_some_and(|reads| reads_valid(reads, count))
+        && (0..=count.min(covering)).any(|n| ratio_matches(ratio.as_ref(), n, covering))
 }
 
 const TASK_EVENTS: &[&str] = &[
@@ -238,6 +473,15 @@ pub fn screen_ahub(row: &AhubRow, policy: &ScreenPolicy) -> Result<(), asrv_inde
     text.extend(row.provider.as_deref());
     text.extend(row.served_model.as_deref());
     text.extend(row.adec_id.as_deref());
+    for count in [&row.skills_available_count, &row.skills_read_count] {
+        if let Some(SkillCount::Marker(marker)) = count {
+            text.push(marker);
+        }
+    }
+    text.extend(row.skills_available.iter().flatten().map(String::as_str));
+    for read in row.skills_read.iter().chain(&row.specs_read).flatten() {
+        text.extend([read.id.as_str(), read.sha256.as_str()]);
+    }
     match screen_item(
         ScreenItem {
             text: &text,
@@ -288,17 +532,16 @@ pub(crate) async fn ingest_ahub(
     }
     let response = tokio::task::spawn_blocking(move || {
         let mut counts = IngestCounts::default();
-        let accepted: Vec<&AhubRow> = bundle
-            .rows
-            .iter()
-            .filter(|row| match screen_ahub(row, &policy) {
-                Ok(()) => true,
-                Err(dropped) => {
-                    counts.add_drop(dropped);
-                    false
+        let mut accepted = Vec::new();
+        for row in &bundle.rows {
+            match screen_ahub(row, &policy) {
+                Ok(()) => accepted.push(row),
+                Err(_) if row.is_read_receipt() => {
+                    return Err(asrv_index::IndexError::Invalid("invalid ahub receipt").into());
                 }
-            })
-            .collect();
+                Err(dropped) => counts.add_drop(dropped),
+            }
+        }
         let hashed: Vec<(String, String)> = accepted.iter().map(|row| content_hash(row)).collect();
         let events: Vec<AhubEvent<'_>> = accepted
             .iter()
@@ -395,6 +638,23 @@ mod tests {
         "e3b545f94f1bcf327e6423e3c5fb0cd8d02799535bab09365cbbc1b97067f112",
         "ef22d6482602f1035f2d2361a533560ca34189178354086b21c4b2b244c59080",
     ];
+
+    #[test]
+    fn ahub_receipt_ratios_survive_collector_and_server_decoding() {
+        for denominator in 1..=128_u8 {
+            for numerator in 0..=denominator {
+                let wire = (f64::from(numerator) / f64::from(denominator)).to_string();
+                let collector: serde_json::Number = serde_json::from_str(&wire).unwrap();
+                let server = serde_json::from_str(&collector.to_string()).unwrap();
+                for value in [collector, server] {
+                    assert!(
+                        ratio_matches(Some(&value), numerator, denominator),
+                        "{wire} -> {value}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn legacy_fixture_rows_keep_their_content_hashes() {
