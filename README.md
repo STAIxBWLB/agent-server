@@ -140,11 +140,13 @@ A task is counted in `excludedTaskCount` instead when its history or receipts ca
 
 ### Routing insights
 
-`GET /v1/insights/routing?projectId=PROJECT` reports, for one project and an owner token, what became of each routing choice. It counts the outcomes that `asrv export adec-dataset` writes (next section), grouped by policy, alias and effort. `unlabelledRoutes` counts the route IDs that the export leaves out. It makes no model calls.
+`GET /v1/insights/routing?projectId=PROJECT` reports, for one project and an owner token, what became of each routing choice. It counts the outcomes that `asrv export adec-dataset` writes (next section), grouped by policy, alias and effort. `unlabelledRoutes` counts the route IDs in collected hub route events that the export leaves out; a decision that no hub route event names is not counted. It makes no model calls.
 
 Tokens come from the `usage` rows of the turn each route selected. A turn without such a row, or one that several routes share, has unknown tokens. `sum` is `null` while any route in the group is unknown, `knownSum` adds up the others, and `unknownRoutes` says how many are missing. Token counts are as the hub recorded them, and providers differ in whether input tokens include cached ones. Spend is not recorded, so `spendUsd` is `null`.
 
-Outcomes come from one snapshot. Routes and usage that arrive during the request can already appear in the other figures. If the snapshot expires while it is being read, the server returns HTTP 409 (`dataset_changed`): repeat the request.
+One request reads for a few seconds at most, then hands over. A report that is ready comes back whole with HTTP 200. Otherwise the server returns HTTP 202 with only `projectId` and `nextCursor`: repeat the request with `&cursor=NEXT_CURSOR` until it returns 200. A cursor works once, expires after five minutes and is not interchangeable with an export cursor. The server keeps eight unfinished reports and drops the oldest. For an unknown cursor (HTTP 400, `invalid_insights_cursor`), start again without one.
+
+Outcomes come from one snapshot. Routes and usage that arrive before the last request can already appear in the other figures. If the snapshot expires first, the server returns HTTP 409 (`dataset_changed`): start again without a cursor.
 
 ### Route outcomes for agent-decide
 

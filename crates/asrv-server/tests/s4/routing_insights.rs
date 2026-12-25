@@ -2,6 +2,7 @@
 
 use super::adec_dataset_tests::{app_with_storage, hub_rows, ingest, outcome, request, shadow};
 use super::*;
+use crate::routing_insights::{RoutingCursors, advance};
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -33,9 +34,10 @@ fn tokens(sum: Option<u64>, known: u64, unknown: u64) -> Value {
 }
 
 fn decisions() -> Vec<Value> {
+    // One alias under two policies, and with and without an effort.
     let mut rows: Vec<_> = (1..=8).map(shadow).collect();
-    rows[1]["alias"] = "review/large".into();
     rows[1].as_object_mut().unwrap().remove("effort");
+    rows[2]["policyId"] = "review".into();
     rows.extend([outcome(3, "failed"), outcome(4, "retried")]);
     rows
 }
@@ -71,15 +73,20 @@ async fn check_groups(app: &Router, token: &str) {
     assert_eq!(
         result,
         json!({"projectId":PROJECT,"unlabelledRoutes":4,"groups":[
-            {"policyId":"coding","alias":"fast","effort":"low","routes":3,
-                "completedFirstPass":1,"completedAfterRework":0,"failed":1,"retried":1,
-                "inputTokens":tokens(None, 150, 2),"outputTokens":tokens(None, 15, 2),
-                "totalTokens":tokens(None, 165, 2),
-                "spendUsd":null,"spendStatus":"not_recorded"},
-            {"policyId":"coding","alias":"review/large","effort":null,"routes":1,
+            {"policyId":"coding","alias":"fast","effort":null,"routes":1,
                 "completedFirstPass":0,"completedAfterRework":1,"failed":0,"retried":0,
                 "inputTokens":tokens(Some(7), 7, 0),"outputTokens":tokens(Some(3), 3, 0),
                 "totalTokens":tokens(Some(10), 10, 0),
+                "spendUsd":null,"spendStatus":"not_recorded"},
+            {"policyId":"coding","alias":"fast","effort":"low","routes":2,
+                "completedFirstPass":1,"completedAfterRework":0,"failed":0,"retried":1,
+                "inputTokens":tokens(None, 150, 1),"outputTokens":tokens(None, 15, 1),
+                "totalTokens":tokens(None, 165, 1),
+                "spendUsd":null,"spendStatus":"not_recorded"},
+            {"policyId":"review","alias":"fast","effort":"low","routes":1,
+                "completedFirstPass":0,"completedAfterRework":0,"failed":1,"retried":0,
+                "inputTokens":tokens(None, 0, 1),"outputTokens":tokens(None, 0, 1),
+                "totalTokens":tokens(None, 0, 1),
                 "spendUsd":null,"spendStatus":"not_recorded"}]})
     );
     let dataset = request(app, token, DATASET, None, StatusCode::OK).await;
@@ -94,7 +101,12 @@ async fn check_groups(app: &Router, token: &str) {
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter(|row| row["outcomeLabel"] == label && row["alias"] == group["alias"])
+                .filter(|row| {
+                    row["outcomeLabel"] == label
+                        && ["policyId", "alias", "effort"]
+                            .iter()
+                            .all(|key| row[*key] == group[*key])
+                })
                 .count();
             assert_eq!(group[field], exported, "{label}");
         }
@@ -105,22 +117,103 @@ async fn check_groups(app: &Router, token: &str) {
     partial["usage"] = json!({"inputTokens":1});
     ingest(app, token, "ahub", "fixture", PROJECT, vec![partial]).await;
     let result = request(app, token, URL, None, StatusCode::OK).await;
-    let group = &result["groups"][1];
+    let group = &result["groups"][0];
     assert_eq!(group["inputTokens"], tokens(Some(8), 8, 0));
     assert_eq!(group["totalTokens"], tokens(None, 0, 1));
+}
+
+/// One request that has no time left after its first read.
+async fn slice(
+    storage: &Arc<dyn asrv_storage::StorageBackend>,
+    cursors: &RoutingCursors,
+    project: &str,
+    cursor: Option<String>,
+) -> (StatusCode, Value) {
+    let (storage, cursors) = (Arc::clone(storage), cursors.clone());
+    let project = project.to_owned();
+    let response = tokio::task::spawn_blocking(move || {
+        let policy = asrv_index::ScreenPolicy::default();
+        let cursor = cursor.as_deref();
+        advance(
+            storage.as_ref(),
+            project,
+            &policy,
+            &cursors,
+            cursor,
+            Duration::ZERO,
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// Runs after `check_groups` over the same rows.
+async fn check_slices(app: &Router, token: &str, storage: &Arc<dyn asrv_storage::StorageBackend>) {
+    let cursors = RoutingCursors::default();
+    let start = async || {
+        let (status, body) = slice(storage, &cursors, PROJECT, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        body["nextCursor"].as_str().unwrap().to_owned()
+    };
+    let expected = request(app, token, URL, None, StatusCode::OK).await;
+    let mut next = start().await;
+    let mut requests = 1;
+    let report = loop {
+        let (status, body) = slice(storage, &cursors, PROJECT, Some(next)).await;
+        requests += 1;
+        assert!(requests < 100, "the report did not finish");
+        if status == StatusCode::OK {
+            break body;
+        }
+        assert_eq!(status, StatusCode::ACCEPTED);
+        next = body["nextCursor"].as_str().unwrap().to_owned();
+        assert_eq!(body, json!({"projectId":PROJECT,"nextCursor":next}));
+    };
+    assert!(requests > 2);
+    assert_eq!(report, expected);
+
+    // A cursor continues only its own report.
+    let (status, body) = slice(storage, &cursors, "example/other", Some(start().await)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_insights_cursor");
+    let page = format!("{DATASET}&limit=1");
+    let page = request(app, token, &page, None, StatusCode::OK).await;
+    let url = format!("{URL}&cursor={}", page["nextCursor"].as_str().unwrap());
+    let refused = request(app, token, &url, None, StatusCode::BAD_REQUEST).await;
+    assert_eq!(refused["error"], "invalid_insights_cursor");
+
+    // Compaction keeps 128 prior labels, so one more drops the pinned revision.
+    let pinned = start().await;
+    for i in 0..129 {
+        let mut row = outcome(2, ["failed", "retried"][i % 2]);
+        row["at"] = json!(format!("2026-12-15T10:10:00.{i:03}Z"));
+        ingest(app, token, "adec", "fixture", PROJECT, vec![row]).await;
+    }
+    let (status, body) = slice(storage, &cursors, PROJECT, Some(pinned)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "dataset_changed");
+    assert!(body.get("groups").is_none());
 }
 
 #[tokio::test]
 async fn routing_insights_match_the_dataset_and_count_tokens_once() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
-    let (app, token, _) = app_with_storage(dir.path(), storage);
+    let storage: Arc<dyn asrv_storage::StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    let (app, token, _) = app_with_storage(dir.path(), Arc::clone(&storage));
     let empty = request(&app, &token, URL, None, StatusCode::OK).await;
     assert_eq!(
         empty,
         json!({"projectId":PROJECT,"unlabelledRoutes":0,"groups":[]})
     );
     check_groups(&app, &token).await;
+    check_slices(&app, &token, &storage).await;
 }
 
 #[cfg(feature = "postgres")]
@@ -134,8 +227,13 @@ fn routing_insights_match_on_postgres() {
         .enable_all()
         .build()
         .unwrap();
-    let (_dir, app, token) = super::adec_dataset_tests::postgres_app(&url);
-    runtime.block_on(check_groups(&app, &token));
+    let dir = tempfile::tempdir().unwrap();
+    let storage = super::adec_dataset_tests::postgres_storage(&url);
+    let (app, token, _) = app_with_storage(dir.path(), Arc::clone(&storage));
+    runtime.block_on(async {
+        check_groups(&app, &token).await;
+        check_slices(&app, &token, &storage).await;
+    });
 }
 
 #[tokio::test]

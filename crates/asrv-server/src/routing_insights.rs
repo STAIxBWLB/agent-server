@@ -5,25 +5,45 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use asrv_index::ScreenPolicy;
 use asrv_storage::StorageBackend;
 use axum::{
-    Extension,
+    Extension, Json,
     extract::{Query, State, rejection::QueryRejection},
-    response::Response,
+    http::StatusCode,
+    response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::{
-    adec_dataset::{Label, all_outcomes, parse_event},
+    adec_dataset::{Cursors, Label, MAX_PAGE, PAGE_TIME, RouteOutcome, Scan, parse_event},
     auth::Authenticated,
     digest::Counter,
     http::AppState,
     ingest::screen_ahub,
-    spec_insights::{ProjectQuery, respond},
+    spec_insights::{refusal, respond},
 };
+
+/// The outcomes read so far. ponytail: they stay in memory between requests, so
+/// few reports may be pending. Keep counts per turn instead if that grows.
+#[derive(Default)]
+pub(crate) struct Pending {
+    scan: Scan,
+    outcomes: Vec<RouteOutcome>,
+}
+
+pub(crate) type RoutingCursors = Cursors<Pending, 8>;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RoutingQuery {
+    project_id: String,
+    cursor: Option<String>,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,10 +104,8 @@ fn build(
     storage: &dyn StorageBackend,
     project: String,
     policy: &ScreenPolicy,
-) -> asrv_storage::Result<Option<RoutingInsights>> {
-    let Some(outcomes) = all_outcomes(storage, &project, policy)? else {
-        return Ok(None);
-    };
+    outcomes: &[RouteOutcome],
+) -> asrv_storage::Result<RoutingInsights> {
     let mut turn_of = HashMap::<String, Option<_>>::new();
     let mut routes_in = HashMap::<_, u64>::new();
     let mut usage = HashMap::<_, [Counter; 3]>::new();
@@ -126,7 +144,7 @@ fn build(
         .filter(|id| !labelled.contains(id.as_str()))
         .count() as u64;
     let mut groups = BTreeMap::<_, Tally>::new();
-    for outcome in &outcomes {
+    for outcome in outcomes {
         // The usage of a turn that several routes share belongs to none of them.
         let used = turn_of
             .get(outcome.id())
@@ -162,17 +180,82 @@ fn build(
             }
         })
         .collect();
-    Ok(Some(RoutingInsights {
+    Ok(RoutingInsights {
         project_id: project,
         unlabelled_routes,
         groups,
-    }))
+    })
+}
+
+/// The report if its outcomes can be read within `budget`, or a cursor for the
+/// next request. An HTTP connection can end before a long scan does.
+pub(crate) fn advance(
+    storage: &dyn StorageBackend,
+    project: String,
+    policy: &ScreenPolicy,
+    cursors: &RoutingCursors,
+    cursor: Option<&str>,
+    budget: Duration,
+) -> asrv_storage::Result<Response> {
+    let deadline = Instant::now() + budget;
+    let mut pending = match cursor {
+        None => Pending::default(),
+        Some(token) => {
+            let Some(pending) = cursors.take(token, &project, policy) else {
+                return Ok(refusal(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_insights_cursor",
+                    "The report cursor is invalid, expired or no longer matches the project or policy.",
+                    "Repeat the request without a cursor.",
+                ));
+            };
+            pending
+        }
+    };
+    loop {
+        let Some((rows, done)) = pending
+            .scan
+            .pinned_page(storage, &project, policy, MAX_PAGE, deadline)?
+        else {
+            return Ok(refusal(
+                StatusCode::CONFLICT,
+                "dataset_changed",
+                "The route evidence for this snapshot is no longer available.",
+                "Repeat the request without a cursor to use a new snapshot.",
+            ));
+        };
+        pending.outcomes.extend(rows);
+        if done {
+            let report = build(storage, project, policy, &pending.outcomes)?;
+            return Ok(Json(report).into_response());
+        }
+        if Instant::now() >= deadline {
+            let next = cursors
+                .save(project.clone(), policy, pending)
+                .ok_or("report cursor unavailable")?;
+            let body = json!({"projectId":project,"nextCursor":next});
+            return Ok((StatusCode::ACCEPTED, Json(body)).into_response());
+        }
+    }
 }
 
 pub(crate) async fn routing(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Authenticated>,
-    query: Result<Query<ProjectQuery>, QueryRejection>,
+    Extension(cursors): Extension<RoutingCursors>,
+    query: Result<Query<RoutingQuery>, QueryRejection>,
 ) -> Response {
-    respond(state, identity, query, build).await
+    let (project, cursor) = query.ok().map(|Query(q)| (q.project_id, q.cursor)).unzip();
+    respond(state, identity, project, move |storage, project, policy| {
+        let cursor = cursor.flatten();
+        advance(
+            storage,
+            project,
+            policy,
+            &cursors,
+            cursor.as_deref(),
+            PAGE_TIME,
+        )
+    })
+    .await
 }

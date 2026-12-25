@@ -28,7 +28,7 @@ use crate::{
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct ProjectQuery {
+pub(crate) struct SpecsQuery {
     project_id: String,
 }
 
@@ -159,7 +159,7 @@ fn build(
     storage: &dyn StorageBackend,
     project: String,
     policy: &ScreenPolicy,
-) -> asrv_storage::Result<Option<SpecInsights>> {
+) -> asrv_storage::Result<SpecInsights> {
     // Read the rows first: a loss committed in between can only exclude more.
     let rows = storage.ahub_kind_rows(&project, &["task", "skill_read", "spec_read"])?;
     let mut loss_ends = HashMap::<_, u64>::new();
@@ -196,29 +196,32 @@ fn build(
     for ((stream, _), evidence) in tasks {
         settle(&stream, evidence);
     }
-    Ok(Some(SpecInsights {
+    Ok(SpecInsights {
         project_id: project,
         review_findings_status: "not_joined",
         specs: specs.finish(),
         skills: skills.finish(),
-    }))
+    })
 }
 
-/// Answer one owner request about one screened project. A builder returns `None`
-/// when the evidence it pinned expired while it was reading.
-pub(crate) async fn respond<T: Serialize + Send + 'static>(
+pub(crate) fn refusal(status: StatusCode, error: &str, cause: &str, next: &str) -> Response {
+    (
+        status,
+        Json(json!({"error":error,"cause":cause,"nextStep":next})),
+    )
+        .into_response()
+}
+
+/// Answer one owner request about one screened project. `project` is `None` when
+/// the query was malformed.
+pub(crate) async fn respond(
     state: Arc<AppState>,
     identity: Authenticated,
-    query: Result<Query<ProjectQuery>, QueryRejection>,
-    build: fn(&dyn StorageBackend, String, &ScreenPolicy) -> asrv_storage::Result<Option<T>>,
+    project: Option<String>,
+    build: impl FnOnce(&dyn StorageBackend, String, &ScreenPolicy) -> asrv_storage::Result<Response>
+    + Send
+    + 'static,
 ) -> Response {
-    let refusal = |status: StatusCode, error: &str, cause: &str, next: &str| {
-        (
-            status,
-            Json(json!({"error":error,"cause":cause,"nextStep":next})),
-        )
-            .into_response()
-    };
     if identity != Authenticated::Owner {
         return refusal(
             StatusCode::FORBIDDEN,
@@ -228,28 +231,18 @@ pub(crate) async fn respond<T: Serialize + Send + 'static>(
         );
     }
     let policy = Arc::clone(&state.screen_policy).read_owned().await;
-    let Some(Query(query)) = query
-        .ok()
-        .filter(|q| valid_project_id(&q.project_id) && screen_identifier(&q.project_id, &policy))
+    let Some(project) = project.filter(|id| valid_project_id(id) && screen_identifier(id, &policy))
     else {
         return refusal(
             StatusCode::BAD_REQUEST,
             "invalid_insights_query",
             "The report requires one screened project.",
-            "Supply a single projectId and no other parameter.",
+            "Supply a single projectId and no unknown parameter.",
         );
     };
     let storage = Arc::clone(&state.storage);
-    match tokio::task::spawn_blocking(move || build(storage.as_ref(), query.project_id, &policy))
-        .await
-    {
-        Ok(Ok(Some(report))) => Json(report).into_response(),
-        Ok(Ok(None)) => refusal(
-            StatusCode::CONFLICT,
-            "dataset_changed",
-            "The route evidence for this snapshot is no longer available.",
-            "Repeat the request to use a new snapshot.",
-        ),
+    match tokio::task::spawn_blocking(move || build(storage.as_ref(), project, &policy)).await {
+        Ok(Ok(response)) => response,
         _ => refusal(
             StatusCode::SERVICE_UNAVAILABLE,
             "insights_unavailable",
@@ -262,7 +255,11 @@ pub(crate) async fn respond<T: Serialize + Send + 'static>(
 pub(crate) async fn specs(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Authenticated>,
-    query: Result<Query<ProjectQuery>, QueryRejection>,
+    query: Result<Query<SpecsQuery>, QueryRejection>,
 ) -> Response {
-    respond(state, identity, query, build).await
+    let project = query.ok().map(|Query(q)| q.project_id);
+    respond(state, identity, project, |storage, project, policy| {
+        Ok(Json(build(storage, project, policy)?).into_response())
+    })
+    .await
 }

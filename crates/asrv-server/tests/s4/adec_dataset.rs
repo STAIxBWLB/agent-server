@@ -205,7 +205,7 @@ async fn adec_dataset_withholds_only_routes_crossing_a_loss_in_the_same_stream()
 }
 
 #[cfg(feature = "postgres")]
-fn postgres_storage(url: &str) -> Arc<dyn asrv_storage::StorageBackend> {
+pub(super) fn postgres_storage(url: &str) -> Arc<dyn asrv_storage::StorageBackend> {
     let schema = format!(
         "asrv_test_{}",
         hex::encode(getrandom::u64().unwrap().to_le_bytes())
@@ -214,7 +214,7 @@ fn postgres_storage(url: &str) -> Arc<dyn asrv_storage::StorageBackend> {
 }
 
 #[cfg(feature = "postgres")]
-pub(super) fn postgres_app(url: &str) -> (tempfile::TempDir, Router, String) {
+fn postgres_app(url: &str) -> (tempfile::TempDir, Router, String) {
     let dir = tempfile::tempdir().unwrap();
     let (app, token, _) = app_with_storage(dir.path(), postgres_storage(url));
     (dir, app, token)

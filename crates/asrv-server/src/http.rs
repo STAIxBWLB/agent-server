@@ -623,12 +623,15 @@ fn router(state: AppState) -> Router {
         .route("/v1/insights/specs", get(crate::spec_insights::specs))
         .route(
             "/v1/insights/routing",
-            get(crate::routing_insights::routing),
+            get(crate::routing_insights::routing).layer(axum::Extension(
+                crate::routing_insights::RoutingCursors::default(),
+            )),
         )
         .route(
             "/v1/export/adec-dataset",
-            get(crate::adec_dataset::adec_dataset)
-                .layer(axum::Extension(crate::adec_dataset::Cursors::default())),
+            get(crate::adec_dataset::adec_dataset).layer(axum::Extension(
+                crate::adec_dataset::ExportCursors::default(),
+            )),
         )
         .route(
             "/v1/vmem/{vault}/enrichment-delta",
