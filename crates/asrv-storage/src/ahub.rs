@@ -136,6 +136,7 @@ const REPLAY_FIELDS: &[&str] = &[
     "servedModel",
     "adecId",
     "adecApplied",
+    "specsCovering",
 ];
 
 // Replay is strictly additive. Store a first-appearance revision for each
@@ -180,7 +181,7 @@ impl AhubDigestRow {
     }
 }
 
-/// Classify a hash-mismatched replay across the v0.62.0 export enrichment.
+/// Classify a hash-mismatched replay across the export enrichments in `REPLAY_FIELDS`.
 ///
 /// The event identity and all existing fields must be unchanged. Optional fields may
 /// only grow in one direction; an incoming strict superset enriches the stored row,

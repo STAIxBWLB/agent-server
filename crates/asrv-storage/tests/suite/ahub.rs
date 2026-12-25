@@ -524,6 +524,9 @@ const LEGACY_PAGES: [&str; 3] = [
     include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.62.0-page.jsonl"),
 ];
 const ADEC_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-adec-route-page.jsonl");
+const SPEC_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-spec.jsonl");
+const COVERING_PAGE: &str =
+    include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.66.0-spec.jsonl");
 const ONE_OF_ELEVEN: &str =
     include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-one-of-eleven.jsonl");
 
@@ -598,7 +601,8 @@ pub fn ahub_receipt_rows_persist_verbatim(factory: Factory, stored: AhubStored) 
         factory,
         stored,
         &[
-            include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-spec.jsonl"),
+            SPEC_PAGE,
+            COVERING_PAGE,
             include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-skill.jsonl"),
             ONE_OF_ELEVEN,
         ],
@@ -626,6 +630,30 @@ pub fn ahub_legacy_hash_replay_preserves_the_receipt(factory: Factory, stored: A
         stored(&data, "local:0123456789abcdef", offset_of(current)),
         Some((sha(&old), old))
     );
+}
+
+/// The v0.66.0 page repeats the v0.65.0 stream positions with `specsCovering` added.
+pub fn ahub_specs_covering_replays_persist_the_fuller_row(factory: Factory, stored: AhubStored) {
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    let storage: &dyn StorageBackend = storage.as_ref();
+    let row = |line: &str| Some((sha(line), line.to_owned()));
+    for (old, new) in rows_of(SPEC_PAGE).into_iter().zip(rows_of(COVERING_PAGE)) {
+        let at = || stored(&data, "local:0123456789abcdef", offset_of(new));
+        assert_eq!(ingest_line(storage, old, 1).unwrap().uploaded, 1);
+        assert_eq!(at(), row(old));
+        for line in [new, old, new] {
+            assert_eq!(ingest_line(storage, line, 2).unwrap().deduped, 1);
+            assert_eq!(at(), row(new));
+        }
+        let mut changed: serde_json::Value = serde_json::from_str(new).unwrap();
+        if let Some(id) = changed.pointer_mut("/specsCovering/0") {
+            *id = "a".repeat(64).into();
+            let error = ingest_line(storage, &changed.to_string(), 3).err().unwrap();
+            assert_eq!(conflict(error), AhubConflict::Row);
+            assert_eq!(at(), row(new));
+        }
+    }
 }
 
 fn check_pages(factory: Factory, stored: AhubStored, pages: &[&str]) {

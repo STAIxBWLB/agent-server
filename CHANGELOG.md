@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `asrv push --ahub` accepts the `specsCovering` field that agent-hub v0.66.0 added to `spec_read` rows. Asrv 0.7.5 and earlier reject those pages, so collection stops at the stored cursor until both the server and the CLI are upgraded, server first. The next push resumes from that cursor. A replay can add the field to a stored row (#145).
 - `asrv export adec-dataset` keeps the first page's snapshot while collection continues. If a shadow exhausts its 128 previous labels and the snapshot expires, restart the export. Back up storage and upgrade the server first (SQLite schema 30, PostgreSQL schema 22), then the CLI. Existing rows remain available without recollection (#139).
 
 ## 0.7.5
