@@ -34,11 +34,16 @@ fn tokens(sum: Option<u64>, known: u64, unknown: u64) -> Value {
 }
 
 fn decisions() -> Vec<Value> {
-    // One alias under two policies, and with and without an effort.
+    // One alias under two policies, with and without an effort, and a second alias.
     let mut rows: Vec<_> = (1..=8).map(shadow).collect();
     rows[1].as_object_mut().unwrap().remove("effort");
     rows[2]["policyId"] = "review".into();
-    rows.extend([outcome(3, "failed"), outcome(4, "retried")]);
+    rows[7]["alias"] = "strong".into();
+    rows.extend([
+        outcome(3, "failed"),
+        outcome(4, "retried"),
+        outcome(8, "failed"),
+    ]);
     rows
 }
 
@@ -54,6 +59,7 @@ async fn check_groups(app: &Router, token: &str) {
         usage(9003, "t2", [7, 3]),
         // Turn 3 has no usage. Another route shares turn 4.
         usage(9004, "t4", [1000, 1000]),
+        usage(9008, "t8", [20, 2]),
         hub(9005, "route", "t4"),
     ]);
     ingest(app, token, "ahub", "fixture", PROJECT, rows).await;
@@ -72,7 +78,7 @@ async fn check_groups(app: &Router, token: &str) {
     let result = request(app, token, URL, None, StatusCode::OK).await;
     assert_eq!(
         result,
-        json!({"projectId":PROJECT,"unlabelledRoutes":4,"groups":[
+        json!({"projectId":PROJECT,"unlabelledRoutes":3,"groups":[
             {"policyId":"coding","alias":"fast","effort":null,"routes":1,
                 "completedFirstPass":0,"completedAfterRework":1,"failed":0,"retried":0,
                 "inputTokens":tokens(Some(7), 7, 0),"outputTokens":tokens(Some(3), 3, 0),
@@ -82,6 +88,11 @@ async fn check_groups(app: &Router, token: &str) {
                 "completedFirstPass":1,"completedAfterRework":0,"failed":0,"retried":1,
                 "inputTokens":tokens(None, 150, 1),"outputTokens":tokens(None, 15, 1),
                 "totalTokens":tokens(None, 165, 1),
+                "spendUsd":null,"spendStatus":"not_recorded"},
+            {"policyId":"coding","alias":"strong","effort":"low","routes":1,
+                "completedFirstPass":0,"completedAfterRework":0,"failed":1,"retried":0,
+                "inputTokens":tokens(Some(20), 20, 0),"outputTokens":tokens(Some(2), 2, 0),
+                "totalTokens":tokens(Some(22), 22, 0),
                 "spendUsd":null,"spendStatus":"not_recorded"},
             {"policyId":"review","alias":"fast","effort":"low","routes":1,
                 "completedFirstPass":0,"completedAfterRework":0,"failed":1,"retried":0,

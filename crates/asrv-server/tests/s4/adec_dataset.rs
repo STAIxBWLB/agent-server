@@ -214,7 +214,7 @@ pub(super) fn postgres_storage(url: &str) -> Arc<dyn asrv_storage::StorageBacken
 }
 
 #[cfg(feature = "postgres")]
-fn postgres_app(url: &str) -> (tempfile::TempDir, Router, String) {
+pub(super) fn postgres_app(url: &str) -> (tempfile::TempDir, Router, String) {
     let dir = tempfile::tempdir().unwrap();
     let (app, token, _) = app_with_storage(dir.path(), postgres_storage(url));
     (dir, app, token)

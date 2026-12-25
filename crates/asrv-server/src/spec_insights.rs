@@ -247,7 +247,7 @@ pub(crate) async fn respond(
             StatusCode::SERVICE_UNAVAILABLE,
             "insights_unavailable",
             "Could not read the stored rows.",
-            "Check server storage health and retry.",
+            "Check server storage health, then start the report again.",
         ),
     }
 }
