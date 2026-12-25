@@ -115,15 +115,20 @@ async fn check_outcomes(app: &Router, token: &str) {
         event(540, 5, "reopened", "in_progress"),
         event(550, 5, "done", "in_review"),
         event(560, 5, "approved", "approved"),
+        // 6: sent back and not approved since, so it has no result yet.
+        event(600, 6, "proposed", "proposed"),
+        spec(610, 6, &[7], &[]),
+        event(620, 6, "done", "in_review"),
+        event(630, 6, "changes_requested", "changes_requested"),
     ];
     ingest(app, token, "ahub", "fixture", PROJECT, rows).await;
     let expected = json!({
         "projectId":PROJECT, "reviewFindingsStatus":"not_joined",
-        "specs":{"measuredTaskCount":5,"excludedTaskCount":0,"withoutReceiptTaskCount":1,
+        "specs":{"measuredTaskCount":6,"excludedTaskCount":0,"withoutReceiptTaskCount":1,
             "items":[item(1, 2, 2, 1, 1), item(2, 1, 0, 1, 0), item(3, 1, 0, 1, 0),
                 item(4, 1, 0, 1, 1), item(5, 1, 0, 0, 0),
-                item(6, 1, 0, 1, 1)]},
-        "skills":{"measuredTaskCount":1,"excludedTaskCount":0,"withoutReceiptTaskCount":5,
+                item(6, 1, 0, 1, 1), item(7, 1, 0, 0, 0)]},
+        "skills":{"measuredTaskCount":1,"excludedTaskCount":0,"withoutReceiptTaskCount":6,
             "items":[item(8, 1, 1, 0, 0), item(9, 1, 0, 1, 0)]},
     });
     assert_eq!(

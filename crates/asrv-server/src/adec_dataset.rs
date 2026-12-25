@@ -148,14 +148,13 @@ impl Task {
             .filter(|start| !self.incomplete && last_loss_end <= *start)
     }
 
-    /// Where the result after `offset` stands, and whether it was a rework. Any
-    /// rework outranks an approval, even one that came before it.
+    /// Where the result after `offset` stands, and whether it was a rework. There
+    /// is none until an approval stands, or open tasks could only add failures.
+    /// Any rework then outranks an approval, even one that came before it.
     pub(crate) fn result_after(&self, offset: u64) -> Option<(u64, bool)> {
+        let approval = self.approval_offset.filter(|at| *at > offset)?;
         let rework = self.reworks.iter().find(|at| **at > offset);
-        rework.map(|at| (*at, true)).or(self
-            .approval_offset
-            .filter(|at| *at > offset)
-            .map(|at| (at, false)))
+        Some(rework.map_or((approval, false), |at| (*at, true)))
     }
 
     fn label(&self, route_offset: u64, outcome: Option<&str>, last_loss_end: u64) -> Option<Label> {
