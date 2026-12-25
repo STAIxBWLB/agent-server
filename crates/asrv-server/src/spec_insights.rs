@@ -204,48 +204,62 @@ fn build(
     })
 }
 
-pub(crate) async fn specs(
-    State(state): State<Arc<AppState>>,
-    Extension(identity): Extension<Authenticated>,
-    query: Result<Query<SpecsQuery>, QueryRejection>,
+pub(crate) fn refusal(status: StatusCode, error: &str, cause: &str, next: &str) -> Response {
+    (
+        status,
+        Json(json!({"error":error,"cause":cause,"nextStep":next})),
+    )
+        .into_response()
+}
+
+/// Answer one owner request about one screened project. `project` is `None` when
+/// the query was malformed.
+pub(crate) async fn respond(
+    state: Arc<AppState>,
+    identity: Authenticated,
+    project: Option<String>,
+    build: impl FnOnce(&dyn StorageBackend, String, &ScreenPolicy) -> asrv_storage::Result<Response>
+    + Send
+    + 'static,
 ) -> Response {
-    let refusal = |status: StatusCode, error: &str, cause: &str, next: &str| {
-        (
-            status,
-            Json(json!({"error":error,"cause":cause,"nextStep":next})),
-        )
-            .into_response()
-    };
     if identity != Authenticated::Owner {
         return refusal(
             StatusCode::FORBIDDEN,
             "owner_required",
-            "Spec and skill insights require owner access.",
+            "Insights require owner access.",
             "Use an owner bearer token.",
         );
     }
     let policy = Arc::clone(&state.screen_policy).read_owned().await;
-    let Some(Query(query)) = query
-        .ok()
-        .filter(|q| valid_project_id(&q.project_id) && screen_identifier(&q.project_id, &policy))
+    let Some(project) = project.filter(|id| valid_project_id(id) && screen_identifier(id, &policy))
     else {
         return refusal(
             StatusCode::BAD_REQUEST,
             "invalid_insights_query",
             "The report requires one screened project.",
-            "Supply a single projectId and no other parameter.",
+            "Supply a single projectId and no unknown parameter.",
         );
     };
     let storage = Arc::clone(&state.storage);
-    match tokio::task::spawn_blocking(move || build(storage.as_ref(), query.project_id, &policy))
-        .await
-    {
-        Ok(Ok(report)) => Json(report).into_response(),
+    match tokio::task::spawn_blocking(move || build(storage.as_ref(), project, &policy)).await {
+        Ok(Ok(response)) => response,
         _ => refusal(
             StatusCode::SERVICE_UNAVAILABLE,
             "insights_unavailable",
-            "Could not read the stored hub rows.",
-            "Check server storage health and retry.",
+            "Could not read the stored rows.",
+            "Check server storage health, then start the report again.",
         ),
     }
+}
+
+pub(crate) async fn specs(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Authenticated>,
+    query: Result<Query<SpecsQuery>, QueryRejection>,
+) -> Response {
+    let project = query.ok().map(|Query(q)| q.project_id);
+    respond(state, identity, project, |storage, project, policy| {
+        Ok(Json(build(storage, project, policy)?).into_response())
+    })
+    .await
 }

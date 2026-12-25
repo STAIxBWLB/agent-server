@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `GET /v1/insights/specs?projectId=PROJECT` reports, per spec and skill ID, how often tasks read what they were given and how often an unread one was followed by rework. It is owner-only, covers one project, makes no model calls and counts tasks it cannot measure separately. It needs the `specsCovering` rows of agent-hub v0.66.0 or later (#5).
+- `GET /v1/insights/routing?projectId=PROJECT` counts the outcomes of `asrv export adec-dataset` per policy, alias and effort, with the tokens of each route's turn. Routes with unknown tokens and route IDs without an outcome are counted separately. A report that needs more than one request continues with `cursor`. It is owner-only and makes no model calls (#5).
 
 ## 0.7.6
 

@@ -13,6 +13,7 @@ mod lineage;
 mod log;
 pub mod mcp;
 mod proposals_routes;
+mod routing_insights;
 mod search;
 mod skill_candidate_routes;
 mod spec_insights;

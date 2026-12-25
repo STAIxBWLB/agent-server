@@ -138,6 +138,16 @@ Use `asrv digest [--window 7d]` with an owner bearer key to summarize each confi
 
 A task is counted in `excludedTaskCount` instead when its history or receipts cannot be measured: no collected `proposed` or `backlogged` event, a recorded loss that ends after its start, private or PII rows, an unobserved skill inventory, or receipts without covering IDs. `withoutReceiptTaskCount` counts complete tasks that have no receipt of that kind. Review ledger findings have no task ID, so they are not joined (`reviewFindingsStatus: "not_joined"`).
 
+### Routing insights
+
+`GET /v1/insights/routing?projectId=PROJECT` reports, for one project and an owner token, what became of each routing choice. It counts the outcomes that `asrv export adec-dataset` writes (next section), grouped by policy, alias and effort. `unlabelledRoutes` counts the route IDs in collected hub route events that the export leaves out; a decision that no hub route event names is not counted. It makes no model calls.
+
+Tokens come from the `usage` rows of the turn each route selected. A turn without such a row, or one that several routes share, has unknown tokens. `sum` is `null` while any route in the group is unknown, `knownSum` adds up the others, and `unknownRoutes` says how many are missing. Token counts are as the hub recorded them, and providers differ in whether input tokens include cached ones. Spend is not recorded, so `spendUsd` is `null`.
+
+One request reads outcomes for a few seconds at most, then hands over. A report that is ready comes back whole with HTTP 200. Otherwise the server returns HTTP 202 with only `projectId` and `nextCursor`: repeat the request with `&cursor=NEXT_CURSOR` until it returns 200. The server closes the connection after a 202, so the next request opens a new one. A cursor works once, expires after five minutes and is not interchangeable with an export cursor. The server keeps eight unfinished reports and drops the oldest. For an unknown cursor (HTTP 400, `invalid_insights_cursor`), start again without one.
+
+Outcomes come from one snapshot. Routes and usage that arrive before the last request can already appear in the other figures. If the snapshot expires first, the server returns HTTP 409 (`dataset_changed`): start again without a cursor. The last request reads all route and usage rows of the project at once, so for a very large project on a slow database link it can still outlast its connection.
+
 ### Route outcomes for agent-decide
 
 Use an owner token and the project ID shared by the hub and decision collectors. The command writes one JSON object per line to stdout. When the export succeeds, an empty file means no route both had enough evidence and passed the server's screening policy. A failed export, such as an older server or a rejected token, exits nonzero and can leave the file empty, so run the evaluation only after a successful export.

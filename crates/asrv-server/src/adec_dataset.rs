@@ -28,9 +28,9 @@ use crate::{
 
 const SCHEMA: &str = "agent-decide.route-outcome-set/v1";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Label {
+pub(crate) enum Label {
     CompletedFirstPass,
     CompletedAfterRework,
     Failed,
@@ -43,12 +43,12 @@ enum Label {
 pub struct RouteOutcome {
     schema: String,
     id: String,
-    policy_id: String,
-    alias: String,
+    pub(crate) policy_id: String,
+    pub(crate) alias: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<String>,
+    pub(crate) effort: Option<String>,
     margin: serde_json::Number,
-    outcome_label: Label,
+    pub(crate) outcome_label: Label,
     pii: bool,
 }
 
@@ -197,11 +197,10 @@ fn project_route(id: String, shadow: AdecShadow, label: Label) -> Option<RouteOu
 // Candidate and history limits apply even when every row is filtered out.
 // A validated RouteOutcome has at most 162 ASCII token bytes plus fixed
 // JSON fields and a bounded JSON number. 256 rows fit well below 16 MiB.
-const MAX_PAGE: usize = 256;
+pub(crate) const MAX_PAGE: usize = 256;
 const READ_BATCH: usize = 16;
-const PAGE_TIME: Duration = Duration::from_secs(6);
+pub(crate) const PAGE_TIME: Duration = Duration::from_secs(6);
 const CURSOR_TTL: Duration = Duration::from_secs(300);
-const MAX_CURSORS: usize = 128;
 
 struct History {
     key: AhubTaskKey,
@@ -387,23 +386,62 @@ impl Scan {
             }
         }
     }
+
+    /// The next page of the revision that the first page pinned. `None` means
+    /// that the revision is no longer retained.
+    pub(crate) fn pinned_page(
+        &mut self,
+        storage: &dyn StorageBackend,
+        project: &str,
+        policy: &ScreenPolicy,
+        limit: usize,
+        deadline: Instant,
+    ) -> asrv_storage::Result<Option<(Vec<RouteOutcome>, bool)>> {
+        // Both drivers reconstruct the same committed revision for every
+        // lookup. Compaction can race any of them, so check again before
+        // publishing a page. No transaction survives the HTTP request.
+        let (floor, current) = storage.adec_dataset_window(project)?;
+        let revision = *self.revision.get_or_insert(current);
+        if !(floor..=current).contains(&revision) {
+            return Ok(None);
+        }
+        let snapshot = DatasetSnapshot { project, revision };
+        let page = self.page(storage, snapshot, policy, limit, deadline)?;
+        let (floor, current) = storage.adec_dataset_window(project)?;
+        Ok((floor..=current).contains(&revision).then_some(page))
+    }
 }
 
 // A cursor holds a revision and one incremental task. Keep private join keys
 // and screening state off the wire, and release connections between requests.
-struct Continuation {
+struct Continuation<T> {
     token: String,
     project: String,
     policy: ScreenPolicy,
-    scan: Scan,
+    scan: T,
     expires: Instant,
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Cursors(Arc<Mutex<VecDeque<Continuation>>>);
+/// At most `MAX` unfinished scans of one endpoint. Each endpoint has its own
+/// type, so a cursor never continues the scan of another one.
+pub(crate) struct Cursors<T, const MAX: usize>(Arc<Mutex<VecDeque<Continuation<T>>>>);
 
-impl Cursors {
-    fn take(&self, token: &str, project: &str, policy: &ScreenPolicy) -> Option<Scan> {
+pub(crate) type ExportCursors = Cursors<Scan, 128>;
+
+impl<T, const MAX: usize> Default for Cursors<T, MAX> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+
+impl<T, const MAX: usize> Clone for Cursors<T, MAX> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T, const MAX: usize> Cursors<T, MAX> {
+    pub(crate) fn take(&self, token: &str, project: &str, policy: &ScreenPolicy) -> Option<T> {
         let mut cursors = self.0.lock().ok()?;
         let now = Instant::now();
         let index = cursors.iter().position(|entry| {
@@ -415,7 +453,7 @@ impl Cursors {
         cursors.remove(index).map(|entry| entry.scan)
     }
 
-    fn save(&self, project: String, policy: &ScreenPolicy, scan: Scan) -> Option<String> {
+    pub(crate) fn save(&self, project: String, policy: &ScreenPolicy, scan: T) -> Option<String> {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).ok()?;
         let token = hex::encode(nonce);
@@ -426,7 +464,7 @@ impl Cursors {
         while cursors.front().is_some_and(|entry| entry.expires <= now) {
             cursors.pop_front();
         }
-        if cursors.len() >= MAX_CURSORS {
+        if cursors.len() >= MAX {
             cursors.pop_front();
         }
         cursors.push_back(Continuation {
@@ -459,7 +497,7 @@ pub(crate) struct DatasetQuery {
 pub(crate) async fn adec_dataset(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Authenticated>,
-    Extension(cursors): Extension<Cursors>,
+    Extension(cursors): Extension<ExportCursors>,
     query: Result<Query<DatasetQuery>, QueryRejection>,
 ) -> Response {
     let refusal = |status, error: &str, cause: &str, next: &str| {
@@ -506,26 +544,16 @@ pub(crate) async fn adec_dataset(
     };
     let legacy = query.limit.is_none() && query.cursor.is_none();
     let result = tokio::task::spawn_blocking(move || {
-        // Both drivers reconstruct the same committed revision for every
-        // lookup. Compaction can race any of them, so check again before
-        // publishing a page. No transaction survives the HTTP request.
-        let project = query.project_id.as_str();
-        let (floor, current) = state.storage.adec_dataset_window(project)?;
-        let revision = *scan.revision.get_or_insert(current);
-        if !(floor..=current).contains(&revision) {
-            return Ok(None);
-        }
-        let (rows, done) = scan.page(
+        let Some((rows, done)) = scan.pinned_page(
             state.storage.as_ref(),
-            DatasetSnapshot { project, revision },
+            &query.project_id,
             &policy,
             query.limit.unwrap_or(MAX_PAGE),
             Instant::now() + PAGE_TIME,
-        )?;
-        let (floor, current) = state.storage.adec_dataset_window(project)?;
-        if !(floor..=current).contains(&revision) {
+        )?
+        else {
             return Ok(None);
-        }
+        };
         let next_cursor = if done {
             None
         } else {
