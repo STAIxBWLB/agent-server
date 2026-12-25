@@ -13,7 +13,7 @@ use asrv_storage::StorageBackend;
 use axum::{
     Extension, Json,
     extract::{Query, State, rejection::QueryRejection},
-    http::StatusCode,
+    http::{StatusCode, header::CONNECTION},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -189,6 +189,8 @@ fn build(
 
 /// The report if its outcomes can be read within `budget`, or a cursor for the
 /// next request. An HTTP connection can end before a long scan does.
+/// ponytail: the budget covers the outcome scan; `build` still reads all route
+/// and usage rows at once. Page them when #151 adds the storage call.
 pub(crate) fn advance(
     storage: &dyn StorageBackend,
     project: String,
@@ -234,7 +236,10 @@ pub(crate) fn advance(
                 .save(project.clone(), policy, pending)
                 .ok_or("report cursor unavailable")?;
             let body = json!({"projectId":project,"nextCursor":next});
-            return Ok((StatusCode::ACCEPTED, Json(body)).into_response());
+            // A connection has one lifetime for all its requests, and the cursor
+            // works once, so the next request needs a new connection.
+            let close = [(CONNECTION, "close")];
+            return Ok((StatusCode::ACCEPTED, close, Json(body)).into_response());
         }
     }
 }

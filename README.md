@@ -144,9 +144,9 @@ A task is counted in `excludedTaskCount` instead when its history or receipts ca
 
 Tokens come from the `usage` rows of the turn each route selected. A turn without such a row, or one that several routes share, has unknown tokens. `sum` is `null` while any route in the group is unknown, `knownSum` adds up the others, and `unknownRoutes` says how many are missing. Token counts are as the hub recorded them, and providers differ in whether input tokens include cached ones. Spend is not recorded, so `spendUsd` is `null`.
 
-One request reads for a few seconds at most, then hands over. A report that is ready comes back whole with HTTP 200. Otherwise the server returns HTTP 202 with only `projectId` and `nextCursor`: repeat the request with `&cursor=NEXT_CURSOR` until it returns 200. A cursor works once, expires after five minutes and is not interchangeable with an export cursor. The server keeps eight unfinished reports and drops the oldest. For an unknown cursor (HTTP 400, `invalid_insights_cursor`), start again without one.
+One request reads outcomes for a few seconds at most, then hands over. A report that is ready comes back whole with HTTP 200. Otherwise the server returns HTTP 202 with only `projectId` and `nextCursor`: repeat the request with `&cursor=NEXT_CURSOR` until it returns 200. The server closes the connection after a 202, so the next request opens a new one. A cursor works once, expires after five minutes and is not interchangeable with an export cursor. The server keeps eight unfinished reports and drops the oldest. For an unknown cursor (HTTP 400, `invalid_insights_cursor`), start again without one.
 
-Outcomes come from one snapshot. Routes and usage that arrive before the last request can already appear in the other figures. If the snapshot expires first, the server returns HTTP 409 (`dataset_changed`): start again without a cursor.
+Outcomes come from one snapshot. Routes and usage that arrive before the last request can already appear in the other figures. If the snapshot expires first, the server returns HTTP 409 (`dataset_changed`): start again without a cursor. The last request reads all route and usage rows of the project at once, so for a very large project on a slow database link it can still outlast its connection.
 
 ### Route outcomes for agent-decide
 

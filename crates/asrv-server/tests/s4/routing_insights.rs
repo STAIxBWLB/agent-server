@@ -134,15 +134,15 @@ async fn check_groups(app: &Router, token: &str) {
 }
 
 /// One request that has no time left after its first read.
-async fn slice(
+async fn step(
     storage: &Arc<dyn asrv_storage::StorageBackend>,
     cursors: &RoutingCursors,
     project: &str,
     cursor: Option<String>,
-) -> (StatusCode, Value) {
+) -> Response {
     let (storage, cursors) = (Arc::clone(storage), cursors.clone());
     let project = project.to_owned();
-    let response = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let policy = asrv_index::ScreenPolicy::default();
         let cursor = cursor.as_deref();
         advance(
@@ -156,7 +156,16 @@ async fn slice(
         .unwrap()
     })
     .await
-    .unwrap();
+    .unwrap()
+}
+
+async fn slice(
+    storage: &Arc<dyn asrv_storage::StorageBackend>,
+    cursors: &RoutingCursors,
+    project: &str,
+    cursor: Option<String>,
+) -> (StatusCode, Value) {
+    let response = step(storage, cursors, project, cursor).await;
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
@@ -225,6 +234,57 @@ async fn routing_insights_match_the_dataset_and_count_tokens_once() {
     );
     check_groups(&app, &token).await;
     check_slices(&app, &token, &storage).await;
+}
+
+#[tokio::test]
+async fn a_report_outlasts_the_connection_of_a_pooled_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn asrv_storage::StorageBackend> =
+        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    let (app, token, _) = app_with_storage(dir.path(), Arc::clone(&storage));
+    check_groups(&app, &token).await;
+    let expected = request(&app, &token, URL, None, StatusCode::OK).await;
+
+    let lifetime = Duration::from_secs(1);
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    let listener = BoundedListener {
+        tcp,
+        slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        lifetime,
+    };
+    let cursors = RoutingCursors::default();
+    let slow = Router::new().route(
+        "/",
+        get(move |cursor: String| async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let cursor = (!cursor.is_empty()).then_some(cursor);
+            step(&storage, &cursors, PROJECT, cursor).await
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, slow).await });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let started = Instant::now();
+    let mut cursor = String::new();
+    let report = loop {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        let response = client
+            .get(format!("http://{address}/"))
+            .body(cursor)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        if status == StatusCode::OK {
+            break body;
+        }
+        assert_eq!(status, StatusCode::ACCEPTED);
+        cursor = body["nextCursor"].as_str().unwrap().to_owned();
+    };
+    server.abort();
+    assert!(started.elapsed() > lifetime);
+    assert_eq!(report, expected);
 }
 
 #[cfg(feature = "postgres")]
