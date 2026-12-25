@@ -58,6 +58,52 @@ pub(super) async fn request(
     value
 }
 
+/// `app` with less read per request: pages of `rows`, and no time after the first.
+pub(super) fn sliced(app: &Router, rows: usize) -> Router {
+    let time = Duration::ZERO;
+    app.clone()
+        .layer(axum::Extension(crate::spec_insights::Slice { rows, time }))
+}
+
+/// Follow a report's cursors to its end. Returns it and the number of requests.
+pub(super) async fn continued(
+    app: &Router,
+    token: &str,
+    url: &str,
+    mut cursor: Option<String>,
+) -> (Value, usize) {
+    for requests in 1..200 {
+        let url = cursor.map_or(url.to_owned(), |next| format!("{url}&cursor={next}"));
+        let response = send(app, token, "GET", &url).await;
+        let status = response.status();
+        let close = response.headers().get(header::CONNECTION).cloned();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        if status == StatusCode::OK {
+            assert!(close.is_none());
+            return (body, requests);
+        }
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(close.unwrap(), "close");
+        let next = body["nextCursor"].as_str().unwrap().to_owned();
+        assert_eq!(body, json!({"projectId":PROJECT,"nextCursor":next}));
+        cursor = Some(next);
+    }
+    panic!("the report did not finish");
+}
+
+pub(super) async fn send(app: &Router, token: &str, method: &str, url: &str) -> Response {
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(url)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    app.clone().oneshot(request).await.unwrap()
+}
+
 fn pinned_rows() -> Vec<Value> {
     let mut rows: Vec<Value> = HUB
         .lines()
@@ -327,7 +373,7 @@ async fn check_screened_task_losses(storage: &Arc<dyn asrv_storage::StorageBacke
         );
         assert!(
             storage
-                .ahub_kind_rows(PROJECT, &["task", "route"])
+                .ahub_kind_page(PROJECT, &["task", "route"], None, 1000)
                 .unwrap()
                 .iter()
                 .all(|r| r.offset < 4000)

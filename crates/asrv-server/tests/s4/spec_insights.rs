@@ -1,6 +1,6 @@
 //! Synthetic hub histories in the agent-hub v0.66.0 row shape.
 
-use super::adec_dataset_tests::{app_with_storage, ingest, request};
+use super::adec_dataset_tests::{app_with_storage, continued, ingest, request, sliced};
 use super::*;
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -74,6 +74,15 @@ fn item(n: u8, exposed: u64, read: u64, settled: u64, failed: u64) -> Value {
         "unreadFailureRate":rate(failed, settled)})
 }
 
+/// The report of one response, which a report continued row by row must equal.
+async fn report(app: &Router, token: &str) -> Value {
+    let whole = request(app, token, URL, None, StatusCode::OK).await;
+    let (joined, requests) = continued(&sliced(app, 1), token, URL, None).await;
+    assert!(requests > 10);
+    assert_eq!(joined, whole);
+    whole
+}
+
 async fn check_outcomes(app: &Router, token: &str) {
     let rows = vec![
         // 1: spec 1 is read before the approval, spec 2 never is.
@@ -131,10 +140,7 @@ async fn check_outcomes(app: &Router, token: &str) {
         "skills":{"measuredTaskCount":1,"excludedTaskCount":0,"withoutReceiptTaskCount":6,
             "items":[item(8, 1, 1, 0, 0), item(9, 1, 0, 1, 0)]},
     });
-    assert_eq!(
-        request(app, token, URL, None, StatusCode::OK).await,
-        expected
-    );
+    assert_eq!(report(app, token).await, expected);
 
     // Another project repeats the same epoch, offsets and task numbers.
     let mut other = vec![
@@ -145,10 +151,7 @@ async fn check_outcomes(app: &Router, token: &str) {
         row["projectId"] = "example/other".into();
     }
     ingest(app, token, "ahub", "fixture", "example/other", other).await;
-    assert_eq!(
-        request(app, token, URL, None, StatusCode::OK).await,
-        expected
-    );
+    assert_eq!(report(app, token).await, expected);
     // Task 1 of another machine is a different task, here without a start.
     ingest(
         app,
@@ -159,7 +162,7 @@ async fn check_outcomes(app: &Router, token: &str) {
         vec![event(1000, 1, "changes_requested", "changes_requested")],
     )
     .await;
-    let result = request(app, token, URL, None, StatusCode::OK).await;
+    let result = report(app, token).await;
     assert_eq!(result["specs"]["excludedTaskCount"], 1);
     assert_eq!(result["specs"]["items"], expected["specs"]["items"]);
 }
@@ -215,7 +218,7 @@ async fn check_exclusions(app: &Router, token: &str) {
         unobserved,
     ];
     ingest(app, token, "ahub", "fixture", PROJECT, rows).await;
-    let result = request(app, token, URL, None, StatusCode::OK).await;
+    let result = report(app, token).await;
     // Specs: 1 to 4 are excluded, 5 is measured, 6 has no receipt.
     assert_eq!(
         result["specs"],
@@ -229,17 +232,22 @@ async fn check_exclusions(app: &Router, token: &str) {
             "items":[item(8, 1, 0, 0, 0)]})
     );
 
-    // A loss that ends after a start hides that task. The next one is intact.
+    // A loss that ends after a start hides that task. The next one is intact. A report
+    // that began before the loss sees it too.
+    let begun = request(&sliced(app, 1), token, URL, None, StatusCode::ACCEPTED).await;
     let bundle = json!({"machineId":"fixture","projectId":PROJECT,
         "rows":[event(900, 9, "proposed", "proposed"), spec(910, 9, &[1], &[])],
         "losses":[{"epoch":EPOCH,"from":700,"to":900}]});
     request(app, token, "/v1/ingest/ahub", Some(bundle), StatusCode::OK).await;
-    let result = request(app, token, URL, None, StatusCode::OK).await;
+    let result = report(app, token).await;
     assert_eq!(
         result["specs"],
         json!({"measuredTaskCount":1,"excludedTaskCount":6,"withoutReceiptTaskCount":0,
             "items":[item(1, 1, 0, 0, 0)]})
     );
+    let cursor = begun["nextCursor"].as_str().map(str::to_owned);
+    let (begun, _) = continued(&sliced(app, 1), token, URL, cursor).await;
+    assert_eq!(begun, result);
 }
 
 #[tokio::test]

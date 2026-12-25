@@ -6,21 +6,22 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use asrv_index::{ScreenPolicy, screen_identifier};
-use asrv_storage::StorageBackend;
+use asrv_storage::{AhubDigestRow, StorageBackend};
 use axum::{
     Extension, Json,
     extract::{Query, State, rejection::QueryRejection},
-    http::StatusCode,
+    http::{StatusCode, header::CONNECTION},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    adec_dataset::{Task, parse_event},
+    adec_dataset::{CLOSE, Cursors, MAX_PAGE, PAGE_TIME, Task, kind_page, parse_event},
     auth::Authenticated,
     http::AppState,
     ingest::{AhubRow, screen_ahub, valid_project_id},
@@ -28,8 +29,9 @@ use crate::{
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct SpecsQuery {
+pub(crate) struct ReportQuery {
     project_id: String,
+    cursor: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -153,55 +155,121 @@ impl Report {
     }
 }
 
-// ponytail: holds one project's whole task and receipt history in memory, as
-// the digest does. Page by task once a project outgrows that.
-fn build(
-    storage: &dyn StorageBackend,
-    project: String,
-    policy: &ScreenPolicy,
-) -> asrv_storage::Result<SpecInsights> {
-    // Read the rows first: a loss committed in between can only exclude more.
-    let rows = storage.ahub_kind_rows(&project, &["task", "skill_read", "spec_read"])?;
-    let mut loss_ends = HashMap::<_, u64>::new();
-    for (machine, loss) in storage.ahub_losses(&project)? {
-        let end = loss_ends.entry((machine, loss.epoch)).or_default();
-        *end = loss.to.max(*end);
-    }
-    let (mut specs, mut skills) = (Report::default(), Report::default());
-    let mut settle = |stream: &(String, String), evidence: Evidence| {
-        let end = loss_ends.get(stream).copied().unwrap_or_default();
-        specs.add(&evidence.task, evidence.specs, end);
-        skills.add(&evidence.task, evidence.skills, end);
-    };
-    let mut tasks = HashMap::<_, Evidence>::new();
-    for stored in rows {
-        let row = parse_event(&stored, &project)?;
+/// One log of one collector machine.
+type Stream = (String, String);
+
+/// The task histories read so far. ponytail: they stay in memory between requests, so
+/// few reports may be pending. Keep the tallies per loss range instead if that grows.
+#[derive(Default)]
+pub(crate) struct Pending {
+    after: Option<(String, i64)>,
+    tasks: HashMap<(Stream, u64), Evidence>,
+    /// Tasks whose number was reused since.
+    ended: Vec<(Stream, Evidence)>,
+}
+
+pub(crate) type SpecsCursors = Cursors<Pending, MAX_PENDING>;
+
+impl Pending {
+    fn observe(&mut self, stored: AhubDigestRow, source: &Source) -> asrv_storage::Result<()> {
+        let row = parse_event(&stored, source.project)?;
         let Some(task_id) = row.task_id else {
-            continue;
+            return Ok(());
         };
         let key = ((stored.machine_id, stored.epoch), task_id);
         // A reused task number starts a new task.
         if Task::starts(&row)
-            && let Some(previous) = tasks.remove(&key)
+            && let Some(previous) = self.tasks.remove(&key)
         {
-            settle(&key.0, previous);
+            self.ended.push((key.0.clone(), previous));
         }
-        let evidence = tasks.entry(key).or_default();
+        let evidence = self.tasks.entry(key).or_default();
         match row.kind.as_str() {
-            "task" => evidence.task.observe(&row, policy),
-            "spec_read" => evidence.specs.observe(&row, policy),
-            _ => evidence.skills.observe(&row, policy),
+            "task" => evidence.task.observe(&row, source.policy),
+            "spec_read" => evidence.specs.observe(&row, source.policy),
+            _ => evidence.skills.observe(&row, source.policy),
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, source: &Source) -> asrv_storage::Result<Option<Response>> {
+        loop {
+            let kinds = ["task", "skill_read", "spec_read"];
+            let (rows, done) = source.page(&kinds, &mut self.after)?;
+            for stored in rows {
+                self.observe(stored, source)?;
+            }
+            if done {
+                break;
+            }
+            if source.expired() {
+                return Ok(None);
+            }
+        }
+        // Read the losses last: one committed in between can only exclude more.
+        let mut loss_ends = HashMap::<_, u64>::new();
+        for (machine, loss) in source.storage.ahub_losses(source.project)? {
+            let end = loss_ends.entry((machine, loss.epoch)).or_default();
+            *end = loss.to.max(*end);
+        }
+        let (mut specs, mut skills) = (Report::default(), Report::default());
+        let open = self.tasks.drain().map(|((stream, _), task)| (stream, task));
+        for (stream, evidence) in self.ended.drain(..).chain(open) {
+            let end = loss_ends.get(&stream).copied().unwrap_or_default();
+            specs.add(&evidence.task, evidence.specs, end);
+            skills.add(&evidence.task, evidence.skills, end);
+        }
+        let report = SpecInsights {
+            project_id: source.project.into(),
+            review_findings_status: "not_joined",
+            specs: specs.finish(),
+            skills: skills.finish(),
+        };
+        Ok(Some(Json(report).into_response()))
+    }
+}
+
+/// Unfinished reports kept per endpoint.
+pub(crate) const MAX_PENDING: usize = 8;
+
+/// How much one request reads: pages of `rows` until `time` has passed. Tests put a
+/// smaller one in the request's extensions, which no client can set.
+#[derive(Clone, Copy)]
+pub(crate) struct Slice {
+    pub(crate) rows: usize,
+    pub(crate) time: Duration,
+}
+
+impl Default for Slice {
+    fn default() -> Self {
+        Self {
+            rows: MAX_PAGE,
+            time: PAGE_TIME,
         }
     }
-    for ((stream, _), evidence) in tasks {
-        settle(&stream, evidence);
+}
+
+/// What one request of a report reads from.
+pub(crate) struct Source<'a> {
+    pub(crate) storage: &'a dyn StorageBackend,
+    pub(crate) project: &'a str,
+    pub(crate) policy: &'a ScreenPolicy,
+    pub(crate) rows: usize,
+    pub(crate) deadline: Instant,
+}
+
+impl Source<'_> {
+    pub(crate) fn page(
+        &self,
+        kinds: &[&str],
+        after: &mut Option<(String, i64)>,
+    ) -> asrv_storage::Result<(Vec<AhubDigestRow>, bool)> {
+        kind_page(self.storage, self.project, kinds, after, self.rows)
     }
-    Ok(SpecInsights {
-        project_id: project,
-        review_findings_status: "not_joined",
-        specs: specs.finish(),
-        skills: skills.finish(),
-    })
+
+    pub(crate) fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
 }
 
 pub(crate) fn refusal(status: StatusCode, error: &str, cause: &str, next: &str) -> Response {
@@ -212,15 +280,17 @@ pub(crate) fn refusal(status: StatusCode, error: &str, cause: &str, next: &str) 
         .into_response()
 }
 
-/// Answer one owner request about one screened project. `project` is `None` when
-/// the query was malformed.
-pub(crate) async fn respond(
+/// Answer one owner request for a report about one screened project. `read` continues
+/// the pending report and returns `None` when its time ran out first, after at least
+/// one page. An HTTP connection can end before a long report does, so the client then
+/// gets a cursor for the next request.
+pub(crate) async fn respond<T: Default + Send + 'static>(
     state: Arc<AppState>,
     identity: Authenticated,
-    project: Option<String>,
-    build: impl FnOnce(&dyn StorageBackend, String, &ScreenPolicy) -> asrv_storage::Result<Response>
-    + Send
-    + 'static,
+    cursors: Cursors<T, MAX_PENDING>,
+    slice: Option<Extension<Slice>>,
+    query: Result<Query<ReportQuery>, QueryRejection>,
+    read: fn(&mut T, &Source) -> asrv_storage::Result<Option<Response>>,
 ) -> Response {
     if identity != Authenticated::Owner {
         return refusal(
@@ -231,17 +301,55 @@ pub(crate) async fn respond(
         );
     }
     let policy = Arc::clone(&state.screen_policy).read_owned().await;
-    let Some(project) = project.filter(|id| valid_project_id(id) && screen_identifier(id, &policy))
+    let Some(Query(query)) = query
+        .ok()
+        .filter(|q| valid_project_id(&q.project_id) && screen_identifier(&q.project_id, &policy))
     else {
         return refusal(
             StatusCode::BAD_REQUEST,
             "invalid_insights_query",
             "The report requires one screened project.",
-            "Supply a single projectId and no unknown parameter.",
+            "Supply a single projectId, at most one cursor and no unknown parameter.",
         );
     };
-    let storage = Arc::clone(&state.storage);
-    match tokio::task::spawn_blocking(move || build(storage.as_ref(), project, &policy)).await {
+    let mut pending = match &query.cursor {
+        None => T::default(),
+        Some(token) => {
+            let Some(pending) = cursors.take(token, &query.project_id, &policy) else {
+                return refusal(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_insights_cursor",
+                    "The report cursor is invalid, expired or no longer matches the project or policy.",
+                    "Repeat the request without a cursor.",
+                );
+            };
+            pending
+        }
+    };
+    let slice = slice.map(|Extension(slice)| slice).unwrap_or_default();
+    let result = tokio::task::spawn_blocking(move || {
+        let project = query.project_id;
+        let source = Source {
+            storage: state.storage.as_ref(),
+            project: &project,
+            policy: &policy,
+            rows: slice.rows,
+            deadline: Instant::now() + slice.time,
+        };
+        if let Some(response) = read(&mut pending, &source)? {
+            return Ok(response);
+        }
+        let next = cursors
+            .save(project.clone(), &policy, pending)
+            .ok_or("report cursor unavailable")?;
+        let body = json!({"projectId":project,"nextCursor":next});
+        let close = [(CONNECTION, CLOSE)];
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+            (StatusCode::ACCEPTED, close, Json(body)).into_response(),
+        )
+    })
+    .await;
+    match result {
         Ok(Ok(response)) => response,
         _ => refusal(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -255,11 +363,9 @@ pub(crate) async fn respond(
 pub(crate) async fn specs(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Authenticated>,
-    query: Result<Query<SpecsQuery>, QueryRejection>,
+    Extension(cursors): Extension<SpecsCursors>,
+    slice: Option<Extension<Slice>>,
+    query: Result<Query<ReportQuery>, QueryRejection>,
 ) -> Response {
-    let project = query.ok().map(|Query(q)| q.project_id);
-    respond(state, identity, project, |storage, project, policy| {
-        Ok(Json(build(storage, project, policy)?).into_response())
-    })
-    .await
+    respond(state, identity, cursors, slice, query, Pending::read).await
 }

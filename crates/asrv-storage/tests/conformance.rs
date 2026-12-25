@@ -245,8 +245,9 @@ mod sqlite_backend {
             ahub_replay_conflicts_on_remaining_row_and_shared_field_differences,
             ahub_replay_conflicts_on_incomparable_new_field_sets,
             ahub_replay_covers_adec_route_fields,
-            adec_dataset_reads_only_project_routes_and_task_history,
-            ahub_digest_rows_keep_task_history_and_usage_rows
+            ahub_kind_pages_read_only_one_project_and_its_kinds,
+            ahub_kind_pages_keep_task_history_and_usage_rows,
+            ahub_kind_pages_cross_epochs_without_gaps
         );
     }
 
@@ -432,8 +433,9 @@ mod postgres_backend {
             ahub_replay_conflicts_on_remaining_row_and_shared_field_differences,
             ahub_replay_conflicts_on_incomparable_new_field_sets,
             ahub_replay_covers_adec_route_fields,
-            adec_dataset_reads_only_project_routes_and_task_history,
-            ahub_digest_rows_keep_task_history_and_usage_rows
+            ahub_kind_pages_read_only_one_project_and_its_kinds,
+            ahub_kind_pages_keep_task_history_and_usage_rows,
+            ahub_kind_pages_cross_epochs_without_gaps
         );
     }
 
