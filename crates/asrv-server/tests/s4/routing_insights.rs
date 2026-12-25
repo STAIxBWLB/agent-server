@@ -135,24 +135,21 @@ async fn check_groups(app: &Router, token: &str) {
 }
 
 /// Runs after `check_groups` over the same rows.
-async fn check_slices(app: &Router, token: &str, storage: &Arc<dyn asrv_storage::StorageBackend>) {
+async fn check_slices(app: &Router, token: &str) {
     let slices = sliced(app, 1);
     let start = async || {
         let body = request(&slices, token, URL, None, StatusCode::ACCEPTED).await;
         body["nextCursor"].as_str().unwrap().to_owned()
     };
     let expected = request(app, token, URL, None, StatusCode::OK).await;
-    let store = Arc::clone(storage);
-    let turns = tokio::task::spawn_blocking(move || {
-        store.ahub_kind_page(PROJECT, &["route", "usage"], None, 1000)
-    })
-    .await
-    .unwrap()
-    .unwrap()
-    .len();
+    let (report, before) = continued(&slices, token, URL, None).await;
+    assert_eq!(report, expected);
+    // Only the read of routes and usage sees usage rows, so there the time runs out too:
+    // each row more is one request more.
+    let idle = (9010..9013).map(|at| usage(at, "idle", [1, 1])).collect();
+    ingest(app, token, "ahub", "fixture", PROJECT, idle).await;
     let (report, requests) = continued(&slices, token, URL, None).await;
-    // One request per row, so the time also ran out while reading turns.
-    assert!(requests > turns && turns > 10, "{requests} for {turns}");
+    assert_eq!(requests, before + 3);
     assert_eq!(report, expected);
 
     // A cursor continues only its own report.
@@ -170,6 +167,13 @@ async fn check_slices(app: &Router, token: &str, storage: &Arc<dyn asrv_storage:
 
     // Compaction keeps 128 prior labels, so one more drops the pinned revision.
     let pinned = start().await;
+    // The last cursor of a report has every outcome and needs no snapshot.
+    let mut last = start().await;
+    for _ in 2..requests {
+        let url = format!("{URL}&cursor={last}");
+        let body = request(&slices, token, &url, None, StatusCode::ACCEPTED).await;
+        last = body["nextCursor"].as_str().unwrap().to_owned();
+    }
     for i in 0..129 {
         let mut row = outcome(2, ["failed", "retried"][i % 2]);
         row["at"] = json!(format!("2026-12-15T10:10:00.{i:03}Z"));
@@ -179,21 +183,23 @@ async fn check_slices(app: &Router, token: &str, storage: &Arc<dyn asrv_storage:
     let body = request(app, token, &url, None, StatusCode::CONFLICT).await;
     assert_eq!(body["error"], "dataset_changed");
     assert!(body.get("groups").is_none());
+    let url = format!("{URL}&cursor={last}");
+    let report = request(app, token, &url, None, StatusCode::OK).await;
+    assert_eq!(report, expected);
 }
 
 #[tokio::test]
 async fn routing_insights_match_the_dataset_and_count_tokens_once() {
     let dir = tempfile::tempdir().unwrap();
-    let storage: Arc<dyn asrv_storage::StorageBackend> =
-        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
-    let (app, token, _) = app_with_storage(dir.path(), Arc::clone(&storage));
+    let storage = Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    let (app, token, _) = app_with_storage(dir.path(), storage);
     let empty = request(&app, &token, URL, None, StatusCode::OK).await;
     assert_eq!(
         empty,
         json!({"projectId":PROJECT,"unlabelledRoutes":0,"groups":[]})
     );
     check_groups(&app, &token).await;
-    check_slices(&app, &token, &storage).await;
+    check_slices(&app, &token).await;
 }
 
 #[tokio::test]
@@ -309,10 +315,10 @@ fn routing_insights_match_on_postgres() {
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let storage = super::adec_dataset_tests::postgres_storage(&url);
-    let (app, token, _) = app_with_storage(dir.path(), Arc::clone(&storage));
+    let (app, token, _) = app_with_storage(dir.path(), storage);
     runtime.block_on(async {
         check_groups(&app, &token).await;
-        check_slices(&app, &token, &storage).await;
+        check_slices(&app, &token).await;
     });
 }
 
