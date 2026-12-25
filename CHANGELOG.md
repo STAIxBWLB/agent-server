@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `GET /v1/insights/specs?projectId=PROJECT` reports, per spec and skill ID, how often tasks read what they were given and how often an unread one was followed by rework. It is owner-only, covers one project, makes no model calls and counts tasks it cannot measure separately. It needs the `specsCovering` rows of agent-hub v0.66.0 or later (#5).
+
 ## 0.7.6
 
 - Upgrade order: back up the database, upgrade the server (SQLite schema 30, PostgreSQL schema 22), then the CLI, then agent-hub if it is still older than v0.66.0.

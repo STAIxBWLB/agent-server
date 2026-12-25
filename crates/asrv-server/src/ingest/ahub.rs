@@ -301,6 +301,19 @@ impl AhubRow {
     pub fn is_read_receipt(&self) -> bool {
         matches!(self.kind.as_str(), "skill_read" | "spec_read")
     }
+
+    /// The exposed and read IDs of a receipt. `None` when it cannot name them:
+    /// a private or PII turn, an unobserved inventory, or an export without
+    /// covering IDs (agent-hub before v0.66.0).
+    pub(crate) fn receipt_ids(&self) -> Option<(&[String], Vec<&str>)> {
+        let (exposed, read) = if self.kind == "skill_read" {
+            (&self.skills_available, &self.skills_read)
+        } else {
+            (&self.specs_covering, &self.specs_read)
+        };
+        let read = read.as_ref()?.iter().map(|read| read.id.as_str()).collect();
+        Some((exposed.as_deref()?, read))
+    }
 }
 
 fn receipt_valid(row: &AhubRow) -> bool {
