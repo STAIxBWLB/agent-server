@@ -610,26 +610,43 @@ pub fn ahub_receipt_rows_persist_verbatim(factory: Factory, stored: AhubStored) 
 }
 
 pub fn ahub_legacy_hash_replay_preserves_the_receipt(factory: Factory, stored: AhubStored) {
-    let data = TempDir::new().unwrap();
-    let storage = factory(&data);
-    let storage = storage.as_ref();
-    let current = rows_of(ONE_OF_ELEVEN)[0];
-    let old = current.replace("0.09090909090909091", "0.09090909090909093");
-    assert_ne!(old, current);
-    assert_eq!(ingest_line(storage, &old, 1).unwrap().uploaded, 1);
+    let skill = rows_of(ONE_OF_ELEVEN)[0];
+    let spec = rows_of(COVERING_PAGE)[3];
+    for (current, old) in [
+        (
+            skill,
+            skill.replace("0.09090909090909091", "0.09090909090909093"),
+        ),
+        // The old row also predates `specsCovering`. The replay must not attach it.
+        (
+            spec,
+            rows_of(SPEC_PAGE)[3].replace("0.3333333333333333", "0.33333333333333337"),
+        ),
+    ] {
+        let data = TempDir::new().unwrap();
+        let storage = factory(&data);
+        let storage = storage.as_ref();
+        let number = |line: &str| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let ratio = row.get("skillsReadRatio").or(row.get("specsReadRatio"));
+            ratio.unwrap().as_f64().unwrap()
+        };
+        assert_ne!(number(&old), number(current));
+        assert_eq!(ingest_line(storage, &old, 1).unwrap().uploaded, 1);
 
-    // The ratio differs, so enrichment alone cannot deduplicate this replay.
-    let candidates = [SHA_C.to_owned(), sha(&old)];
-    let error = ingest_line_with_legacy(storage, current, &candidates[..1], 2)
-        .err()
-        .unwrap();
-    assert_eq!(conflict(error), AhubConflict::Row);
-    let report = ingest_line_with_legacy(storage, current, &candidates, 3).unwrap();
-    assert_eq!((report.uploaded, report.deduped), (0, 1));
-    assert_eq!(
-        stored(&data, "local:0123456789abcdef", offset_of(current)),
-        Some((sha(&old), old))
-    );
+        // The ratio differs, so enrichment alone cannot deduplicate this replay.
+        let candidates = [SHA_C.to_owned(), sha(&old)];
+        let error = ingest_line_with_legacy(storage, current, &candidates[..1], 2)
+            .err()
+            .unwrap();
+        assert_eq!(conflict(error), AhubConflict::Row);
+        let report = ingest_line_with_legacy(storage, current, &candidates, 3).unwrap();
+        assert_eq!((report.uploaded, report.deduped), (0, 1));
+        assert_eq!(
+            stored(&data, "local:0123456789abcdef", offset_of(current)),
+            Some((sha(&old), old))
+        );
+    }
 }
 
 /// The v0.66.0 page repeats the v0.65.0 stream positions with `specsCovering` added.

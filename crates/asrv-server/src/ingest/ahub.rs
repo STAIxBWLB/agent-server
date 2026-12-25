@@ -429,11 +429,12 @@ fn spec_valid(row: &AhubRow, hidden: bool) -> bool {
         && ids
             .iter()
             .all(|id| super::valid_sha(id) && inventory.insert(id))
-        && ratio_matches(
-            ratio.as_ref(),
-            reads.iter().filter(|r| inventory.contains(&r.id)).count() as u8,
-            covering,
-        )
+        && {
+            let read = reads.iter().filter(|r| inventory.contains(&r.id)).count();
+            // No release that rounded ratios accepts this field, so require the exact quotient.
+            let expected = (covering > 0).then(|| read as f64 / f64::from(covering));
+            ratio.as_ref().and_then(serde_json::Number::as_f64) == expected
+        }
 }
 
 const TASK_EVENTS: &[&str] = &[

@@ -589,6 +589,12 @@ async fn ahub_invalid_receipts_reject_the_page_without_echo_or_cursor_movement()
         ),
         (&covering[3], "specsCovering", json!(both)),
         (&covering[3], "specsReadRatio", json!(0)),
+        // One representable step away: rows without the field tolerate it, these do not.
+        (
+            &covering[3],
+            "specsReadRatio",
+            json!((1.0_f64 / 3.0).next_up()),
+        ),
         (&covering[4], "specsCovering", json!([ids[0]])),
         (&covering[5], "specsCovering", json!([ids[0]])),
         (&covering[6], "specsCovering", json!(ids)),
