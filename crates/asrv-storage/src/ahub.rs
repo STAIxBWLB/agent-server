@@ -47,12 +47,27 @@ pub struct AhubEvent<'a> {
 
 // A paged export must not combine results from two versions of the evidence.
 // Writers bump this in the same transaction, including loss-only batches and
-// richer replays at an existing offset. Both drivers accept these statements.
+// richer replays at an existing offset. Keep parameters in first-use order:
+// SQLite treats $N as a name, while PostgreSQL treats it as a position.
 pub(crate) const BUMP_DATASET: &str =
     "INSERT INTO adec_dataset_revisions (project_id,revision) VALUES ($1,1)
      ON CONFLICT (project_id) DO UPDATE SET revision=adec_dataset_revisions.revision+1";
-pub(crate) const DATASET_REVISION: &str =
-    "SELECT COALESCE((SELECT revision FROM adec_dataset_revisions WHERE project_id=$1),0)";
+pub(crate) const DATASET_WINDOW: &str =
+    "SELECT COALESCE(MAX(history_floor),0), COALESCE(MAX(revision),0)
+     FROM adec_dataset_revisions WHERE project_id=$1";
+// Only use after taking the SQLite immediate transaction or PostgreSQL
+// index_writer lock. The bump is committed only if evidence changed.
+pub(crate) const NEXT_REVISION: &str =
+    "SELECT COALESCE(MAX(revision),0)+1 FROM adec_dataset_revisions WHERE project_id=$1";
+pub(crate) const ADVANCE_FLOOR: &str =
+    "UPDATE adec_dataset_revisions SET history_floor=$1 WHERE project_id=$2 AND history_floor<$1";
+
+/// The project and committed revision shared by all evidence reads in one export.
+#[derive(Clone, Copy)]
+pub struct DatasetSnapshot<'a> {
+    pub project: &'a str,
+    pub revision: i64,
+}
 
 /// Route events use the export's ID order, then the event's unique log position.
 #[derive(Default)]
@@ -122,6 +137,48 @@ const REPLAY_FIELDS: &[&str] = &[
     "adecId",
     "adecApplied",
 ];
+
+// Replay is strictly additive. Store a first-appearance revision for each
+// added field, bounded by REPLAY_FIELDS regardless of the number of replays.
+type Additions = std::collections::BTreeMap<String, i64>;
+
+pub(crate) fn record_additions(
+    stamps: Option<&str>,
+    previous: &str,
+    incoming: &str,
+    revision: i64,
+) -> crate::Result<String> {
+    let mut added: Additions = serde_json::from_str(stamps.unwrap_or("{}"))?;
+    let before: serde_json::Value = serde_json::from_str(previous)?;
+    let after: serde_json::Value = serde_json::from_str(incoming)?;
+    for &field in REPLAY_FIELDS {
+        if before.get(field).is_none() && after.get(field).is_some() {
+            added.insert(field.to_owned(), revision);
+        }
+    }
+    Ok(serde_json::to_string(&added)?)
+}
+
+impl AhubDigestRow {
+    pub(crate) fn at_revision(
+        mut self,
+        stamps: Option<&str>,
+        revision: i64,
+    ) -> crate::Result<Self> {
+        if let Some(stamps) = stamps {
+            let added: Additions = serde_json::from_str(stamps)?;
+            let mut row: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&self.row)?;
+            for (field, since) in added {
+                if since > revision {
+                    row.remove(&field);
+                }
+            }
+            self.row = serde_json::to_string(&row)?;
+        }
+        Ok(self)
+    }
+}
 
 /// Classify a hash-mismatched replay across the v0.62.0 export enrichment.
 ///

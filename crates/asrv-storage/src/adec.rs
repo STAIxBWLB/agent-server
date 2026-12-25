@@ -130,3 +130,64 @@ pub struct AdecShadow {
     pub fallback_applied: Option<bool>,
     pub outcome_label: Option<String>,
 }
+
+pub(crate) struct StoredOutcome {
+    pub project: String,
+    pub at: Option<String>,
+    pub sha: Option<String>,
+    pub label: Option<String>,
+    pub history: Option<String>,
+}
+
+const MAX_PRIOR_LABELS: usize = 128;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PriorLabel {
+    until: i64,
+    label: Option<String>,
+}
+
+/// Save the pre-transaction value once, even if a batch relabels the same
+/// shadow several times. The discarded interval's end is still readable.
+pub(crate) fn record_label(
+    history: &str,
+    prior: Option<String>,
+    next: &str,
+    revision: i64,
+    floor: &mut i64,
+) -> crate::Result<String> {
+    let mut labels: Vec<PriorLabel> = serde_json::from_str(history)?;
+    if prior.as_deref() != Some(next) && labels.last().is_none_or(|v| v.until != revision) {
+        labels.push(PriorLabel {
+            until: revision,
+            label: prior,
+        });
+        if labels.len() > MAX_PRIOR_LABELS {
+            *floor = (*floor).max(labels.remove(0).until);
+        }
+    }
+    Ok(serde_json::to_string(&labels)?)
+}
+
+impl AdecShadow {
+    pub(crate) fn at_snapshot(
+        mut self,
+        snapshot: Option<crate::DatasetSnapshot<'_>>,
+        proposal_revision: i64,
+        history: &str,
+    ) -> crate::Result<Option<Self>> {
+        if let Some(snapshot) = snapshot {
+            if self.project_id != snapshot.project
+                || self.kind.is_none()
+                || proposal_revision > snapshot.revision
+            {
+                return Ok(None);
+            }
+            let labels: Vec<PriorLabel> = serde_json::from_str(history)?;
+            if let Some(prior) = labels.into_iter().find(|v| v.until > snapshot.revision) {
+                self.outcome_label = prior.label;
+            }
+        }
+        Ok(Some(self))
+    }
+}
