@@ -107,14 +107,23 @@ async fn check_outcomes(app: &Router, token: &str) {
         spec(410, 4, &[5], &[6]),
         // The number is reused: the new task has no receipt.
         event(420, 4, "proposed", "proposed"),
+        // 5: approved, then reopened. The withdrawn approval is not the result.
+        event(500, 5, "proposed", "proposed"),
+        spec(510, 5, &[6], &[]),
+        event(520, 5, "done", "in_review"),
+        event(530, 5, "approved", "approved"),
+        event(540, 5, "reopened", "in_progress"),
+        event(550, 5, "done", "in_review"),
+        event(560, 5, "approved", "approved"),
     ];
     ingest(app, token, "ahub", "fixture", PROJECT, rows).await;
     let expected = json!({
         "projectId":PROJECT, "reviewFindingsStatus":"not_joined",
-        "specs":{"measuredTaskCount":4,"excludedTaskCount":0,"withoutReceiptTaskCount":1,
+        "specs":{"measuredTaskCount":5,"excludedTaskCount":0,"withoutReceiptTaskCount":1,
             "items":[item(1, 2, 2, 1, 1), item(2, 1, 0, 1, 0), item(3, 1, 0, 1, 0),
-                item(4, 1, 0, 1, 1), item(5, 1, 0, 0, 0)]},
-        "skills":{"measuredTaskCount":1,"excludedTaskCount":0,"withoutReceiptTaskCount":4,
+                item(4, 1, 0, 1, 1), item(5, 1, 0, 0, 0),
+                item(6, 1, 0, 1, 1)]},
+        "skills":{"measuredTaskCount":1,"excludedTaskCount":0,"withoutReceiptTaskCount":5,
             "items":[item(8, 1, 1, 0, 0), item(9, 1, 0, 1, 0)]},
     });
     assert_eq!(

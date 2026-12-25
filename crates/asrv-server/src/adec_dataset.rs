@@ -148,7 +148,8 @@ impl Task {
             .filter(|start| !self.incomplete && last_loss_end <= *start)
     }
 
-    /// Where the first result after `offset` stands, and whether it was a rework.
+    /// Where the result after `offset` stands, and whether it was a rework. Any
+    /// rework outranks an approval, even one that came before it.
     pub(crate) fn result_after(&self, offset: u64) -> Option<(u64, bool)> {
         let rework = self.reworks.iter().find(|at| **at > offset);
         rework.map(|at| (*at, true)).or(self
