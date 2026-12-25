@@ -28,9 +28,9 @@ use crate::{
 
 const SCHEMA: &str = "agent-decide.route-outcome-set/v1";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Label {
+pub(crate) enum Label {
     CompletedFirstPass,
     CompletedAfterRework,
     Failed,
@@ -43,12 +43,12 @@ enum Label {
 pub struct RouteOutcome {
     schema: String,
     id: String,
-    policy_id: String,
-    alias: String,
+    pub(crate) policy_id: String,
+    pub(crate) alias: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<String>,
+    pub(crate) effort: Option<String>,
     margin: serde_json::Number,
-    outcome_label: Label,
+    pub(crate) outcome_label: Label,
     pii: bool,
 }
 
@@ -385,6 +385,29 @@ impl Scan {
                 let done = self.finish(storage, snapshot, policy, &mut budget, &mut rows)?;
                 return Ok((rows, done));
             }
+        }
+    }
+}
+
+/// Every row the export would write, over one pinned revision. `None` means that
+/// compaction dropped the revision while it was being read.
+pub(crate) fn all_outcomes(
+    storage: &dyn StorageBackend,
+    project: &str,
+    policy: &ScreenPolicy,
+) -> asrv_storage::Result<Option<Vec<RouteOutcome>>> {
+    let (_, revision) = storage.adec_dataset_window(project)?;
+    let snapshot = DatasetSnapshot { project, revision };
+    let (mut scan, mut outcomes) = (Scan::default(), Vec::new());
+    loop {
+        let deadline = Instant::now() + PAGE_TIME;
+        let (rows, done) = scan.page(storage, snapshot, policy, MAX_PAGE, deadline)?;
+        if storage.adec_dataset_window(project)?.0 > revision {
+            return Ok(None);
+        }
+        outcomes.extend(rows);
+        if done {
+            return Ok(Some(outcomes));
         }
     }
 }

@@ -69,7 +69,7 @@ fn pinned_rows() -> Vec<Value> {
     rows
 }
 
-fn hub_rows() -> Vec<Value> {
+pub(super) fn hub_rows() -> Vec<Value> {
     let mut rows = pinned_rows();
     // The pinned excerpt starts at acceptance. Model a complete history at
     // the same offsets without changing the upstream fixture.
@@ -82,14 +82,14 @@ fn hub_rows() -> Vec<Value> {
     rows
 }
 
-fn shadow(id: u8) -> Value {
+pub(super) fn shadow(id: u8) -> Value {
     let mut row: Value = serde_json::from_str(ADEC.lines().nth(1).unwrap()).unwrap();
     row["id"] = id.to_string().repeat(32).into();
     row["pii"] = false.into();
     row
 }
 
-fn outcome(id: u8, label: &str) -> Value {
+pub(super) fn outcome(id: u8, label: &str) -> Value {
     json!({"v":1,"kind":"outcome","id":id.to_string().repeat(32),
         "at":"2026-12-15T10:05:00.000Z","pii":false,"label":label})
 }

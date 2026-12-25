@@ -138,6 +138,14 @@ Use `asrv digest [--window 7d]` with an owner bearer key to summarize each confi
 
 A task is counted in `excludedTaskCount` instead when its history or receipts cannot be measured: no collected `proposed` or `backlogged` event, a recorded loss that ends after its start, private or PII rows, an unobserved skill inventory, or receipts without covering IDs. `withoutReceiptTaskCount` counts complete tasks that have no receipt of that kind. Review ledger findings have no task ID, so they are not joined (`reviewFindingsStatus: "not_joined"`).
 
+### Routing insights
+
+`GET /v1/insights/routing?projectId=PROJECT` reports, for one project and an owner token, what became of each routing choice. It counts the outcomes that `asrv export adec-dataset` writes (next section), grouped by policy, alias and effort. `unlabelledRoutes` counts the route IDs that the export leaves out. It makes no model calls.
+
+Tokens come from the `usage` rows of the turn each route selected. A turn without such a row, or one that several routes share, has unknown tokens. `sum` is `null` while any route in the group is unknown, `knownSum` adds up the others, and `unknownRoutes` says how many are missing. Token counts are as the hub recorded them, and providers differ in whether input tokens include cached ones. Spend is not recorded, so `spendUsd` is `null`.
+
+Outcomes come from one snapshot. Routes and usage that arrive during the request can already appear in the other figures. If the snapshot expires while it is being read, the server returns HTTP 409 (`dataset_changed`): repeat the request.
+
 ### Route outcomes for agent-decide
 
 Use an owner token and the project ID shared by the hub and decision collectors. The command writes one JSON object per line to stdout. When the export succeeds, an empty file means no route both had enough evidence and passed the server's screening policy. A failed export, such as an older server or a rejected token, exits nonzero and can leave the file empty, so run the evaluation only after a successful export.

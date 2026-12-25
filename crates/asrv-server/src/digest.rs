@@ -142,20 +142,20 @@ pub enum DigestError {
 }
 
 #[derive(Default)]
-struct Counter {
-    sum: u64,
-    unknown: u64,
+pub(crate) struct Counter {
+    pub(crate) sum: u64,
+    pub(crate) unknown: u64,
 }
 
 impl Counter {
-    fn add(&mut self, value: Option<u64>) {
+    pub(crate) fn add(&mut self, value: Option<u64>) {
         match value {
             Some(value) => self.sum = self.sum.saturating_add(value),
             None => self.unknown += 1,
         }
     }
 
-    fn value(&self) -> Option<u64> {
+    pub(crate) fn value(&self) -> Option<u64> {
         (self.unknown == 0).then_some(self.sum)
     }
 }

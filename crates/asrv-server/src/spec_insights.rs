@@ -28,7 +28,7 @@ use crate::{
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct SpecsQuery {
+pub(crate) struct ProjectQuery {
     project_id: String,
 }
 
@@ -159,7 +159,7 @@ fn build(
     storage: &dyn StorageBackend,
     project: String,
     policy: &ScreenPolicy,
-) -> asrv_storage::Result<SpecInsights> {
+) -> asrv_storage::Result<Option<SpecInsights>> {
     // Read the rows first: a loss committed in between can only exclude more.
     let rows = storage.ahub_kind_rows(&project, &["task", "skill_read", "spec_read"])?;
     let mut loss_ends = HashMap::<_, u64>::new();
@@ -196,18 +196,21 @@ fn build(
     for ((stream, _), evidence) in tasks {
         settle(&stream, evidence);
     }
-    Ok(SpecInsights {
+    Ok(Some(SpecInsights {
         project_id: project,
         review_findings_status: "not_joined",
         specs: specs.finish(),
         skills: skills.finish(),
-    })
+    }))
 }
 
-pub(crate) async fn specs(
-    State(state): State<Arc<AppState>>,
-    Extension(identity): Extension<Authenticated>,
-    query: Result<Query<SpecsQuery>, QueryRejection>,
+/// Answer one owner request about one screened project. A builder returns `None`
+/// when the evidence it pinned expired while it was reading.
+pub(crate) async fn respond<T: Serialize + Send + 'static>(
+    state: Arc<AppState>,
+    identity: Authenticated,
+    query: Result<Query<ProjectQuery>, QueryRejection>,
+    build: fn(&dyn StorageBackend, String, &ScreenPolicy) -> asrv_storage::Result<Option<T>>,
 ) -> Response {
     let refusal = |status: StatusCode, error: &str, cause: &str, next: &str| {
         (
@@ -220,7 +223,7 @@ pub(crate) async fn specs(
         return refusal(
             StatusCode::FORBIDDEN,
             "owner_required",
-            "Spec and skill insights require owner access.",
+            "Insights require owner access.",
             "Use an owner bearer token.",
         );
     }
@@ -240,12 +243,26 @@ pub(crate) async fn specs(
     match tokio::task::spawn_blocking(move || build(storage.as_ref(), query.project_id, &policy))
         .await
     {
-        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Ok(Some(report))) => Json(report).into_response(),
+        Ok(Ok(None)) => refusal(
+            StatusCode::CONFLICT,
+            "dataset_changed",
+            "The route evidence for this snapshot is no longer available.",
+            "Repeat the request to use a new snapshot.",
+        ),
         _ => refusal(
             StatusCode::SERVICE_UNAVAILABLE,
             "insights_unavailable",
-            "Could not read the stored hub rows.",
+            "Could not read the stored rows.",
             "Check server storage health and retry.",
         ),
     }
+}
+
+pub(crate) async fn specs(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Authenticated>,
+    query: Result<Query<ProjectQuery>, QueryRejection>,
+) -> Response {
+    respond(state, identity, query, build).await
 }

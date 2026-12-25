@@ -622,6 +622,10 @@ fn router(state: AppState) -> Router {
         .route("/v1/insights/digest", get(crate::digest::digest))
         .route("/v1/insights/specs", get(crate::spec_insights::specs))
         .route(
+            "/v1/insights/routing",
+            get(crate::routing_insights::routing),
+        )
+        .route(
             "/v1/export/adec-dataset",
             get(crate::adec_dataset::adec_dataset)
                 .layer(axum::Extension(crate::adec_dataset::Cursors::default())),
@@ -2104,3 +2108,7 @@ mod adec_dataset_tests;
 #[cfg(test)]
 #[path = "../tests/s4/spec_insights.rs"]
 mod spec_insights_tests;
+
+#[cfg(test)]
+#[path = "../tests/s4/routing_insights.rs"]
+mod routing_insights_tests;
