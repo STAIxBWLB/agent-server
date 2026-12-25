@@ -916,16 +916,14 @@ impl StorageBackend for SqliteStorageBackend {
         ahub::cursor(&*self.lock()?, machine_id, source)
     }
 
-    fn ahub_digest_rows(&self) -> Result<Vec<crate::AhubDigestRow>> {
-        ahub::digest_rows(&*self.lock()?)
-    }
-
-    fn ahub_kind_rows(
+    fn ahub_kind_page(
         &self,
         project_id: &str,
         kinds: &[&str],
+        after: Option<(&str, i64)>,
+        limit: usize,
     ) -> Result<Vec<crate::AhubDigestRow>> {
-        ahub::kind_rows(&*self.lock()?, project_id, kinds)
+        ahub::kind_page(&*self.lock()?, project_id, kinds, after, limit)
     }
 
     fn adec_dataset_window(&self, project: &str) -> Result<(i64, i64)> {

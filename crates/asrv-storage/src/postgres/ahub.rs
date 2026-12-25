@@ -150,20 +150,6 @@ pub(super) fn cursor(
         .map(|row| row.get(0)))
 }
 
-pub(super) fn digest_rows(db: &mut impl GenericClient) -> Result<Vec<AhubDigestRow>> {
-    Ok(db
-        .query(
-            "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,\"row\"
-             FROM ahub_events
-             WHERE kind IN ('task','usage')
-             ORDER BY project_id,epoch,byte_offset",
-            &[],
-        )?
-        .into_iter()
-        .map(event_row)
-        .collect())
-}
-
 pub(super) fn losses(
     db: &mut impl GenericClient,
     project: &str,
@@ -188,18 +174,22 @@ pub(super) fn losses(
         .collect())
 }
 
-pub(super) fn kind_rows(
+pub(super) fn kind_page(
     db: &mut impl GenericClient,
     project: &str,
     kinds: &[&str],
+    after: Option<(&str, i64)>,
+    limit: usize,
 ) -> Result<Vec<AhubDigestRow>> {
+    let (epoch, offset) = after.unwrap_or(("", -1));
+    // The page order is the primary key's, so it keeps the column's collation.
     Ok(db
         .query(
             "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,\"row\"
-         FROM ahub_events
-         WHERE project_id=$1 AND kind=ANY($2)
-         ORDER BY epoch,byte_offset",
-            &[&project, &kinds],
+             FROM ahub_events
+             WHERE project_id=$1 AND kind=ANY($2) AND (epoch,byte_offset) > ($3,$4)
+             ORDER BY epoch,byte_offset LIMIT $5",
+            &[&project, &kinds, &epoch, &offset, &i64::try_from(limit)?],
         )?
         .into_iter()
         .map(event_row)

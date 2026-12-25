@@ -14,7 +14,10 @@ use asrv_storage::{
 use axum::{
     Extension, Json,
     extract::{Query, State, rejection::QueryRejection},
-    http::StatusCode,
+    http::{
+        HeaderValue, StatusCode,
+        header::{ALLOW, CONNECTION},
+    },
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -251,6 +254,26 @@ pub(crate) fn parse_event(stored: &AhubDigestRow, project: &str) -> asrv_storage
     Ok(row)
 }
 
+/// The next page of a project's rows of the given kinds, and whether it is the last.
+/// `after` is the place in the log between pages.
+pub(crate) fn kind_page(
+    storage: &dyn StorageBackend,
+    project: &str,
+    kinds: &[&str],
+    after: &mut Option<(String, i64)>,
+    limit: usize,
+) -> asrv_storage::Result<(Vec<AhubDigestRow>, bool)> {
+    let from = after
+        .as_ref()
+        .map(|(epoch, offset)| (epoch.as_str(), *offset));
+    let rows = storage.ahub_kind_page(project, kinds, from, limit)?;
+    if let Some(last) = rows.last() {
+        *after = Some((last.epoch.clone(), last.offset));
+    }
+    let done = rows.len() < limit;
+    Ok((rows, done))
+}
+
 impl Scan {
     // Return false when the current task needs another slice. No outcome is
     // visible until the last event has been examined, including later resets.
@@ -412,6 +435,16 @@ impl Scan {
     }
 }
 
+/// Sent with every cursor. A connection has one lifetime for all its requests, and a
+/// cursor works once, so the next request needs a new connection.
+pub(crate) const CLOSE: HeaderValue = HeaderValue::from_static("close");
+
+/// Axum answers HEAD with the GET handler, which would use up a cursor and then drop
+/// the body that names the next one.
+pub(crate) async fn refuse_head() -> Response {
+    (StatusCode::METHOD_NOT_ALLOWED, [(ALLOW, "GET")]).into_response()
+}
+
 // A cursor holds a revision and one incremental task. Keep private join keys
 // and screening state off the wire, and release connections between requests.
 struct Continuation<T> {
@@ -525,7 +558,7 @@ pub(crate) async fn adec_dataset(
             StatusCode::BAD_REQUEST,
             "invalid_dataset_query",
             "The export requires one screened project and a valid page size.",
-            "Supply a single projectId and an optional limit from 1 to 256.",
+            "Supply a single projectId, at most one cursor and an optional limit from 1 to 256.",
         );
     };
     let mut scan = match &query.cursor {
@@ -572,7 +605,14 @@ pub(crate) async fn adec_dataset(
         Ok(Ok(Some(page))) if legacy && page.next_cursor.is_none() => {
             Json(page.rows).into_response()
         }
-        Ok(Ok(Some(page))) => Json(page).into_response(),
+        Ok(Ok(Some(page))) => {
+            let unfinished = page.next_cursor.is_some();
+            let mut response = Json(page).into_response();
+            if unfinished {
+                response.headers_mut().insert(CONNECTION, CLOSE);
+            }
+            response
+        }
         Ok(Ok(None)) => refusal(
             StatusCode::CONFLICT,
             "dataset_changed",

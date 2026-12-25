@@ -138,15 +138,19 @@ Use `asrv digest [--window 7d]` with an owner bearer key to summarize each confi
 
 A task is counted in `excludedTaskCount` instead when its history or receipts cannot be measured: no collected `proposed` or `backlogged` event, a recorded loss that ends after its start, private or PII rows, an unobserved skill inventory, or receipts without covering IDs. `withoutReceiptTaskCount` counts complete tasks that have no receipt of that kind. Review ledger findings have no task ID, so they are not joined (`reviewFindingsStatus: "not_joined"`).
 
+A long report continues with a cursor, as described under [Continuing a report](#continuing-a-report). Rows that arrive before the last request can already be counted. A loss recorded in the meantime excludes its tasks.
+
 ### Routing insights
 
 `GET /v1/insights/routing?projectId=PROJECT` reports, for one project and an owner token, what became of each routing choice. It counts the outcomes that `asrv export adec-dataset` writes (next section), grouped by policy, alias and effort. `unlabelledRoutes` counts the route IDs in collected hub route events that the export leaves out; a decision that no hub route event names is not counted. It makes no model calls.
 
 Tokens come from the `usage` rows of the turn each route selected. A turn without such a row, or one that several routes share, has unknown tokens. `sum` is `null` while any route in the group is unknown, `knownSum` adds up the others, and `unknownRoutes` says how many are missing. Token counts are as the hub recorded them, and providers differ in whether input tokens include cached ones. Spend is not recorded, so `spendUsd` is `null`.
 
-One request reads outcomes for a few seconds at most, then hands over. A report that is ready comes back whole with HTTP 200. Otherwise the server returns HTTP 202 with only `projectId` and `nextCursor`: repeat the request with `&cursor=NEXT_CURSOR` until it returns 200. The server closes the connection after a 202, so the next request opens a new one. A cursor works once, expires after five minutes and is not interchangeable with an export cursor. The server keeps eight unfinished reports and drops the oldest. For an unknown cursor (HTTP 400, `invalid_insights_cursor`), start again without one.
+Outcomes come from one snapshot. Routes and usage that arrive before the last request can already appear in the other figures. If the snapshot expires before all outcomes are read, the server returns HTTP 409 (`dataset_changed`): start again without a cursor.
 
-Outcomes come from one snapshot. Routes and usage that arrive before the last request can already appear in the other figures. If the snapshot expires first, the server returns HTTP 409 (`dataset_changed`): start again without a cursor. The last request reads all route and usage rows of the project at once, so for a very large project on a slow database link it can still outlast its connection.
+### Continuing a report
+
+The spec and routing reports read stored rows for a few seconds per request at most, then hand over. A report that is ready comes back whole with HTTP 200. Otherwise the server returns HTTP 202 with only `projectId` and `nextCursor`: repeat the request with `&cursor=NEXT_CURSOR` until it returns 200. The server closes the connection after a 202, so the next request opens a new one. A cursor works once, expires after five minutes and belongs to one kind of report; an export cursor is not one. The server keeps eight unfinished reports of each kind and drops the oldest. For an unknown cursor (HTTP 400, `invalid_insights_cursor`), start again without one. HEAD requests are refused with HTTP 405.
 
 ### Route outcomes for agent-decide
 
@@ -169,7 +173,7 @@ The CLI emits `agent-decide.route-outcome-set/v1` in ID order, with only the sch
 
 The CLI follows pages automatically, including empty pages while the server checks a long task history. It validates the full export before writing to stdout and uses temporary storage for large results. Back up the database and upgrade the server first (SQLite schema 30, PostgreSQL schema 22), then the CLI. Older clients can only read exports that fit in one response.
 
-HTTP clients can add `limit=1` through `limit=256` to request a page with `rows` and `nextCursor`. The limit counts route events in decision ID, epoch and byte offset order. The server also bounds task history reads, so a short or empty page can have a continuation. Pass each non-null `nextCursor` as `cursor` with the same project on the same server instance. Stop at `nextCursor: null`. Each cursor works once and expires after five minutes. The server keeps up to 128 pending cursors across projects. At capacity, it expires the oldest cursor to make room for the next one. Restart from the beginning if the cursor expires or the screening policy changes. Without either parameter the server returns the original JSON array for a complete single page and the paged response otherwise.
+HTTP clients can add `limit=1` through `limit=256` to request a page with `rows` and `nextCursor`. The limit counts route events in decision ID, epoch and byte offset order. The server also bounds task history reads, so a short or empty page can have a continuation. Pass each non-null `nextCursor` as `cursor` with the same project on the same server instance. Stop at `nextCursor: null`. Each cursor works once and expires after five minutes. The server keeps up to 128 pending cursors across projects. At capacity, it expires the oldest cursor to make room for the next one. Restart from the beginning if the cursor expires or the screening policy changes. The server closes the connection after a page with a `nextCursor` and refuses HEAD requests with HTTP 405. Without either parameter the server returns the original JSON array for a complete single page and the paged response otherwise.
 
 Collection can continue during an export. The first page pins the project's committed revision. Every page uses the routes, task history, loss ranges, proposal fields and outcomes visible at that revision. Start a new export to see later evidence, including fields added to earlier events.
 

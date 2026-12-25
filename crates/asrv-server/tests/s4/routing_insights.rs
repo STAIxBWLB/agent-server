@@ -1,8 +1,9 @@
 //! The pinned agent-hub v0.64.0 routes with synthetic usage rows.
 
-use super::adec_dataset_tests::{app_with_storage, hub_rows, ingest, outcome, request, shadow};
+use super::adec_dataset_tests::{
+    app_with_storage, continued, hub_rows, ingest, outcome, request, send, shadow, sliced,
+};
 use super::*;
-use crate::routing_insights::{RoutingCursors, advance};
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -133,118 +134,121 @@ async fn check_groups(app: &Router, token: &str) {
     assert_eq!(group["totalTokens"], tokens(None, 0, 1));
 }
 
-/// One request that has no time left after its first read.
-async fn step(
-    storage: &Arc<dyn asrv_storage::StorageBackend>,
-    cursors: &RoutingCursors,
-    project: &str,
-    cursor: Option<String>,
-) -> Response {
-    let (storage, cursors) = (Arc::clone(storage), cursors.clone());
-    let project = project.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let policy = asrv_index::ScreenPolicy::default();
-        let cursor = cursor.as_deref();
-        advance(
-            storage.as_ref(),
-            project,
-            &policy,
-            &cursors,
-            cursor,
-            Duration::ZERO,
-        )
-        .unwrap()
-    })
-    .await
-    .unwrap()
-}
-
-async fn slice(
-    storage: &Arc<dyn asrv_storage::StorageBackend>,
-    cursors: &RoutingCursors,
-    project: &str,
-    cursor: Option<String>,
-) -> (StatusCode, Value) {
-    let response = step(storage, cursors, project, cursor).await;
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap())
-}
-
 /// Runs after `check_groups` over the same rows.
-async fn check_slices(app: &Router, token: &str, storage: &Arc<dyn asrv_storage::StorageBackend>) {
-    let cursors = RoutingCursors::default();
+async fn check_slices(app: &Router, token: &str) {
+    let slices = sliced(app, 1);
     let start = async || {
-        let (status, body) = slice(storage, &cursors, PROJECT, None).await;
-        assert_eq!(status, StatusCode::ACCEPTED);
+        let body = request(&slices, token, URL, None, StatusCode::ACCEPTED).await;
         body["nextCursor"].as_str().unwrap().to_owned()
     };
     let expected = request(app, token, URL, None, StatusCode::OK).await;
-    let mut next = start().await;
-    let mut requests = 1;
-    let report = loop {
-        let (status, body) = slice(storage, &cursors, PROJECT, Some(next)).await;
-        requests += 1;
-        assert!(requests < 100, "the report did not finish");
-        if status == StatusCode::OK {
-            break body;
-        }
-        assert_eq!(status, StatusCode::ACCEPTED);
-        next = body["nextCursor"].as_str().unwrap().to_owned();
-        assert_eq!(body, json!({"projectId":PROJECT,"nextCursor":next}));
-    };
-    assert!(requests > 2);
+    let (report, before) = continued(&slices, token, URL, None).await;
+    assert_eq!(report, expected);
+    // Only the read of routes and usage sees usage rows, so there the time runs out too:
+    // each row more is one request more.
+    let idle = (9010..9013).map(|at| usage(at, "idle", [1, 1])).collect();
+    ingest(app, token, "ahub", "fixture", PROJECT, idle).await;
+    let (report, requests) = continued(&slices, token, URL, None).await;
+    assert_eq!(requests, before + 3);
     assert_eq!(report, expected);
 
     // A cursor continues only its own report.
-    let (status, body) = slice(storage, &cursors, "example/other", Some(start().await)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"], "invalid_insights_cursor");
+    let other = "/v1/insights/routing?projectId=example%2Fother";
     let page = format!("{DATASET}&limit=1");
     let page = request(app, token, &page, None, StatusCode::OK).await;
-    let url = format!("{URL}&cursor={}", page["nextCursor"].as_str().unwrap());
-    let refused = request(app, token, &url, None, StatusCode::BAD_REQUEST).await;
-    assert_eq!(refused["error"], "invalid_insights_cursor");
+    let exported = page["nextCursor"].as_str().unwrap();
+    for url in [
+        format!("{other}&cursor={}", start().await),
+        format!("{URL}&cursor={exported}"),
+    ] {
+        let refused = request(app, token, &url, None, StatusCode::BAD_REQUEST).await;
+        assert_eq!(refused["error"], "invalid_insights_cursor");
+    }
 
     // Compaction keeps 128 prior labels, so one more drops the pinned revision.
     let pinned = start().await;
+    // The last cursor of a report has every outcome and needs no snapshot.
+    let mut last = start().await;
+    for _ in 2..requests {
+        let url = format!("{URL}&cursor={last}");
+        let body = request(&slices, token, &url, None, StatusCode::ACCEPTED).await;
+        last = body["nextCursor"].as_str().unwrap().to_owned();
+    }
     for i in 0..129 {
         let mut row = outcome(2, ["failed", "retried"][i % 2]);
         row["at"] = json!(format!("2026-12-15T10:10:00.{i:03}Z"));
         ingest(app, token, "adec", "fixture", PROJECT, vec![row]).await;
     }
-    let (status, body) = slice(storage, &cursors, PROJECT, Some(pinned)).await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    let url = format!("{URL}&cursor={pinned}");
+    let body = request(app, token, &url, None, StatusCode::CONFLICT).await;
     assert_eq!(body["error"], "dataset_changed");
     assert!(body.get("groups").is_none());
+    let url = format!("{URL}&cursor={last}");
+    let report = request(app, token, &url, None, StatusCode::OK).await;
+    assert_eq!(report, expected);
 }
 
 #[tokio::test]
 async fn routing_insights_match_the_dataset_and_count_tokens_once() {
     let dir = tempfile::tempdir().unwrap();
-    let storage: Arc<dyn asrv_storage::StorageBackend> =
-        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
-    let (app, token, _) = app_with_storage(dir.path(), Arc::clone(&storage));
+    let storage = Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    let (app, token, _) = app_with_storage(dir.path(), storage);
     let empty = request(&app, &token, URL, None, StatusCode::OK).await;
     assert_eq!(
         empty,
         json!({"projectId":PROJECT,"unlabelledRoutes":0,"groups":[]})
     );
     check_groups(&app, &token).await;
-    check_slices(&app, &token, &storage).await;
+    check_slices(&app, &token).await;
 }
 
 #[tokio::test]
-async fn a_report_outlasts_the_connection_of_a_pooled_client() {
+async fn cursors_survive_head_and_work_once() {
     let dir = tempfile::tempdir().unwrap();
-    let storage: Arc<dyn asrv_storage::StorageBackend> =
-        Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
-    let (app, token, _) = app_with_storage(dir.path(), Arc::clone(&storage));
+    let storage = Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    let (app, token, _) = app_with_storage(dir.path(), storage);
     check_groups(&app, &token).await;
-    let expected = request(&app, &token, URL, None, StatusCode::OK).await;
+    let slices = sliced(&app, 1);
+    let specs = "/v1/insights/specs?projectId=example%2Fdemo";
+    let export = format!("{DATASET}&limit=1");
+    for url in [URL, specs, &export] {
+        let response = send(&slices, &token, "GET", url).await;
+        assert_eq!(response.headers()[header::CONNECTION], "close", "{url}");
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let next = format!("{url}&cursor={}", body["nextCursor"].as_str().unwrap());
 
+        let head = send(&slices, &token, "HEAD", &next).await;
+        assert_eq!(head.status(), StatusCode::METHOD_NOT_ALLOWED, "{url}");
+        assert_eq!(head.headers()[header::ALLOW], "GET");
+        let twice = format!("{next}&cursor=again");
+        let twice = request(&slices, &token, &twice, None, StatusCode::BAD_REQUEST).await;
+        assert!(
+            twice["nextStep"]
+                .as_str()
+                .unwrap()
+                .contains("at most one cursor")
+        );
+
+        assert!(
+            send(&slices, &token, "GET", &next)
+                .await
+                .status()
+                .is_success()
+        );
+        let used = request(&slices, &token, &next, None, StatusCode::BAD_REQUEST).await;
+        assert!(
+            used["error"].as_str().unwrap().ends_with("_cursor"),
+            "{used}"
+        );
+    }
+}
+
+/// One pooled client follows the cursors from `url`, each request taking 200 ms, over
+/// connections that end after one second. Returns every body.
+async fn pooled(app: Router, token: &str, url: &str) -> Vec<Value> {
     let lifetime = Duration::from_secs(1);
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = tcp.local_addr().unwrap();
@@ -253,38 +257,49 @@ async fn a_report_outlasts_the_connection_of_a_pooled_client() {
         slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         lifetime,
     };
-    let cursors = RoutingCursors::default();
-    let slow = Router::new().route(
-        "/",
-        get(move |cursor: String| async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let cursor = (!cursor.is_empty()).then_some(cursor);
-            step(&storage, &cursors, PROJECT, cursor).await
-        }),
-    );
+    let slow = app.layer(middleware::from_fn(async |request: Request, next: Next| {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        next.run(request).await
+    }));
     let server = tokio::spawn(async move { axum::serve(listener, slow).await });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let started = Instant::now();
-    let mut cursor = String::new();
-    let report = loop {
+    let mut next = format!("http://{address}{url}");
+    let mut bodies = Vec::new();
+    loop {
         assert!(started.elapsed() < Duration::from_secs(60));
-        let response = client
-            .get(format!("http://{address}/"))
-            .body(cursor)
-            .send()
-            .await
-            .unwrap();
-        let status = response.status();
+        let response = client.get(&next).bearer_auth(token).send().await.unwrap();
+        assert!(response.status().is_success());
         let body: Value = response.json().await.unwrap();
-        if status == StatusCode::OK {
-            break body;
-        }
-        assert_eq!(status, StatusCode::ACCEPTED);
-        cursor = body["nextCursor"].as_str().unwrap().to_owned();
-    };
+        let cursor = body["nextCursor"].as_str().map(str::to_owned);
+        bodies.push(body);
+        let Some(cursor) = cursor else { break };
+        next = format!("http://{address}{url}&cursor={cursor}");
+    }
     server.abort();
     assert!(started.elapsed() > lifetime);
-    assert_eq!(report, expected);
+    bodies
+}
+
+#[tokio::test]
+async fn reports_and_exports_outlast_the_connection_of_a_pooled_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    let (app, token, _) = app_with_storage(dir.path(), storage);
+    check_groups(&app, &token).await;
+    let expected = request(&app, &token, URL, None, StatusCode::OK).await;
+    let dataset = request(&app, &token, DATASET, None, StatusCode::OK).await;
+    let export = format!("{DATASET}&limit=1");
+    let (reports, pages) = tokio::join!(
+        pooled(sliced(&app, 2), &token, URL),
+        pooled(app.clone(), &token, &export)
+    );
+    assert_eq!(reports.last(), Some(&expected));
+    let rows: Vec<_> = pages
+        .iter()
+        .flat_map(|page| page["rows"].as_array().unwrap().clone())
+        .collect();
+    assert_eq!(json!(rows), dataset);
 }
 
 #[cfg(feature = "postgres")]
@@ -300,10 +315,10 @@ fn routing_insights_match_on_postgres() {
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let storage = super::adec_dataset_tests::postgres_storage(&url);
-    let (app, token, _) = app_with_storage(dir.path(), Arc::clone(&storage));
+    let (app, token, _) = app_with_storage(dir.path(), storage);
     runtime.block_on(async {
         check_groups(&app, &token).await;
-        check_slices(&app, &token, &storage).await;
+        check_slices(&app, &token).await;
     });
 }
 

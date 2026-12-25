@@ -823,12 +823,14 @@ impl StorageBackend for PostgresStorageBackend {
         ahub::cursor(&mut *self.client()?, machine_id, source)
     }
 
-    fn ahub_digest_rows(&self) -> Result<Vec<AhubDigestRow>> {
-        ahub::digest_rows(&mut *self.client()?)
-    }
-
-    fn ahub_kind_rows(&self, project_id: &str, kinds: &[&str]) -> Result<Vec<AhubDigestRow>> {
-        ahub::kind_rows(&mut *self.client()?, project_id, kinds)
+    fn ahub_kind_page(
+        &self,
+        project_id: &str,
+        kinds: &[&str],
+        after: Option<(&str, i64)>,
+        limit: usize,
+    ) -> Result<Vec<AhubDigestRow>> {
+        ahub::kind_page(&mut *self.client()?, project_id, kinds, after, limit)
     }
 
     fn adec_dataset_window(&self, project: &str) -> Result<(i64, i64)> {

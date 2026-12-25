@@ -83,8 +83,8 @@ pub struct AhubTaskKey {
     pub task_id: i64,
 }
 
-/// Stored task and usage rows used by the deterministic digest. Task history is retained so
-/// the current task state can be reconstructed; the server parses timestamps for windowing.
+/// One stored event row with its attribution. The server parses the row's own fields and
+/// timestamps.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AhubDigestRow {
     pub project_id: String,

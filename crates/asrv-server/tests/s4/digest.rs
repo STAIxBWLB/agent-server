@@ -582,6 +582,28 @@ fn digest_keeps_unreported_total_tokens_unknown() {
 }
 
 #[test]
+fn digest_reads_every_page_of_every_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = SqliteStorageBackend::open(dir.path()).unwrap();
+    let generated_time = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let usage_at = at(generated_time - time::Duration::minutes(30));
+    // One project ends on a page boundary, the other just past one.
+    let projects = [("example/first", 256), ("example/second", 257)];
+    for (project, rows) in projects {
+        for offset in 0..rows {
+            let usage = json!({"usage":{"totalTokens":1}});
+            let row = event_row(project, EPOCH, offset, &usage_at, "usage", None, usage);
+            seed_row(&storage, project, "machine-one", row);
+        }
+    }
+    let group = projects
+        .map(|(project, _)| LineageScope::parse(&format!("project:{project}")).unwrap())
+        .into();
+    let digest = crate::digest::build_digest(&storage, &[group], "7d", generated_time).unwrap();
+    assert_eq!(digest.groups[0].usage[0].total_tokens, Some(513));
+}
+
+#[test]
 fn digest_uses_fractional_now_and_future_task_state() {
     let dir = tempfile::tempdir().unwrap();
     let storage = SqliteStorageBackend::open(dir.path()).unwrap();

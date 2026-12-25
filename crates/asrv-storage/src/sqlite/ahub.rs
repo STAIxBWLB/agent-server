@@ -204,17 +204,6 @@ pub(super) fn cursor(db: &Connection, machine_id: &str, source: &str) -> Result<
         .optional()?)
 }
 
-pub(super) fn digest_rows(db: &Connection) -> Result<Vec<AhubDigestRow>> {
-    let mut statement = db.prepare(
-        "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,row
-         FROM ahub_events
-         WHERE kind IN ('task','usage')
-         ORDER BY project_id,epoch,byte_offset",
-    )?;
-    let rows = statement.query_map([], event_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
 pub(super) fn losses(db: &Connection, project: &str) -> Result<Vec<(String, AhubLoss)>> {
     let mut statement = db.prepare(
         "SELECT machine_id,epoch,from_offset,to_offset FROM ahub_losses WHERE project_id=?1
@@ -233,19 +222,29 @@ pub(super) fn losses(db: &Connection, project: &str) -> Result<Vec<(String, Ahub
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub(super) fn kind_rows(
+pub(super) fn kind_page(
     db: &Connection,
     project: &str,
     kinds: &[&str],
+    after: Option<(&str, i64)>,
+    limit: usize,
 ) -> Result<Vec<AhubDigestRow>> {
-    let mut statement = db.prepare(
+    let (epoch, offset) = after.unwrap_or(("", -1));
+    let mut statement = db.prepare_cached(
         "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,row
          FROM ahub_events
          WHERE project_id=?1 AND kind IN (SELECT value FROM json_each(?2))
-         ORDER BY epoch,byte_offset",
+           AND (epoch,byte_offset) > (?3,?4)
+         ORDER BY epoch,byte_offset LIMIT ?5",
     )?;
     let rows = statement.query_map(
-        rusqlite::params![project, serde_json::to_string(kinds)?],
+        params![
+            project,
+            serde_json::to_string(kinds)?,
+            epoch,
+            offset,
+            i64::try_from(limit)?
+        ],
         event_row,
     )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

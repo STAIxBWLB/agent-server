@@ -384,7 +384,7 @@ pub fn ahub_replay_conflicts_on_incomparable_new_field_sets(factory: Factory) {
     assert_eq!(conflict(failure), AhubConflict::Row);
 }
 
-pub fn adec_dataset_reads_only_project_routes_and_task_history(factory: Factory) {
+pub fn ahub_kind_pages_read_only_one_project_and_its_kinds(factory: Factory) {
     let data = TempDir::new().unwrap();
     let storage = factory(&data);
     let events = [
@@ -407,7 +407,12 @@ pub fn adec_dataset_reads_only_project_routes_and_task_history(factory: Factory)
             )
             .unwrap();
     }
-    let rows = storage.ahub_kind_rows("one", &["task", "route"]).unwrap();
+    let page = |project, kinds: &[&str], after, limit| {
+        storage
+            .ahub_kind_page(project, kinds, after, limit)
+            .unwrap()
+    };
+    let rows = page("one", &["task", "route"], None, 9);
     assert_eq!(rows.len(), 2);
     assert!(
         rows.iter()
@@ -415,18 +420,70 @@ pub fn adec_dataset_reads_only_project_routes_and_task_history(factory: Factory)
     );
     assert_eq!((rows[0].kind.as_str(), rows[0].offset), ("route", 10));
     assert_eq!((rows[1].kind.as_str(), rows[1].offset), ("task", 30));
-    let routes = storage.ahub_kind_rows("one", &["route"]).unwrap();
+    let routes = page("one", &["route"], None, 9);
     assert_eq!(routes.iter().map(|r| r.offset).collect::<Vec<_>>(), [10]);
-    assert!(storage.ahub_kind_rows("one", &[]).unwrap().is_empty());
-    assert!(
-        storage
-            .ahub_kind_rows("others", &["task", "route"])
-            .unwrap()
-            .is_empty()
-    );
+    assert!(page("one", &[], None, 9).is_empty());
+    assert!(page("others", &["task", "route"], None, 9).is_empty());
 }
 
-pub fn ahub_digest_rows_keep_task_history_and_usage_rows(factory: Factory) {
+pub fn ahub_kind_pages_cross_epochs_without_gaps(factory: Factory) {
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    // A later epoch starts again at a lower offset.
+    let next = "f".repeat(32);
+    let mut events = vec![
+        event(10, SHA_A),
+        usage_event(20, SHA_B, "{}"),
+        event(30, SHA_C),
+        event(40, SHA_A),
+    ];
+    for (offset, sha256) in [(5, SHA_B), (30, SHA_C)] {
+        events.push(AhubEvent {
+            epoch: &next,
+            ..event(offset, sha256)
+        });
+    }
+    storage
+        .ingest_ahub(
+            &AhubIngest {
+                losses: &[],
+                machine_id: "fixture",
+                project_id: "one",
+                source: "ahub:one",
+                events: &events,
+                cursor: None,
+            },
+            1,
+        )
+        .unwrap();
+    for limit in 1..=6 {
+        let mut seen = Vec::<(String, i64)>::new();
+        loop {
+            let after = seen.last().map(|(epoch, offset)| (epoch.as_str(), *offset));
+            let rows = storage
+                .ahub_kind_page("one", &["task"], after, limit)
+                .unwrap();
+            assert!(rows.len() <= limit);
+            if rows.is_empty() {
+                break;
+            }
+            seen.extend(rows.into_iter().map(|row| (row.epoch, row.offset)));
+        }
+        let seen: Vec<_> = seen.iter().map(|(e, o)| (e.as_str(), *o)).collect();
+        assert_eq!(
+            seen,
+            [
+                (EPOCH, 10),
+                (EPOCH, 30),
+                (EPOCH, 40),
+                (&next, 5),
+                (&next, 30)
+            ]
+        );
+    }
+}
+
+pub fn ahub_kind_pages_keep_task_history_and_usage_rows(factory: Factory) {
     let data = TempDir::new().unwrap();
     let storage = factory(&data);
     let storage: &dyn StorageBackend = storage.as_ref();
@@ -478,7 +535,9 @@ pub fn ahub_digest_rows_keep_task_history_and_usage_rows(factory: Factory) {
         )
         .unwrap();
 
-    let rows = storage.ahub_digest_rows().unwrap();
+    let rows = storage
+        .ahub_kind_page("local:demo", &["task", "usage"], None, 9)
+        .unwrap();
     assert_eq!(rows.len(), 5);
     assert_eq!(rows[0].kind, "task");
     assert_eq!(rows[0].row, TASK_ROW);

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use asrv_index::lineage::LineageScope;
 use asrv_storage::{
-    AhubDigestRow, ProposalKind, ProposalQuery, ProposalStatus, ProposalTarget, SkillCandidate,
-    StorageBackend, skill_candidate_group_sha256,
+    ProposalKind, ProposalQuery, ProposalStatus, ProposalTarget, SkillCandidate, StorageBackend,
+    skill_candidate_group_sha256,
 };
 use axum::{
     Extension, Json,
@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+use crate::adec_dataset::{MAX_PAGE, kind_page};
 
 const MAX_WINDOW_SECONDS: u64 = 365 * 24 * 60 * 60;
 const MAX_FAILURE_CLUSTERS: usize = 10;
@@ -219,9 +221,6 @@ pub(crate) fn build_digest(
     let generated_at = generated_time
         .format(&Rfc3339)
         .map_err(|_| DigestError::InvalidTime)?;
-    let rows = storage
-        .ahub_digest_rows()
-        .map_err(|_| DigestError::Storage)?;
     let mut summaries = Vec::new();
     for group in groups {
         let scopes = group.iter().cloned().collect::<Vec<_>>();
@@ -233,17 +232,11 @@ pub(crate) fn build_digest(
         if projects.is_empty() {
             continue;
         }
-        let project_set = projects.iter().cloned().collect::<BTreeSet<_>>();
-        let group_rows = rows
-            .iter()
-            .filter(|row| project_set.contains(&row.project_id))
-            .collect::<Vec<_>>();
         let candidates = skill_candidates_for_group(storage, &scopes)?;
         summaries.push(build_group_digest(
             storage,
             &scopes,
             &projects,
-            &group_rows,
             &candidates,
             &since,
             generated_time,
@@ -292,7 +285,6 @@ fn build_group_digest(
     storage: &dyn StorageBackend,
     scopes: &[LineageScope],
     projects: &[String],
-    rows: &[&AhubDigestRow],
     candidates: &[SkillCandidate],
     since: &str,
     generated_time: OffsetDateTime,
@@ -315,132 +307,145 @@ fn build_group_digest(
     let mut unknown_usage_model_rows = 0;
     let mut unknown_usage_timestamp_rows = 0;
 
-    for event in rows {
-        let payload = serde_json::from_str::<Value>(&event.row).unwrap_or(Value::Null);
-        if event.kind == "task" {
-            let event_name = payload
-                .get("event")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let state = payload
-                .get("state")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let class = payload
-                .get("class")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let at = payload
-                .get("at")
-                .and_then(Value::as_str)
-                .unwrap_or(&event.at);
-            let row_time = parse_time(at).ok();
-            let in_window = row_time
-                .as_ref()
-                .is_some_and(|at| *at >= since_time && *at <= generated_time);
-            if in_window {
-                if event_name.is_none() {
-                    unknown_events += 1;
-                }
-                if state.is_none() {
-                    unknown_states += 1;
-                }
-                if event_name.is_none() || state.is_none() {
-                    unknown_outcomes += 1;
-                }
-                if class.is_none() {
-                    unknown_classes += 1;
-                }
-                // Without a task ID, prior state cannot be reconstructed. Preserve
-                // the explicit terminal-event handling for these rows.
-                if event.task_id.is_none() {
-                    match (event_name.as_deref(), state.as_deref()) {
-                        (Some("approved"), Some("approved"))
-                        | (Some("done"), Some("approved"))
-                        | (Some("merged outside the hub"), Some("approved")) => {
-                            completed += 1;
-                            by_class.entry(class.clone()).or_default().0 += 1;
+    for project in projects {
+        let (mut after, mut done) = (None, false);
+        while !done {
+            let rows;
+            (rows, done) = kind_page(storage, project, &["task", "usage"], &mut after, MAX_PAGE)
+                .map_err(|_| DigestError::Storage)?;
+            for event in rows {
+                let payload = serde_json::from_str::<Value>(&event.row).unwrap_or(Value::Null);
+                if event.kind == "task" {
+                    let event_name = payload
+                        .get("event")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let state = payload
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let class = payload
+                        .get("class")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let at = payload
+                        .get("at")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&event.at);
+                    let row_time = parse_time(at).ok();
+                    let in_window = row_time
+                        .as_ref()
+                        .is_some_and(|at| *at >= since_time && *at <= generated_time);
+                    if in_window {
+                        if event_name.is_none() {
+                            unknown_events += 1;
                         }
-                        (Some("cancelled"), Some("cancelled")) => {
-                            cancelled += 1;
-                            by_class.entry(class.clone()).or_default().1 += 1;
+                        if state.is_none() {
+                            unknown_states += 1;
                         }
-                        _ => {}
+                        if event_name.is_none() || state.is_none() {
+                            unknown_outcomes += 1;
+                        }
+                        if class.is_none() {
+                            unknown_classes += 1;
+                        }
+                        // Without a task ID, prior state cannot be reconstructed. Preserve
+                        // the explicit terminal-event handling for these rows.
+                        if event.task_id.is_none() {
+                            match (event_name.as_deref(), state.as_deref()) {
+                                (Some("approved"), Some("approved"))
+                                | (Some("done"), Some("approved"))
+                                | (Some("merged outside the hub"), Some("approved")) => {
+                                    completed += 1;
+                                    by_class.entry(class.clone()).or_default().0 += 1;
+                                }
+                                (Some("cancelled"), Some("cancelled")) => {
+                                    cancelled += 1;
+                                    by_class.entry(class.clone()).or_default().1 += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if row_time.is_none() {
+                        unknown_task_timestamp_rows += 1;
+                        unknown_outcomes += 1;
                     }
-                }
-            } else if row_time.is_none() {
-                unknown_task_timestamp_rows += 1;
-                unknown_outcomes += 1;
-            }
-            // Task history uses every valid row so a future-dated event can still
-            // determine the latest state. Only the throughput window is bounded above.
-            if let Some(task_id) = event.task_id {
-                if let Some(at) = row_time {
-                    task_transitions
-                        .entry((event.project_id.clone(), event.machine_id.clone(), task_id))
-                        .or_default()
-                        .push(TaskTransition {
-                            at,
-                            epoch: event.epoch.clone(),
-                            offset: event.offset,
-                            state: state.clone(),
-                            class: class.clone(),
-                        });
-                }
-                let history = task_histories
-                    .entry((event.project_id.clone(), event.machine_id.clone(), task_id))
-                    .or_default();
-                if let Some(at) = row_time {
-                    let key = (at.unix_timestamp_nanos(), event.epoch.clone(), event.offset);
-                    if history.latest_key.as_ref().is_none_or(|old| key > *old) {
-                        history.latest_key = Some(key);
-                        history.latest_at =
-                            Some(at.format(&Rfc3339).unwrap_or_else(|_| event.at.clone()));
-                        history.latest_state = state;
-                        history.latest_class = class;
-                        history.latest_event = event_name;
+                    // Task history uses every valid row so a future-dated event can still
+                    // determine the latest state. Only the throughput window is bounded above.
+                    if let Some(task_id) = event.task_id {
+                        if let Some(at) = row_time {
+                            task_transitions
+                                .entry((
+                                    event.project_id.clone(),
+                                    event.machine_id.clone(),
+                                    task_id,
+                                ))
+                                .or_default()
+                                .push(TaskTransition {
+                                    at,
+                                    epoch: event.epoch.clone(),
+                                    offset: event.offset,
+                                    state: state.clone(),
+                                    class: class.clone(),
+                                });
+                        }
+                        let history = task_histories
+                            .entry((event.project_id.clone(), event.machine_id.clone(), task_id))
+                            .or_default();
+                        if let Some(at) = row_time {
+                            let key =
+                                (at.unix_timestamp_nanos(), event.epoch.clone(), event.offset);
+                            if history.latest_key.as_ref().is_none_or(|old| key > *old) {
+                                history.latest_key = Some(key);
+                                history.latest_at =
+                                    Some(at.format(&Rfc3339).unwrap_or_else(|_| event.at.clone()));
+                                history.latest_state = state;
+                                history.latest_class = class;
+                                history.latest_event = event_name;
+                            }
+                        } else {
+                            history.unknown_timestamp = true;
+                        }
+                    } else {
+                        unknown_task_id_rows += 1;
                     }
-                } else {
-                    history.unknown_timestamp = true;
+                } else if event.kind == "usage" {
+                    let event_time = payload
+                        .get("at")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&event.at);
+                    let Ok(event_at) = parse_time(event_time) else {
+                        unknown_usage_timestamp_rows += 1;
+                        continue;
+                    };
+                    if event_at < since_time || event_at > generated_time {
+                        continue;
+                    }
+                    let provider = payload
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let model = payload
+                        .get("servedModel")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if provider.is_none() {
+                        unknown_usage_provider_rows += 1;
+                    }
+                    if model.is_none() {
+                        unknown_usage_model_rows += 1;
+                    }
+                    let usage_row = payload.get("usage");
+                    let input = token_value(usage_row, "inputTokens");
+                    let output = token_value(usage_row, "outputTokens");
+                    let total = token_value(usage_row, "totalTokens");
+                    let bucket = usage.entry((provider, model)).or_default();
+                    bucket.events += 1;
+                    bucket.input.add(input);
+                    bucket.output.add(output);
+                    bucket.total.add(total);
                 }
-            } else {
-                unknown_task_id_rows += 1;
             }
-        } else if event.kind == "usage" {
-            let event_time = payload
-                .get("at")
-                .and_then(Value::as_str)
-                .unwrap_or(&event.at);
-            let Ok(event_at) = parse_time(event_time) else {
-                unknown_usage_timestamp_rows += 1;
-                continue;
-            };
-            if event_at < since_time || event_at > generated_time {
-                continue;
-            }
-            let provider = payload
-                .get("provider")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let model = payload
-                .get("servedModel")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            if provider.is_none() {
-                unknown_usage_provider_rows += 1;
-            }
-            if model.is_none() {
-                unknown_usage_model_rows += 1;
-            }
-            let usage_row = payload.get("usage");
-            let input = token_value(usage_row, "inputTokens");
-            let output = token_value(usage_row, "outputTokens");
-            let total = token_value(usage_row, "totalTokens");
-            let bucket = usage.entry((provider, model)).or_default();
-            bucket.events += 1;
-            bucket.input.add(input);
-            bucket.output.add(output);
-            bucket.total.add(total);
         }
     }
 
