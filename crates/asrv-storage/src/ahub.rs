@@ -223,18 +223,26 @@ impl std::fmt::Display for AhubConflict {
 
 impl std::error::Error for AhubConflict {}
 
+pub(crate) fn text(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.encode_utf16().count() <= 400
+        && !value.chars().any(char::is_control)
+}
+
+pub(crate) fn hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn valid_cursor(cursor: &AhubCursorAdvance<'_>) -> bool {
+    !cursor.next.is_empty()
+        && cursor.next.len() <= 64 * 1024
+        && cursor.expected.is_none_or(|expected| !expected.is_empty())
+}
+
 pub(crate) fn validate(batch: &AhubIngest<'_>) -> crate::Result<()> {
-    let text = |value: &str| {
-        !value.trim().is_empty()
-            && value.encode_utf16().count() <= 400
-            && !value.chars().any(char::is_control)
-    };
-    let hex = |value: &str, len: usize| {
-        value.len() == len
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    };
     let ok = text(batch.machine_id)
         && text(batch.project_id)
         && batch.source == format!("ahub:{}", batch.project_id)
@@ -248,11 +256,7 @@ pub(crate) fn validate(batch: &AhubIngest<'_>) -> crate::Result<()> {
                 && e.task_id.is_none_or(|id| id > 0 && id <= i64::MAX as u64)
                 && hex(e.content_sha256, 64)
         })
-        && batch.cursor.as_ref().is_none_or(|c| {
-            !c.next.is_empty()
-                && c.next.len() <= 64 * 1024
-                && c.expected.is_none_or(|e| !e.is_empty())
-        });
+        && batch.cursor.as_ref().is_none_or(valid_cursor);
     if ok {
         Ok(())
     } else {

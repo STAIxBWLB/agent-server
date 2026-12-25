@@ -343,6 +343,26 @@ fn seed(data: &TempDir) -> SqliteStorageBackend {
         )
         .unwrap();
     storage
+        .ingest_ahub_executions(
+            &crate::AhubExecutionIngest {
+                machine_id: "fixture",
+                project_id: "local:fixture",
+                rows: &[crate::AhubExecution {
+                    epoch: "59e49638dfc77f63dfffdd05cbdd1119",
+                    offset: 0,
+                    attempt_sha256: HASH,
+                    content_sha256: HASH,
+                    row: "{}",
+                }],
+                cursor: Some(crate::AhubCursorAdvance {
+                    expected: None,
+                    next: "cursor",
+                }),
+            },
+            115,
+        )
+        .unwrap();
+    storage
 }
 
 fn seed_skill_candidate_for_export(data: &TempDir, storage: &SqliteStorageBackend) {
@@ -736,6 +756,21 @@ fn upgrades_pre_snapshot_route_evidence_at_revision_zero() {
             .unwrap()
             .unwrap();
         assert_eq!(shadow.outcome_label.as_deref(), Some("failed"));
+        // The execution table arrives empty and usable, beside the rows of the older schema.
+        let evidence = crate::AhubExecutionIngest {
+            machine_id: "fixture",
+            project_id: "demo",
+            rows: &[crate::AhubExecution {
+                epoch: &epoch,
+                offset: 10,
+                attempt_sha256: HASH,
+                content_sha256: HASH,
+                row: "{}",
+            }],
+            cursor: None,
+        };
+        let report = db.ingest_ahub_executions(&evidence, 1).unwrap();
+        assert_eq!(report.uploaded, 1);
     };
     let source = data.path().join("server.db");
     let old = asrv_index::open_with_migrations(&source, &crate::sqlite::MIGRATIONS[..29]).unwrap();
@@ -835,6 +870,7 @@ fn projects_capture_ares_takeover_and_skill_candidates_at_their_schema_versions(
                 assert_eq!(includes(table), schema >= 21, "schema {schema}: {table}");
             }
             assert_eq!(includes("ahub_losses"), schema >= 28);
+            assert_eq!(includes("ahub_executions"), schema >= 31);
             for table in ["ahub_events", "ahub_cursors"] {
                 assert_eq!(includes(table), schema >= 23, "schema {schema}: {table}");
             }

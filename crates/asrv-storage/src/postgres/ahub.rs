@@ -1,7 +1,7 @@
 use ::postgres::{GenericClient, Transaction};
 
 use crate::{
-    AhubConflict, AhubDigestRow, AhubIngest, AhubLoss, IngestReport, Result,
+    AhubConflict, AhubCursorAdvance, AhubDigestRow, AhubIngest, AhubLoss, IngestReport, Result,
     ahub::{AhubReplay, classify_ahub_replay, validate},
 };
 
@@ -13,16 +13,7 @@ pub(super) fn ingest(
     validate(batch)?;
     let mut report = IngestReport::default();
     if let Some(advance) = &batch.cursor {
-        // Serialize collectors of one source; a missing row is fenced by the primary key.
-        let stored: Option<String> = tx
-            .query_opt(
-                "SELECT cursor FROM ahub_cursors WHERE machine_id=$1 AND source=$2 FOR UPDATE",
-                &[&batch.machine_id, &batch.source],
-            )?
-            .map(|row| row.get(0));
-        if stored.as_deref() != advance.expected {
-            return Err(AhubConflict::Cursor.into());
-        }
+        expect_cursor(tx, batch.machine_id, batch.source, advance.expected)?;
     }
     let revision: i64 = tx
         .query_one(crate::ahub::NEXT_REVISION, &[&batch.project_id])?
@@ -115,26 +106,50 @@ pub(super) fn ingest(
         report.deduped += 1;
     }
     if let Some(advance) = &batch.cursor {
-        let written = tx.execute(
-            "INSERT INTO ahub_cursors VALUES ($1,$2,$3,$4)
-             ON CONFLICT(machine_id, source) DO UPDATE SET cursor=excluded.cursor,
-             updated_at=excluded.updated_at WHERE ahub_cursors.cursor IS NOT DISTINCT FROM $5",
-            &[
-                &batch.machine_id,
-                &batch.source,
-                &advance.next,
-                &now,
-                &advance.expected,
-            ],
-        )?;
-        if written != 1 {
-            return Err(AhubConflict::Cursor.into());
-        }
+        self::advance(tx, batch.machine_id, batch.source, advance, now)?;
     }
     if changed {
         tx.execute(crate::ahub::BUMP_DATASET, &[&batch.project_id])?;
     }
     Ok(report)
+}
+
+/// Serialize collectors of one source; a missing row is fenced by the primary key.
+pub(super) fn expect_cursor(
+    tx: &mut Transaction<'_>,
+    machine_id: &str,
+    source: &str,
+    expected: Option<&str>,
+) -> Result<()> {
+    let stored: Option<String> = tx
+        .query_opt(
+            "SELECT cursor FROM ahub_cursors WHERE machine_id=$1 AND source=$2 FOR UPDATE",
+            &[&machine_id, &source],
+        )?
+        .map(|row| row.get(0));
+    if stored.as_deref() != expected {
+        return Err(AhubConflict::Cursor.into());
+    }
+    Ok(())
+}
+
+pub(super) fn advance(
+    tx: &mut Transaction<'_>,
+    machine_id: &str,
+    source: &str,
+    advance: &AhubCursorAdvance<'_>,
+    now: i64,
+) -> Result<()> {
+    let written = tx.execute(
+        "INSERT INTO ahub_cursors VALUES ($1,$2,$3,$4)
+         ON CONFLICT(machine_id, source) DO UPDATE SET cursor=excluded.cursor,
+         updated_at=excluded.updated_at WHERE ahub_cursors.cursor IS NOT DISTINCT FROM $5",
+        &[&machine_id, &source, &advance.next, &now, &advance.expected],
+    )?;
+    if written != 1 {
+        return Err(AhubConflict::Cursor.into());
+    }
+    Ok(())
 }
 
 pub(super) fn cursor(

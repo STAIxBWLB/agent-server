@@ -2,6 +2,7 @@
 
 mod adec;
 mod ahub;
+mod ahub_execution;
 mod ares;
 mod arev;
 mod capture;
@@ -41,6 +42,7 @@ pub use ahub::{
     AhubConflict, AhubCursorAdvance, AhubDigestRow, AhubEvent, AhubIngest, AhubLoss, AhubRouteKey,
     AhubTaskKey, DatasetSnapshot,
 };
+pub use ahub_execution::{AhubExecution, AhubExecutionIngest, ahub_execution_source};
 pub use ares::{
     AresConflict, AresCursorAdvance, AresReport, AresRow, AresSnapshot, AresStoredRow,
     StudyTakeover, StudyUnclaimed, valid_ares_cursor, valid_study_id,
@@ -457,6 +459,14 @@ pub trait StorageBackend: Send + Sync {
     /// Store content-free ahub event rows and, when given, move the upstream cursor in
     /// the same write. Fails with `AhubConflict` on a changed row or a moved cursor.
     fn ingest_ahub(&self, batch: &AhubIngest<'_>, now: i64) -> Result<IngestReport>;
+    /// Store execution evidence rows and, when given, move their cursor in the same write.
+    /// The cursor is read with `ahub_cursor` under `ahub_execution_source`. Fails with
+    /// `AhubConflict` on a changed row, a reused attempt or a moved cursor.
+    fn ingest_ahub_executions(
+        &self,
+        batch: &AhubExecutionIngest<'_>,
+        now: i64,
+    ) -> Result<IngestReport>;
     /// The upstream cursor last stored for `(machine_id, source)`.
     fn ahub_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>>;
     /// At most `limit` of one project's rows of the given kinds, in byte order within

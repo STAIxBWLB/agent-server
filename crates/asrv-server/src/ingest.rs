@@ -40,6 +40,9 @@ pub use ahub::{
     ahub_row_valid, ahub_source, screen_ahub,
 };
 pub(crate) use ahub::{ahub_cursor, ingest_ahub};
+#[path = "ingest/ahub_execution.rs"]
+mod ahub_execution;
+pub(crate) use ahub_execution::{ahub_execution_cursor, ingest_ahub_execution};
 pub use ares::{
     ARES_STREAM_SCHEMA, AresAttemptRow, AresBundle, AresClaimRow, AresCounts, AresCursor,
     AresCursorState, AresEdgeRow, AresReferenceRow, AresStreamRow, AresStudyRow,
