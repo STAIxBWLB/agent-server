@@ -188,14 +188,18 @@ pub(super) fn losses(
         .collect())
 }
 
-pub(super) fn route_rows(db: &mut impl GenericClient, project: &str) -> Result<Vec<AhubDigestRow>> {
+pub(super) fn kind_rows(
+    db: &mut impl GenericClient,
+    project: &str,
+    kinds: &[&str],
+) -> Result<Vec<AhubDigestRow>> {
     Ok(db
         .query(
             "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,\"row\"
          FROM ahub_events
-         WHERE project_id=$1 AND kind IN ('task','route')
+         WHERE project_id=$1 AND kind=ANY($2)
          ORDER BY epoch,byte_offset",
-            &[&project],
+            &[&project, &kinds],
         )?
         .into_iter()
         .map(event_row)

@@ -461,8 +461,8 @@ pub trait StorageBackend: Send + Sync {
     fn ahub_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>>;
     /// Read task history and usage rows for digest-side timestamp filtering.
     fn ahub_digest_rows(&self) -> Result<Vec<AhubDigestRow>>;
-    /// Project-local route and task evidence, in byte order within each event epoch.
-    fn ahub_route_rows(&self, project_id: &str) -> Result<Vec<AhubDigestRow>>;
+    /// One project's rows of the given kinds, in byte order within each event epoch.
+    fn ahub_kind_rows(&self, project_id: &str, kinds: &[&str]) -> Result<Vec<AhubDigestRow>>;
     /// Inclusive oldest readable and current committed revisions. Check both
     /// bounds around every page so compaction can never publish a mixed page.
     fn adec_dataset_window(&self, project: &str) -> Result<(i64, i64)>;

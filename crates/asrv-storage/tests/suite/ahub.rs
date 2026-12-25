@@ -407,7 +407,7 @@ pub fn adec_dataset_reads_only_project_routes_and_task_history(factory: Factory)
             )
             .unwrap();
     }
-    let rows = storage.ahub_route_rows("one").unwrap();
+    let rows = storage.ahub_kind_rows("one", &["task", "route"]).unwrap();
     assert_eq!(rows.len(), 2);
     assert!(
         rows.iter()
@@ -415,7 +415,15 @@ pub fn adec_dataset_reads_only_project_routes_and_task_history(factory: Factory)
     );
     assert_eq!((rows[0].kind.as_str(), rows[0].offset), ("route", 10));
     assert_eq!((rows[1].kind.as_str(), rows[1].offset), ("task", 30));
-    assert!(storage.ahub_route_rows("others").unwrap().is_empty());
+    let routes = storage.ahub_kind_rows("one", &["route"]).unwrap();
+    assert_eq!(routes.iter().map(|r| r.offset).collect::<Vec<_>>(), [10]);
+    assert!(storage.ahub_kind_rows("one", &[]).unwrap().is_empty());
+    assert!(
+        storage
+            .ahub_kind_rows("others", &["task", "route"])
+            .unwrap()
+            .is_empty()
+    );
 }
 
 pub fn ahub_digest_rows_keep_task_history_and_usage_rows(factory: Factory) {

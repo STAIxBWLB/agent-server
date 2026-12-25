@@ -15,6 +15,7 @@ pub mod mcp;
 mod proposals_routes;
 mod search;
 mod skill_candidate_routes;
+mod spec_insights;
 mod storage_config;
 mod vault;
 

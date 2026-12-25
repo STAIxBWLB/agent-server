@@ -85,40 +85,55 @@ impl RouteOutcome {
     }
 }
 
+/// One task's review history, also used by the spec and skill insights.
 #[derive(Default)]
-struct Task {
+pub(crate) struct Task {
     incomplete: bool,
-    reworked: bool,
+    /// Offset of every rework, in log order.
+    reworks: Vec<u64>,
     start_offset: Option<u64>,
-    in_review: bool,
-    review_rounds: usize,
+    state: String,
+    review_offset: Option<u64>,
     approval_offset: Option<u64>,
 }
 
 impl Task {
+    /// A board reset can reuse a task number even in a retained log.
+    pub(crate) fn starts(row: &AhubRow) -> bool {
+        matches!(row.event.as_deref(), Some("proposed" | "backlogged"))
+    }
+
     // Within an epoch, byte offsets give log order even when timestamps tie.
-    fn observe(&mut self, row: &AhubRow, policy: &ScreenPolicy) {
+    pub(crate) fn observe(&mut self, row: &AhubRow, policy: &ScreenPolicy) {
         let (Some(event), Some(state)) = (row.event.as_deref(), row.state.as_deref()) else {
             self.incomplete = true;
             return;
         };
-        // A board reset can reuse a task number even in a retained log.
-        if matches!(event, "proposed" | "backlogged") {
+        if Self::starts(row) {
             *self = Self {
                 start_offset: Some(row.offset),
                 ..Self::default()
             };
         }
         self.incomplete |= row.pii || row.private || screen_ahub(row, policy).is_err();
-        if state == "in_review" && !self.in_review {
-            self.review_rounds += 1;
-        }
-        self.in_review = state == "in_review";
-        self.reworked |= state == "changes_requested"
+        let entered = |name| state == name && self.state != name;
+        let mut rework = entered("changes_requested")
             || matches!(
                 event,
                 "changes_requested" | "reopened" | "check failed" | "check run failed"
             );
+        if entered("in_review") {
+            // A second round is itself the rework only when no event since the
+            // previous round has already recorded it.
+            rework |= self
+                .review_offset
+                .is_some_and(|round| self.reworks.last().is_none_or(|last| *last <= round));
+            self.review_offset = Some(row.offset);
+        }
+        if rework {
+            self.reworks.push(row.offset);
+        }
+        self.state = state.into();
         if state != "approved" {
             self.approval_offset = None;
         } else if event == "approved" {
@@ -126,10 +141,24 @@ impl Task {
         }
     }
 
+    /// The start of a history with no known gap. Even a later approved state
+    /// cannot rule out a missed review cycle.
+    pub(crate) fn complete_from(&self, last_loss_end: u64) -> Option<u64> {
+        self.start_offset
+            .filter(|start| !self.incomplete && last_loss_end <= *start)
+    }
+
+    /// Where the first result after `offset` stands, and whether it was a rework.
+    pub(crate) fn result_after(&self, offset: u64) -> Option<(u64, bool)> {
+        let rework = self.reworks.iter().find(|at| **at > offset);
+        rework.map(|at| (*at, true)).or(self
+            .approval_offset
+            .filter(|at| *at > offset)
+            .map(|at| (at, false)))
+    }
+
     fn label(&self, route_offset: u64, outcome: Option<&str>, last_loss_end: u64) -> Option<Label> {
-        let start = self.start_offset?;
-        // Even a later approved state cannot rule out a missed review cycle.
-        if self.incomplete || route_offset < start || last_loss_end > start {
+        if route_offset < self.complete_from(last_loss_end)? {
             return None;
         }
         match outcome {
@@ -138,10 +167,10 @@ impl Task {
             Some("failed") => Some(Label::Failed),
             Some("retried") => Some(Label::Retried),
             None | Some("completed" | "unknown") if self.approval_offset? > route_offset => {
-                Some(if self.reworked || self.review_rounds > 1 {
-                    Label::CompletedAfterRework
-                } else {
+                Some(if self.reworks.is_empty() {
                     Label::CompletedFirstPass
+                } else {
+                    Label::CompletedAfterRework
                 })
             }
             _ => None,
@@ -209,7 +238,7 @@ impl Budget {
     }
 }
 
-fn parse_event(stored: &AhubDigestRow, project: &str) -> asrv_storage::Result<AhubRow> {
+pub(crate) fn parse_event(stored: &AhubDigestRow, project: &str) -> asrv_storage::Result<AhubRow> {
     let row: AhubRow = serde_json::from_str(&stored.row)?;
     if stored.project_id != project
         || !ahub_row_valid(&row, project)

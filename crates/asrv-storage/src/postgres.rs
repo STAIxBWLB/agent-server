@@ -827,8 +827,8 @@ impl StorageBackend for PostgresStorageBackend {
         ahub::digest_rows(&mut *self.client()?)
     }
 
-    fn ahub_route_rows(&self, project_id: &str) -> Result<Vec<AhubDigestRow>> {
-        ahub::route_rows(&mut *self.client()?, project_id)
+    fn ahub_kind_rows(&self, project_id: &str, kinds: &[&str]) -> Result<Vec<AhubDigestRow>> {
+        ahub::kind_rows(&mut *self.client()?, project_id, kinds)
     }
 
     fn adec_dataset_window(&self, project: &str) -> Result<(i64, i64)> {

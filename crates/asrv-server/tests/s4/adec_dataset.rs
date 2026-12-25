@@ -15,7 +15,7 @@ fn app(dir: &std::path::Path) -> (Router, String, Arc<RwLock<asrv_index::ScreenP
     app_with_storage(dir, Arc::new(SqliteStorageBackend::open(dir).unwrap()))
 }
 
-fn app_with_storage(
+pub(super) fn app_with_storage(
     dir: &std::path::Path,
     storage: Arc<dyn asrv_storage::StorageBackend>,
 ) -> (Router, String, Arc<RwLock<asrv_index::ScreenPolicy>>) {
@@ -34,7 +34,7 @@ fn app_with_storage(
     (app, token, policy)
 }
 
-async fn request(
+pub(super) async fn request(
     app: &Router,
     token: &str,
     url: &str,
@@ -94,7 +94,7 @@ fn outcome(id: u8, label: &str) -> Value {
         "at":"2026-12-15T10:05:00.000Z","pii":false,"label":label})
 }
 
-async fn ingest(
+pub(super) async fn ingest(
     app: &Router,
     token: &str,
     source: &str,
@@ -214,7 +214,7 @@ fn postgres_storage(url: &str) -> Arc<dyn asrv_storage::StorageBackend> {
 }
 
 #[cfg(feature = "postgres")]
-fn postgres_app(url: &str) -> (tempfile::TempDir, Router, String) {
+pub(super) fn postgres_app(url: &str) -> (tempfile::TempDir, Router, String) {
     let dir = tempfile::tempdir().unwrap();
     let (app, token, _) = app_with_storage(dir.path(), postgres_storage(url));
     (dir, app, token)
@@ -327,7 +327,7 @@ async fn check_screened_task_losses(storage: &Arc<dyn asrv_storage::StorageBacke
         );
         assert!(
             storage
-                .ahub_route_rows(PROJECT)
+                .ahub_kind_rows(PROJECT, &["task", "route"])
                 .unwrap()
                 .iter()
                 .all(|r| r.offset < 4000)

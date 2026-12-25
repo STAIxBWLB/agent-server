@@ -620,6 +620,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/jobs/{id}/retry", post(crate::jobs_routes::retry))
         .route("/v1/usage/summary", get(crate::jobs_routes::usage_summary))
         .route("/v1/insights/digest", get(crate::digest::digest))
+        .route("/v1/insights/specs", get(crate::spec_insights::specs))
         .route(
             "/v1/export/adec-dataset",
             get(crate::adec_dataset::adec_dataset)
@@ -2099,3 +2100,7 @@ mod digest_tests;
 #[cfg(test)]
 #[path = "../tests/s4/adec_dataset.rs"]
 mod adec_dataset_tests;
+
+#[cfg(test)]
+#[path = "../tests/s4/spec_insights.rs"]
+mod spec_insights_tests;

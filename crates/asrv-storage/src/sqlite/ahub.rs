@@ -233,14 +233,21 @@ pub(super) fn losses(db: &Connection, project: &str) -> Result<Vec<(String, Ahub
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub(super) fn route_rows(db: &Connection, project: &str) -> Result<Vec<AhubDigestRow>> {
+pub(super) fn kind_rows(
+    db: &Connection,
+    project: &str,
+    kinds: &[&str],
+) -> Result<Vec<AhubDigestRow>> {
     let mut statement = db.prepare(
         "SELECT project_id,machine_id,epoch,byte_offset,at,kind,task_id,row
          FROM ahub_events
-         WHERE project_id=?1 AND kind IN ('task','route')
+         WHERE project_id=?1 AND kind IN (SELECT value FROM json_each(?2))
          ORDER BY epoch,byte_offset",
     )?;
-    let rows = statement.query_map([project], event_row)?;
+    let rows = statement.query_map(
+        rusqlite::params![project, serde_json::to_string(kinds)?],
+        event_row,
+    )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
