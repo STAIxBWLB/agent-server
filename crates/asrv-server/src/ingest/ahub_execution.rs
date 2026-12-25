@@ -9,26 +9,58 @@ use std::sync::Arc;
 
 use asrv_storage::{
     AhubConflict, AhubCursorAdvance, AhubExecution, AhubExecutionIngest, ahub_execution_source,
+    valid_execution_cursor, valid_execution_project,
 };
 use axum::{
     Extension, Json,
-    extract::{Query, State, rejection::JsonRejection},
+    extract::{
+        Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::{
-    IngestCounts, MAX_INGEST_ITEMS, ahub::AhubCursor, error, is_lower_hex, machine_forbidden,
-    valid_id, valid_project_id,
+    IngestCounts, MAX_INGEST_ITEMS, ahub::AhubCursor, is_lower_hex, machine_forbidden, valid_id,
 };
 use crate::{auth::Authenticated, http::AppState, unix_seconds};
 
 const EXECUTION_SCHEMA: &str = "asrv.ahub-execution/v1";
-const MAX_CURSOR: usize = 512;
-const INVALID: &str = "invalid_execution_bundle";
+
+/// A JSON object. A derived struct alone also accepts its fields as a positional array.
+#[derive(Default)]
+pub(crate) struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        struct Fields<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Object<T>, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        input.deserialize_map(Fields(std::marker::PhantomData))
+    }
+}
+
+/// A string naming an enum value. A derived enum alone also accepts `{"value": null}`.
+fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(input: D) -> Result<T, D::Error> {
+    T::deserialize(String::deserialize(input)?.into_deserializer())
+}
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -90,12 +122,15 @@ struct ExecutionRow {
     head: Count,
     verifier: Count,
     environment: Count,
+    #[serde(deserialize_with = "word")]
     mode: Mode,
+    #[serde(deserialize_with = "word")]
     state: Outcome,
     #[serde(deserialize_with = "present")]
     ms: Option<Count>,
     #[serde(deserialize_with = "present")]
     tokens: Option<Count>,
+    #[serde(deserialize_with = "word")]
     privacy: Privacy,
 }
 
@@ -128,115 +163,146 @@ pub(crate) struct ExecutionBundle {
     schema: String,
     machine_id: String,
     project_id: String,
-    rows: Vec<ExecutionRow>,
+    rows: Vec<Object<ExecutionRow>>,
     #[serde(default)]
-    cursor: Option<AhubCursor>,
+    cursor: Option<Object<AhubCursor>>,
 }
 
 impl ExecutionBundle {
     fn valid(&self) -> bool {
         self.schema == EXECUTION_SCHEMA
             && valid_id(&self.machine_id)
-            && valid_project_id(&self.project_id)
+            && valid_execution_project(&self.project_id)
             && self.rows.len() <= MAX_INGEST_ITEMS
-            && self.rows.iter().all(|row| {
+            && self.rows.iter().all(|Object(row)| {
                 row.epoch.len() == 32 && is_lower_hex(&row.epoch) && row.offset <= i64::MAX as u64
             })
-            && self.cursor.as_ref().is_none_or(|cursor| {
-                valid_cursor(&cursor.next) && cursor.expected.as_deref().is_none_or(valid_cursor)
-            })
+            && self.advance().as_ref().is_none_or(valid_execution_cursor)
     }
 
-    /// Every caller-chosen text in the bundle.
-    fn texts(&self) -> Vec<&str> {
-        let mut texts = vec![self.machine_id.as_str(), self.project_id.as_str()];
-        texts.extend(self.rows.iter().map(|row| row.epoch.as_str()));
-        texts.extend(self.cursor.iter().map(|cursor| cursor.next.as_str()));
-        texts
+    fn advance(&self) -> Option<AhubCursorAdvance<'_>> {
+        self.cursor
+            .as_ref()
+            .map(|Object(cursor)| AhubCursorAdvance {
+                expected: cursor.expected.as_deref(),
+                next: &cursor.next,
+            })
     }
 }
 
-fn valid_cursor(value: &str) -> bool {
-    (1..=MAX_CURSOR).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._:=-".contains(&byte))
+/// Every error of the two routes, with a fixed cause and next step. A decoder's own message
+/// can quote the refused value, so it is never passed on.
+fn refusal(status: StatusCode, code: &'static str) -> Response {
+    let (cause, next) = match code {
+        "execution_evidence_disabled" => (
+            "execution evidence collection is off on this server",
+            "Set ahubExecution to asrv.ahub-execution/v1 in the server's config.json to turn it on.",
+        ),
+        "invalid_execution_config" => (
+            "the server's config.json is unreadable or names an unsupported ahubExecution version",
+            "Set ahubExecution to asrv.ahub-execution/v1, or remove it to turn collection off.",
+        ),
+        "invalid_execution_bundle" => (
+            "the bundle or one of its rows does not follow asrv.ahub-execution/v1, or a row matched the screening policy; nothing was stored",
+            "Correct the refused row or the bundle fields and send the whole bundle again.",
+        ),
+        "bundle_too_large" => (
+            "the request body is over the server's upload limit; nothing was stored",
+            "Send fewer rows per request.",
+        ),
+        "entry_conflict" => (
+            "a row reuses a stored offset or attempt with different content; nothing was stored",
+            "Resend the original row unchanged, or report the new result under a new attempt and offset.",
+        ),
+        "cursor_conflict" => (
+            "the expected cursor is not the stored one; nothing was stored",
+            "Read the current cursor from GET /v1/ingest/ahub/execution/cursor and continue from it.",
+        ),
+        "invalid_cursor_scope" => (
+            "the query must hold exactly one valid machineId and one valid projectId",
+            "Send machineId and projectId as used in the bundle, and nothing else.",
+        ),
+        _ => (
+            "the server could not read or write its storage",
+            "Retry later. If it persists, ask the server's operator to check its storage.",
+        ),
+    };
+    (
+        status,
+        Json(json!({"error": code, "cause": cause, "next": next})),
+    )
+        .into_response()
+}
+
+fn invalid_bundle() -> Response {
+    refusal(StatusCode::BAD_REQUEST, "invalid_execution_bundle")
+}
+
+fn unavailable() -> Response {
+    refusal(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
 }
 
 /// Refuse unless the operator opted in to this contract version. Read per request, like the
 /// other optional sections of `config.json`.
 async fn require_opt_in(state: &AppState) -> Result<(), Box<Response>> {
     let data_dir = state.data_dir.clone();
-    let config =
-        tokio::task::spawn_blocking(move || crate::lineage::load_section::<Config>(&data_dir))
-            .await
-            .ok()
-            .flatten();
-    let (status, code, cause, next) = match config {
-        Some(Config {
-            ahub_execution: Some(schema),
-        }) if schema == EXECUTION_SCHEMA => return Ok(()),
-        Some(Config {
-            ahub_execution: None,
-        }) => (
-            StatusCode::FORBIDDEN,
-            "execution_evidence_disabled",
-            "execution evidence collection is off on this server",
-            "Set ahubExecution to asrv.ahub-execution/v1 in the server's config.json to turn it on.",
-        ),
-        _ => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "invalid_execution_config",
-            "the server's config.json is unreadable or names an unsupported ahubExecution version",
-            "Set ahubExecution to asrv.ahub-execution/v1, or remove it to turn collection off.",
-        ),
+    let config = tokio::task::spawn_blocking(move || {
+        crate::lineage::load_section::<Object<Config>>(&data_dir)
+    })
+    .await
+    .ok()
+    .flatten();
+    let (status, code) = match config.map(|Object(config)| config.ahub_execution) {
+        Some(Some(schema)) if schema == EXECUTION_SCHEMA => return Ok(()),
+        Some(None) => (StatusCode::FORBIDDEN, "execution_evidence_disabled"),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "invalid_execution_config"),
     };
-    Err(Box::new(
-        (
-            status,
-            Json(json!({"error": code, "cause": cause, "next": next})),
-        )
-            .into_response(),
-    ))
+    Err(Box::new(refusal(status, code)))
 }
 
 pub(crate) async fn ingest_ahub_execution(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Authenticated>,
-    input: Result<Json<ExecutionBundle>, JsonRejection>,
+    input: Result<Json<Object<ExecutionBundle>>, JsonRejection>,
 ) -> Response {
     if let Err(refusal) = require_opt_in(&state).await {
         return *refusal;
     }
-    // Rejections stay generic: the decoder's own message can quote the refused value.
     let bundle = match input {
-        Ok(Json(bundle)) if bundle.valid() => bundle,
+        Ok(Json(Object(bundle))) if bundle.valid() => bundle,
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return error(StatusCode::PAYLOAD_TOO_LARGE, "bundle_too_large");
+            return refusal(StatusCode::PAYLOAD_TOO_LARGE, "bundle_too_large");
         }
-        _ => return error(StatusCode::BAD_REQUEST, INVALID),
+        _ => return invalid_bundle(),
     };
     if !identity.can_write_machine(&bundle.machine_id) {
         return machine_forbidden();
     }
     let Ok(policy) = state.write_screen_policy().await else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable");
+        return unavailable();
     };
     let response = tokio::task::spawn_blocking(move || {
-        if !super::screen_envelope(&bundle.texts(), &policy) {
+        let mut envelope = vec![bundle.machine_id.as_str(), &bundle.project_id];
+        envelope.extend(bundle.advance().map(|cursor| cursor.next));
+        if !super::screen_envelope(&envelope, &policy) {
             return Ok(super::envelope_refusal());
+        }
+        // An epoch names the row's own stream, so there is no attribution key to rename.
+        let epochs: Vec<_> = bundle.rows.iter().map(|row| row.0.epoch.as_str()).collect();
+        if !super::screen_envelope(&epochs, &policy) {
+            return Ok(invalid_bundle());
         }
         let hashed: Vec<_> = bundle
             .rows
             .iter()
-            .map(|row| (row.attempt_sha256(), sha256(row)))
+            .map(|Object(row)| (row.attempt_sha256(), sha256(row)))
             .collect();
         let rows: Vec<_> = bundle
             .rows
             .iter()
             .zip(&hashed)
             .map(
-                |(row, (attempt_sha256, (content_sha256, json)))| AhubExecution {
+                |(Object(row), (attempt_sha256, (content_sha256, json)))| AhubExecution {
                     epoch: &row.epoch,
                     offset: row.offset,
                     attempt_sha256,
@@ -250,10 +316,7 @@ pub(crate) async fn ingest_ahub_execution(
                 machine_id: &bundle.machine_id,
                 project_id: &bundle.project_id,
                 rows: &rows,
-                cursor: bundle.cursor.as_ref().map(|cursor| AhubCursorAdvance {
-                    expected: cursor.expected.as_deref(),
-                    next: &cursor.next,
-                }),
+                cursor: bundle.advance(),
             },
             unix_seconds()?,
         )?;
@@ -268,11 +331,11 @@ pub(crate) async fn ingest_ahub_execution(
     match response {
         Ok(Ok(response)) => response,
         Ok(Err(failure)) => match failure.downcast_ref::<AhubConflict>() {
-            Some(AhubConflict::Cursor) => error(StatusCode::CONFLICT, "cursor_conflict"),
-            Some(AhubConflict::Row) => error(StatusCode::CONFLICT, "entry_conflict"),
-            None => error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
+            Some(AhubConflict::Cursor) => refusal(StatusCode::CONFLICT, "cursor_conflict"),
+            Some(AhubConflict::Row) => refusal(StatusCode::CONFLICT, "entry_conflict"),
+            None => unavailable(),
         },
-        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
+        Err(_) => unavailable(),
     }
 }
 
@@ -287,14 +350,19 @@ pub(crate) struct ExecutionCursorQuery {
 pub(crate) async fn ahub_execution_cursor(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Authenticated>,
-    Query(query): Query<ExecutionCursorQuery>,
+    query: Result<Query<ExecutionCursorQuery>, QueryRejection>,
 ) -> Response {
     if let Err(refusal) = require_opt_in(&state).await {
         return *refusal;
     }
-    if !valid_id(&query.machine_id) || !valid_project_id(&query.project_id) {
-        return error(StatusCode::BAD_REQUEST, "invalid_cursor_scope");
-    }
+    let query = match query {
+        Ok(Query(query))
+            if valid_id(&query.machine_id) && valid_execution_project(&query.project_id) =>
+        {
+            query
+        }
+        _ => return refusal(StatusCode::BAD_REQUEST, "invalid_cursor_scope"),
+    };
     if !identity.can_write_machine(&query.machine_id) {
         return machine_forbidden();
     }
@@ -308,6 +376,6 @@ pub(crate) async fn ahub_execution_cursor(
         Ok(Ok(cursor)) => {
             Json(json!({"schema": EXECUTION_SCHEMA, "cursor": cursor})).into_response()
         }
-        _ => error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
+        _ => unavailable(),
     }
 }

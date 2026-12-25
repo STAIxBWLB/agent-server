@@ -236,12 +236,6 @@ pub(crate) fn hex(value: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(crate) fn valid_cursor(cursor: &AhubCursorAdvance<'_>) -> bool {
-    !cursor.next.is_empty()
-        && cursor.next.len() <= 64 * 1024
-        && cursor.expected.is_none_or(|expected| !expected.is_empty())
-}
-
 pub(crate) fn validate(batch: &AhubIngest<'_>) -> crate::Result<()> {
     let ok = text(batch.machine_id)
         && text(batch.project_id)
@@ -256,7 +250,11 @@ pub(crate) fn validate(batch: &AhubIngest<'_>) -> crate::Result<()> {
                 && e.task_id.is_none_or(|id| id > 0 && id <= i64::MAX as u64)
                 && hex(e.content_sha256, 64)
         })
-        && batch.cursor.as_ref().is_none_or(valid_cursor);
+        && batch.cursor.as_ref().is_none_or(|c| {
+            !c.next.is_empty()
+                && c.next.len() <= 64 * 1024
+                && c.expected.is_none_or(|e| !e.is_empty())
+        });
     if ok {
         Ok(())
     } else {

@@ -30,17 +30,33 @@ pub fn ahub_execution_source(project_id: &str) -> String {
     format!("ahub-execution:{project_id}")
 }
 
+/// The alphabet has no slash, backslash or space, so neither a path nor free text fits.
+fn token(value: &str, max: usize) -> bool {
+    (1..=max).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:=-".contains(&byte))
+}
+
+pub fn valid_execution_project(project_id: &str) -> bool {
+    token(project_id, 400)
+}
+
+pub fn valid_execution_cursor(cursor: &AhubCursorAdvance<'_>) -> bool {
+    token(cursor.next, 512) && cursor.expected.is_none_or(|expected| token(expected, 512))
+}
+
 pub(crate) fn validate(batch: &AhubExecutionIngest<'_>) -> crate::Result<()> {
-    use crate::ahub::{hex, text, valid_cursor};
+    use crate::ahub::{hex, text};
     let ok = text(batch.machine_id)
-        && text(batch.project_id)
+        && valid_execution_project(batch.project_id)
         && batch.rows.iter().all(|row| {
             hex(row.epoch, 32)
                 && row.offset <= i64::MAX as u64
                 && hex(row.attempt_sha256, 64)
                 && hex(row.content_sha256, 64)
         })
-        && batch.cursor.as_ref().is_none_or(valid_cursor);
+        && batch.cursor.as_ref().is_none_or(valid_execution_cursor);
     if ok {
         Ok(())
     } else {

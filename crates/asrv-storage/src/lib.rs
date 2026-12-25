@@ -42,7 +42,10 @@ pub use ahub::{
     AhubConflict, AhubCursorAdvance, AhubDigestRow, AhubEvent, AhubIngest, AhubLoss, AhubRouteKey,
     AhubTaskKey, DatasetSnapshot,
 };
-pub use ahub_execution::{AhubExecution, AhubExecutionIngest, ahub_execution_source};
+pub use ahub_execution::{
+    AhubExecution, AhubExecutionIngest, ahub_execution_source, valid_execution_cursor,
+    valid_execution_project,
+};
 pub use ares::{
     AresConflict, AresCursorAdvance, AresReport, AresRow, AresSnapshot, AresStoredRow,
     StudyTakeover, StudyUnclaimed, valid_ares_cursor, valid_study_id,

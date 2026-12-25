@@ -142,7 +142,17 @@ pub fn ahub_executions_refuse_malformed_batches(factory: Factory, stored: Execut
     ] {
         assert!(ingest(&*db, "demo", "m1", &[bad], None).is_err());
     }
-    assert!(ingest(&*db, "demo", "m1", &[], Some((None, ""))).is_err());
+    let long = "c".repeat(513);
+    for (expected, next) in [
+        (None, ""),
+        (None, "a/b"),
+        (None, long.as_str()),
+        (Some("a/b"), "c1"),
+    ] {
+        assert!(ingest(&*db, "demo", "m1", &[], Some((expected, next))).is_err());
+    }
+    let good = [row(EPOCH, 1, A, A, "bad")];
+    assert!(ingest(&*db, "/tmp/sample/project", "m1", &good, None).is_err());
     assert_eq!(stored(&data), []);
 }
 

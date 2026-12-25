@@ -30,6 +30,14 @@ fn bundle(rows: serde_json::Value) -> serde_json::Value {
     json!({"schema": SCHEMA, "machineId": "fixture", "projectId": "demo", "rows": rows})
 }
 
+/// A 400 with guidance that does not repeat the refused value.
+fn assert_refused(status: StatusCode, answer: &serde_json::Value, code: &str) {
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(answer["error"], code);
+    assert!(answer["cause"].is_string() && answer["next"].is_string());
+    assert!(!answer.to_string().contains("canary"));
+}
+
 /// Whether the database files hold `text` anywhere.
 fn on_disk(dir: &std::path::Path, text: &str) -> bool {
     ["server.db", "server.db-wal"].iter().any(|name| {
@@ -57,13 +65,20 @@ async fn execution_evidence_is_off_until_the_operator_names_the_contract() {
             invalid,
         ),
         (Some(r#"{"ahubExecution":true}"#), invalid),
+        (Some(r#"["asrv.ahub-execution/v1"]"#), invalid),
         (Some("not json"), invalid),
     ] {
         if let Some(text) = text {
             std::fs::write(&config, text).unwrap();
         }
         let body = bundle(json!([row(1, json!({}))]));
-        for (method, path, body) in [("POST", PATH, Some(body)), ("GET", CURSOR, None)] {
+        // The opt-in answer comes first, whatever the rest of the request looks like.
+        for (method, path, body) in [
+            ("POST", PATH, Some(body)),
+            ("POST", PATH, Some(json!([]))),
+            ("GET", CURSOR, None),
+            ("GET", "/v1/ingest/ahub/execution/cursor?canary=1", None),
+        ] {
             let (got, answer) = call(&app, &token, method, path, body).await;
             assert_eq!((got, &answer["error"]), (status, &json!(code)), "{text:?}");
             assert!(answer["cause"].is_string() && answer["next"].is_string());
@@ -76,6 +91,16 @@ async fn execution_evidence_is_off_until_the_operator_names_the_contract() {
     let (status, state) = call(&app, &token, "GET", CURSOR, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(state, json!({"schema": SCHEMA, "cursor": null}));
+    for query in [
+        "machineId=fixture",
+        "machineId=fixture&machineId=fixture&projectId=demo",
+        "machineId=fixture&projectId=demo&canary=1",
+        "machineId=fixture&projectId=%2Fhome%2Fcanary",
+    ] {
+        let path = format!("/v1/ingest/ahub/execution/cursor?{query}");
+        let (status, answer) = call(&app, &token, "GET", &path, None).await;
+        assert_refused(status, &answer, "invalid_cursor_scope");
+    }
 }
 
 #[tokio::test]
@@ -180,19 +205,42 @@ async fn a_refused_or_conflicting_row_keeps_the_batch_and_the_cursor_out() {
             json!({"epoch": "/home/canary/run.log"}),
             json!({"log": "canary"}),
             json!({"path": "/home/canary"}),
+            json!({"mode": {"single": null}}),
+            json!({"state": {"pass": null}}),
+            json!({"privacy": {"public": null}}),
+            json!({"privacy": ["public"]}),
         ]
         .map(|change| row(2, change)),
     );
+    // The fields in order, without their names.
+    refused.push(json!([
+        EPOCH, 2, 1, 1, 1, 2, 1, 1, 1, "single", "pass", 100, 10, "public"
+    ]));
     for bad in refused {
         let label = bad.to_string();
         let (status, answer) = send(json!([row(3, json!({})), bad]), json!("c1"), "c2").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{label}");
-        assert_eq!(
-            answer,
-            json!({"error": "invalid_execution_bundle"}),
-            "{label}"
-        );
+        assert_refused(status, &answer, "invalid_execution_bundle");
     }
+    let mut positional = bundle(json!([row(3, json!({}))]));
+    positional["cursor"] = json!(["c1", "c2"]);
+    let whole = json!([SCHEMA, "fixture", "demo", [row(3, json!({}))], null]);
+    let mut bodies = vec![positional, whole];
+    for path in [
+        "/home/canary/project",
+        "C:\\canary\\project",
+        "canary notes",
+    ] {
+        let mut body = bundle(json!([row(3, json!({}))]));
+        body["projectId"] = json!(path);
+        body["cursor"] = json!({"expected": null, "next": "c1"});
+        bodies.push(body);
+    }
+    for body in bodies {
+        let (status, answer) = call(&app, &token, "POST", PATH, Some(body)).await;
+        assert_refused(status, &answer, "invalid_execution_bundle");
+    }
+    assert!(!on_disk(dir.path(), "canary"));
     for next in ["", "/home/canary", "two words", &"c".repeat(513)] {
         let (status, _) = send(json!([row(3, json!({}))]), json!("c1"), next).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -204,6 +252,18 @@ async fn a_refused_or_conflicting_row_keeps_the_batch_and_the_cursor_out() {
     let (status, answer) = send(json!([row(3, json!({}))]), json!("c0"), "c2").await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(answer["error"], "cursor_conflict");
+    assert!(answer["cause"].is_string() && answer["next"].is_string());
+    // The attempt is its own identity: moving it to a free offset is a conflict, whatever
+    // the head, and another verifier makes it another attempt.
+    for (change, expected) in [
+        (json!({"offset": 50}), StatusCode::CONFLICT),
+        (json!({"offset": 50, "head": 2}), StatusCode::CONFLICT),
+        (json!({"offset": 50, "verifier": 2}), StatusCode::OK),
+    ] {
+        let body = bundle(json!([row(1, change)]));
+        let (status, answer) = call(&app, &token, "POST", PATH, Some(body)).await;
+        assert_eq!(status, expected, "{answer}");
+    }
     let (_, state) = call(&app, &token, "GET", CURSOR, None).await;
     assert_eq!(state["cursor"], "c1");
 
@@ -225,7 +285,9 @@ async fn a_refused_or_conflicting_row_keeps_the_batch_and_the_cursor_out() {
 async fn execution_bundles_pass_the_envelope_checks_of_the_event_route() {
     let dir = tempfile::tempdir().unwrap();
     opt_in(dir.path());
-    let policy = asrv_index::ScreenPolicy::new(&["denied-literal"], &[]).unwrap();
+    let policy =
+        asrv_index::ScreenPolicy::new(&["denied-literal", "0123456789abcdef0123456789abcdef"], &[])
+            .unwrap();
     let (app, token) = app_with_policy(dir.path(), policy);
     for change in [
         json!({"machineId": "denied-literal"}),
@@ -241,6 +303,11 @@ async fn execution_bundles_pass_the_envelope_checks_of_the_event_route() {
         assert_eq!(answer["error"], "ingest_envelope_screened");
         assert!(!answer.to_string().contains("denied-literal"));
     }
+    // A denied epoch belongs to a row, so the row is refused and not the envelope.
+    let denied = "0123456789abcdef0123456789abcdef";
+    let rows = json!([row(1, json!({})), row(2, json!({"epoch": denied}))]);
+    let (status, answer) = call(&app, &token, "POST", PATH, Some(bundle(rows))).await;
+    assert_refused(status, &answer, "invalid_execution_bundle");
     for change in [
         json!({"schema": "asrv.ahub-execution/v2"}),
         json!({"extra": 1}),
