@@ -149,6 +149,11 @@ mod sqlite_backend {
     }
 
     #[test]
+    fn ahub_specs_covering_replays_persist_the_fuller_row() {
+        crate::ahub::ahub_specs_covering_replays_persist_the_fuller_row(sqlite, stored_ahub);
+    }
+
+    #[test]
     fn ahub_adec_route_replays_persist_the_fuller_row() {
         crate::ahub::ahub_adec_route_replays_persist_the_fuller_row(sqlite, stored_ahub);
     }
@@ -318,6 +323,13 @@ mod postgres_backend {
     fn ahub_legacy_hash_replay_preserves_the_receipt() {
         if enabled() {
             crate::ahub::ahub_legacy_hash_replay_preserves_the_receipt(postgres, stored_ahub);
+        }
+    }
+
+    #[test]
+    fn ahub_specs_covering_replays_persist_the_fuller_row() {
+        if enabled() {
+            crate::ahub::ahub_specs_covering_replays_persist_the_fuller_row(postgres, stored_ahub);
         }
     }
 

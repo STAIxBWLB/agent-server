@@ -555,7 +555,8 @@ mod tests {
 
     #[test]
     fn ahub_v065_mixed_pages_keep_the_tagged_projection() {
-        // Synthetic exportEvents pages from agent-hub v0.65.0 (f6fa5996c02c).
+        // Synthetic exportEvents pages from agent-hub v0.65.0 (f6fa5996c02c), and
+        // the spec page with the v0.66.0 `specsCovering` field.
         for (fixture, count) in [
             (
                 include_str!("../../../tests/fixtures/ahub-v0.65.0-one-of-eleven.jsonl"),
@@ -563,6 +564,10 @@ mod tests {
             ),
             (
                 include_str!("../../../tests/fixtures/ahub-v0.65.0-spec.jsonl"),
+                7,
+            ),
+            (
+                include_str!("../../../tests/fixtures/ahub-v0.66.0-spec.jsonl"),
                 7,
             ),
             (

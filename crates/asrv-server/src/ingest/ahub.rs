@@ -135,6 +135,12 @@ pub struct AhubRow {
         skip_serializing_if = "Option::is_none"
     )]
     specs_read: Option<Vec<AhubRead>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    specs_covering: Option<Vec<String>>,
     pub pii: bool,
     pub private: bool,
 }
@@ -308,7 +314,8 @@ fn receipt_valid(row: &AhubRow) -> bool {
     let has_spec = row.specs_covering_count.is_some()
         || row.specs_read_count.is_some()
         || row.specs_read_ratio.is_some()
-        || row.specs_read.is_some();
+        || row.specs_read.is_some()
+        || row.specs_covering.is_some();
     if skill != has_skill || spec != has_spec {
         return false;
     }
@@ -403,16 +410,31 @@ fn spec_valid(row: &AhubRow, hidden: bool) -> bool {
         return false;
     }
     if hidden {
-        return ratio.is_none() && row.specs_read.is_none();
+        return ratio.is_none() && row.specs_read.is_none() && row.specs_covering.is_none();
     }
-    // The projection omits covering IDs. Only the possible intersection sizes
-    // can be checked: a read outside the covering set does not raise the ratio.
-    (row.turn_id.is_some() || count == 0)
-        && row
-            .specs_read
-            .as_ref()
-            .is_some_and(|reads| reads_valid(reads, count))
-        && (0..=count.min(covering)).any(|n| ratio_matches(ratio.as_ref(), n, covering))
+    let Some(reads) = &row.specs_read else {
+        return false;
+    };
+    if row.turn_id.is_none() && count > 0 || !reads_valid(reads, count) {
+        return false;
+    }
+    // A read outside the covering set is valid and does not raise the ratio.
+    let Some(ids) = &row.specs_covering else {
+        // Before v0.66.0 the projection omits covering IDs, so only the possible
+        // intersection sizes can be checked.
+        return (0..=count.min(covering)).any(|n| ratio_matches(ratio.as_ref(), n, covering));
+    };
+    let mut inventory = HashSet::new();
+    ids.len() == usize::from(covering)
+        && ids
+            .iter()
+            .all(|id| super::valid_sha(id) && inventory.insert(id))
+        && {
+            let read = reads.iter().filter(|r| inventory.contains(&r.id)).count();
+            // No release that rounded ratios accepts this field, so require the exact quotient.
+            let expected = (covering > 0).then(|| read as f64 / f64::from(covering));
+            ratio.as_ref().and_then(serde_json::Number::as_f64) == expected
+        }
 }
 
 const TASK_EVENTS: &[&str] = &[
@@ -499,7 +521,9 @@ pub fn screen_ahub(row: &AhubRow, policy: &ScreenPolicy) -> Result<(), asrv_inde
             text.push(marker);
         }
     }
-    text.extend(row.skills_available.iter().flatten().map(String::as_str));
+    for ids in [&row.skills_available, &row.specs_covering] {
+        text.extend(ids.iter().flatten().map(String::as_str));
+    }
     for read in row.skills_read.iter().chain(&row.specs_read).flatten() {
         text.extend([read.id.as_str(), read.sha256.as_str()]);
     }
@@ -524,7 +548,10 @@ fn replay_hashes(row: &AhubRow) -> Vec<String> {
     if !row.is_read_receipt() {
         return Vec::new();
     }
-    legacy_hashes(row, |r| {
+    // Releases that rounded ratios (0.7.4 and earlier) never stored `specsCovering`.
+    let mut row = row.clone();
+    row.specs_covering = None;
+    legacy_hashes(&row, |r| {
         r.skills_read_ratio
             .as_mut()
             .or(r.specs_read_ratio.as_mut())

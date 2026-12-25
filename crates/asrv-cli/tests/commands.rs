@@ -3475,6 +3475,11 @@ fn ahub_v065_dry_run_screens_receipts_and_preserves_both_mixed_pages() {
             7,
             "specsRead",
         ),
+        (
+            include_str!("fixtures/ahub-v0.66.0-spec.jsonl"),
+            7,
+            "specsRead",
+        ),
     ] {
         fs::write(dir.join("page"), page).unwrap();
         fs::write(&policy, "{}").unwrap();

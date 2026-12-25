@@ -458,6 +458,8 @@ async fn ahub_ingest_refuses_text_foreign_projects_bad_epochs_and_other_machines
 }
 
 const SPEC_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-spec.jsonl");
+const COVERING_PAGE: &str =
+    include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.66.0-spec.jsonl");
 const SKILL_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-skill.jsonl");
 
 fn receipt_rows(page: &str) -> Vec<serde_json::Value> {
@@ -471,7 +473,7 @@ fn receipt_rows(page: &str) -> Vec<serde_json::Value> {
 
 #[tokio::test]
 async fn ahub_receipts_round_trip_and_replay_as_distinct_snapshots() {
-    for page in [SPEC_PAGE, SKILL_PAGE] {
+    for page in [SPEC_PAGE, COVERING_PAGE, SKILL_PAGE] {
         let dir = tempfile::tempdir().unwrap();
         let (app, token) = app(dir.path());
         let rows = receipt_rows(page);
@@ -506,6 +508,30 @@ async fn ahub_receipts_round_trip_and_replay_as_distinct_snapshots() {
     }
 }
 
+#[tokio::test]
+async fn ahub_covering_replay_deduplicates_a_rounded_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token) = app(dir.path());
+    let mut new = receipt_rows(COVERING_PAGE)[3].clone();
+    let mut ids: Vec<_> = (0..10).map(|i| json!(format!("{i:064x}"))).collect();
+    ids.push(new["specsRead"][1]["id"].clone());
+    new["specsCovering"] = json!(ids);
+    new["specsCoveringCount"] = json!(11);
+    new["specsReadRatio"] = json!(1.0 / 11.0);
+    // Asrv 0.7.4 and earlier rounded the ratio and never stored the field.
+    let mut old = new.clone();
+    old.as_object_mut().unwrap().remove("specsCovering");
+    old["specsReadRatio"] = json!(0.09090909090909093);
+    assert_ne!(old["specsReadRatio"], new["specsReadRatio"]);
+    for (row, uploaded) in [(&old, 1), (&new, 0), (&old, 0)] {
+        let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":[row]});
+        let (status, counts) = call(&app, &token, "POST", "/v1/ingest/ahub", Some(bundle)).await;
+        assert_eq!(status, StatusCode::OK, "{counts}");
+        assert_eq!(counts["uploaded"], uploaded);
+        assert_eq!(counts["deduped"], 1 - uploaded);
+    }
+}
+
 async fn receipt_refused(app: &Router, token: &str, row: serde_json::Value) -> serde_json::Value {
     let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":[rows().0[0],row],
         "cursor":{"expected":null,"next":"must-not-advance"}});
@@ -524,7 +550,16 @@ async fn ahub_invalid_receipts_reject_the_page_without_echo_or_cursor_movement()
     let dir = tempfile::tempdir().unwrap();
     let (app, token) = app(dir.path());
     let spec = receipt_rows(SPEC_PAGE);
+    let covering = receipt_rows(COVERING_PAGE);
     let skill = receipt_rows(SKILL_PAGE);
+    let ids = covering[3]["specsCovering"].as_array().unwrap();
+    // Same size, but holding both reads: the ratio would be 2/3, not 1/3.
+    let mut both = ids.clone();
+    let outside = both
+        .iter()
+        .position(|id| *id != covering[3]["specsRead"][1]["id"])
+        .unwrap();
+    both[outside] = covering[3]["specsRead"][0]["id"].clone();
     let mut cases = Vec::new();
     for (base, key, bad) in [
         (&spec[0], "specsReadRatio", json!(null)),
@@ -533,6 +568,37 @@ async fn ahub_invalid_receipts_reject_the_page_without_echo_or_cursor_movement()
         (&spec[1], "specsCoveringCount", json!(65)),
         (&spec[1], "specsReadRatio", json!(1)),
         (&spec[1], "specsCovering", json!(["raw"])),
+        (&covering[0], "specsCovering", json!([])),
+        (&covering[1], "specsCovering", json!(null)),
+        (&covering[1], "specsCovering", json!([])),
+        (&covering[3], "specsCovering", json!(ids[..2])),
+        (
+            &covering[3],
+            "specsCovering",
+            json!([ids[0], ids[1], ids[1]]),
+        ),
+        (
+            &covering[3],
+            "specsCovering",
+            json!([ids[0], ids[1], "raw"]),
+        ),
+        (
+            &covering[3],
+            "specsCovering",
+            json!([ids[0], ids[1], "A".repeat(64)]),
+        ),
+        (&covering[3], "specsCovering", json!(both)),
+        (&covering[3], "specsReadRatio", json!(0)),
+        // One representable step away: rows without the field tolerate it, these do not.
+        (
+            &covering[3],
+            "specsReadRatio",
+            json!((1.0_f64 / 3.0).next_up()),
+        ),
+        (&covering[4], "specsCovering", json!([ids[0]])),
+        (&covering[5], "specsCovering", json!([ids[0]])),
+        (&covering[6], "specsCovering", json!(ids)),
+        (&skill[1], "specsCovering", json!([])),
         (&spec[2], "turnId", json!(null)),
         (&spec[2], "specsReadRatio", json!(0.5)),
         (&spec[3], "specsReadCount", json!(1)),
@@ -617,6 +683,7 @@ async fn ahub_invalid_receipts_reject_the_page_without_echo_or_cursor_movement()
 async fn ahub_receipts_screen_all_exported_strings_before_advancing() {
     let skill = receipt_rows(SKILL_PAGE);
     let spec = receipt_rows(SPEC_PAGE);
+    let covering = receipt_rows(COVERING_PAGE);
     for (row, needle) in [
         (&skill[1], "unobserved"),
         (&skill[2], skill[2]["skillsAvailable"][0].as_str().unwrap()),
@@ -625,6 +692,10 @@ async fn ahub_receipts_screen_all_exported_strings_before_advancing() {
             skill[3]["skillsRead"][0]["sha256"].as_str().unwrap(),
         ),
         (&spec[2], spec[2]["specsRead"][0]["id"].as_str().unwrap()),
+        (
+            &covering[1],
+            covering[1]["specsCovering"][0].as_str().unwrap(),
+        ),
         (
             &spec[2],
             spec[2]["specsRead"][0]["sha256"].as_str().unwrap(),
