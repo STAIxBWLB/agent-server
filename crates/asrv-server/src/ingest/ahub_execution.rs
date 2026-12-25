@@ -157,6 +157,11 @@ fn sha256(value: &impl Serialize) -> (String, String) {
     (format!("{:x}", Sha256::digest(json.as_bytes())), json)
 }
 
+/// A field that may be left out but not sent as `null`.
+fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(input: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ExecutionBundle {
@@ -164,7 +169,7 @@ pub(crate) struct ExecutionBundle {
     machine_id: String,
     project_id: String,
     rows: Vec<Object<ExecutionRow>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "given")]
     cursor: Option<Object<AhubCursor>>,
 }
 
@@ -282,6 +287,8 @@ pub(crate) async fn ingest_ahub_execution(
         return unavailable();
     };
     let response = tokio::task::spawn_blocking(move || {
+        // `expected` is only compared, never stored. Refusing it would strand a stream whose
+        // stored cursor a later policy matches.
         let mut envelope = vec![bundle.machine_id.as_str(), &bundle.project_id];
         envelope.extend(bundle.advance().map(|cursor| cursor.next));
         if !super::screen_envelope(&envelope, &policy) {

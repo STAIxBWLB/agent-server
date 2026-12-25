@@ -225,7 +225,9 @@ async fn a_refused_or_conflicting_row_keeps_the_batch_and_the_cursor_out() {
     let mut positional = bundle(json!([row(3, json!({}))]));
     positional["cursor"] = json!(["c1", "c2"]);
     let whole = json!([SCHEMA, "fixture", "demo", [row(3, json!({}))], null]);
-    let mut bodies = vec![positional, whole];
+    let mut null = bundle(json!([row(3, json!({}))]));
+    null["cursor"] = json!(null);
+    let mut bodies = vec![positional, whole, null];
     for path in [
         "/home/canary/project",
         "C:\\canary\\project",
@@ -333,4 +335,39 @@ async fn execution_bundles_pass_the_envelope_checks_of_the_event_route() {
         assert_eq!(answer["error"], "machine_forbidden");
     }
     assert!(!on_disk(dir.path(), EPOCH));
+}
+
+#[tokio::test]
+async fn a_tightened_policy_lets_a_stream_move_past_its_stored_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    opt_in(dir.path());
+    SqliteStorageBackend::open(dir.path())
+        .unwrap()
+        .ingest_ahub_executions(
+            &asrv_storage::AhubExecutionIngest {
+                machine_id: "fixture",
+                project_id: "demo",
+                rows: &[],
+                cursor: Some(asrv_storage::AhubCursorAdvance {
+                    expected: None,
+                    next: "denied-literal",
+                }),
+            },
+            100,
+        )
+        .unwrap();
+    let policy = asrv_index::ScreenPolicy::new(&["denied-literal", "race"], &[]).unwrap();
+    let (app, token) = app_with_policy(dir.path(), policy);
+    // `race` is a fixed value of the contract, not caller text.
+    let mut body = bundle(json!([row(1, json!({"mode": "race"}))]));
+    body["cursor"] = json!({"expected": "denied-literal", "next": "c2"});
+    let (status, answer) = call(&app, &token, "POST", PATH, Some(body.clone())).await;
+    assert_eq!((status, &answer["uploaded"]), (StatusCode::OK, &json!(1)));
+    let (_, state) = call(&app, &token, "GET", CURSOR, None).await;
+    assert_eq!(state["cursor"], "c2");
+    // Now stale: the usual conflict, still without the value.
+    let (status, answer) = call(&app, &token, "POST", PATH, Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(answer["error"], "cursor_conflict");
+    assert!(!answer.to_string().contains("denied-literal"));
 }
