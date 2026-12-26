@@ -38,6 +38,8 @@ mod adec;
 mod advanced;
 #[path = "suite/ahub.rs"]
 mod ahub;
+#[path = "suite/ahub_execution.rs"]
+mod ahub_execution;
 #[path = "suite/ares.rs"]
 mod ares;
 #[path = "suite/arev.rs"]
@@ -156,6 +158,37 @@ mod sqlite_backend {
     #[test]
     fn ahub_adec_route_replays_persist_the_fuller_row() {
         crate::ahub::ahub_adec_route_replays_persist_the_fuller_row(sqlite, stored_ahub);
+    }
+
+    #[test]
+    fn ahub_executions_keep_the_original_on_every_identity_conflict() {
+        crate::ahub_execution::ahub_executions_keep_the_original_on_every_identity_conflict(
+            sqlite,
+            stored_executions,
+        );
+    }
+
+    #[test]
+    fn ahub_executions_refuse_malformed_batches() {
+        crate::ahub_execution::ahub_executions_refuse_malformed_batches(sqlite, stored_executions);
+    }
+
+    #[test]
+    fn ahub_executions_stay_unique_across_concurrent_writers() {
+        crate::ahub_execution::ahub_executions_stay_unique_across_concurrent_writers(
+            sqlite,
+            stored_executions,
+        );
+    }
+
+    fn stored_executions(data: &TempDir) -> Vec<(String, String)> {
+        connection(data)
+            .prepare("SELECT row, machine_id FROM ahub_executions ORDER BY project_id, epoch, byte_offset")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
     }
 
     fn stored_ahub(data: &TempDir, project: &str, offset: u64) -> Option<(String, String)> {
@@ -339,6 +372,48 @@ mod postgres_backend {
         if enabled() {
             crate::ahub::ahub_adec_route_replays_persist_the_fuller_row(postgres, stored_ahub);
         }
+    }
+
+    #[test]
+    fn ahub_executions_keep_the_original_on_every_identity_conflict() {
+        if enabled() {
+            crate::ahub_execution::ahub_executions_keep_the_original_on_every_identity_conflict(
+                postgres,
+                stored_executions,
+            );
+        }
+    }
+
+    #[test]
+    fn ahub_executions_refuse_malformed_batches() {
+        if enabled() {
+            crate::ahub_execution::ahub_executions_refuse_malformed_batches(
+                postgres,
+                stored_executions,
+            );
+        }
+    }
+
+    #[test]
+    fn ahub_executions_stay_unique_across_concurrent_writers() {
+        if enabled() {
+            crate::ahub_execution::ahub_executions_stay_unique_across_concurrent_writers(
+                postgres,
+                stored_executions,
+            );
+        }
+    }
+
+    fn stored_executions(data: &TempDir) -> Vec<(String, String)> {
+        client(data)
+            .query(
+                "SELECT \"row\", machine_id FROM ahub_executions ORDER BY project_id, epoch, byte_offset",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect()
     }
 
     fn stored_ahub(data: &TempDir, project: &str, offset: u64) -> Option<(String, String)> {

@@ -115,11 +115,13 @@ pub(crate) async fn get_lineage(
     }
 }
 
-pub(crate) fn load_groups(data_dir: &Path) -> Option<Vec<BTreeSet<LineageScope>>> {
+/// Read one caller's section of `config.json`. A missing file is the default section and
+/// `None` is an unreadable or invalid one.
+pub(crate) fn load_section<T: Default + serde::de::DeserializeOwned>(data_dir: &Path) -> Option<T> {
     const MAX_CONFIG_BYTES: usize = 1024 * 1024;
     let file = match File::open(data_dir.join("config.json")) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(T::default()),
         Err(_) => return None,
     };
     let mut bytes = Vec::new();
@@ -129,8 +131,11 @@ pub(crate) fn load_groups(data_dir: &Path) -> Option<Vec<BTreeSet<LineageScope>>
     if bytes.len() > MAX_CONFIG_BYTES {
         return None;
     }
-    let config: Config = serde_json::from_slice(&bytes).ok()?;
-    config
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(crate) fn load_groups(data_dir: &Path) -> Option<Vec<BTreeSet<LineageScope>>> {
+    load_section::<Config>(data_dir)?
         .insight_groups
         .iter()
         .map(|group| group.iter().map(|key| LineageScope::parse(key)).collect())

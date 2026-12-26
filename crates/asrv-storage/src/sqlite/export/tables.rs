@@ -137,6 +137,8 @@ pub(crate) const PROJECTIONS: &[Projection] = &[
         "SELECT project_id,epoch,byte_offset,machine_id,at,kind,task_id,turn_id,pii,private,content_sha256,row,ingested_at FROM ahub_events"),
     table!("ahub_losses","project_id,machine_id,epoch,from_offset,to_offset",
         "SELECT project_id,machine_id,epoch,from_offset,to_offset FROM ahub_losses"),
+    table!("ahub_executions","project_id,epoch,byte_offset,machine_id,attempt_sha256,content_sha256,row,ingested_at",
+        "SELECT project_id,epoch,byte_offset,machine_id,attempt_sha256,content_sha256,row,ingested_at FROM ahub_executions"),
     table!("ahub_cursors","machine_id,source,cursor,updated_at","SELECT machine_id,source,cursor,updated_at FROM ahub_cursors"),
 ];
 
@@ -183,6 +185,7 @@ pub(super) const SOURCE_TABLES: &[&str] = &[
     "room_store_marker",
     "ahub_events",
     "ahub_losses",
+    "ahub_executions",
     "ahub_cursors",
     "index_sequence",
     "sqlite_sequence",

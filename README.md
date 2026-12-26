@@ -104,6 +104,15 @@ Public receipts retain counts, read ratios, hashed IDs and content digests. A sp
 
 The collector requests up to 128 rows per page to fit large skill inventories within the 4 MiB upload limit. A malformed or screened-out receipt stops the page before its cursor advances. Earlier accepted pages stay committed.
 
+Asrv releases after 0.7.6 can also store execution evidence: one content-free row per attempt at a task, with its outcome. Collection is off by default. Set `"ahubExecution": "asrv.ahub-execution/v1"` in the server's `config.json` to turn it on; no restart is needed. No agent-hub release emits these rows yet, the `asrv` CLI does not collect them and no report reads them, so the setting is only useful for developing a producer.
+
+- `POST /v1/ingest/ahub/execution` takes `schema`, `machineId`, `projectId`, up to 500 `rows` and an optional `cursor` with `expected` and `next`. `projectId` and the cursor may only hold letters, digits and `. _ : = -`, which rules out paths; the ids that agent-hub exports fit. `GET /v1/ingest/ahub/execution/cursor?machineId=MACHINE&projectId=PROJECT` returns the stored cursor and the `schema` the server accepts.
+- Every row carries exactly these fields: `epoch` and `offset` as in the event export; `task`, `goal`, `owner`, `attempt`, `head`, `verifier` and `environment` as integers from 1 to 2147483648; `mode` (`single`, `slice`, `race` or `mixed`); `state` (`pass`, `fail`, `lost` or `deferred`); `ms` and `tokens` as integers in the same range, or `null` when not measured; and `privacy`, which must be `public`.
+- A project holds one row per epoch and offset, and one row per combination of task, goal, owner, attempt and verifier. An identical replay counts as `deduped`. Anything else that reuses either identity returns `entry_conflict`.
+- A request is stored as a whole, cursor included, or not at all. A bad row returns `invalid_execution_bundle` without repeating the value. While collection is off, both routes return `execution_evidence_disabled`.
+
+Rows go to the `ahub_executions` table. The event route and its rows are unaffected.
+
 Use `asrv push --machine-id MACHINE --vmem-vault VAULT:DIR --token-file FILE` to screen the physical Markdown files in `DIR/notes` and send changed snapshots. `--dry-run` previews screening without network access. `--fail-open` reports a deferred push when the server cannot be reached. Run pushes explicitly or from a background scheduler. The command reads the vault and sends notes as private by default. Use `--policy-file` for local deny and PII literals. The ingest body carries the original Markdown bytes as a UTF-8 string, and its digest must match `contentSha256`. A push that sends an older revision or reuses the current revision with a different bundle receives HTTP 409 and can be retried. The server independently applies its default rules and the `denyPaths` and `piiPatterns` arrays in its data directory's `config.json`.
 
 Use `asrv setup --json` to print a stdio MCP entry, or register it with `asuite sync --tools asrv`. Configure `ASRV_ENDPOINT` and `ASRV_TOKEN_FILE` in the host environment. `asrv mcp` speaks newline-delimited MCP 2025-06-18. Remote MCP clients can send JSON-RPC POST requests to authenticated `/v1/mcp`; the endpoint uses stateless JSON responses. The tools read status, search, lineage and proposals, and can acknowledge a proposal as pulled or rejected. `asrv manifest --json` lists the available tools and their read-only flags.
@@ -276,7 +285,7 @@ Use `pg_dump` and the PostgreSQL restore tooling for database backups. `asrv bac
 
 ### Cut over from SQLite to PostgreSQL
 
-The source must be at SQLite schema 13 through 30. Upgrade a 0.2.0 archive first: stop the 0.2.0 instance, back the archive up, then start 0.3.0 `asrv serve` once on the SQLite driver against the existing data directory (its `--data-dir`, `ASRV_HOME` or Compose volume mount), not the default `./data`. The commands below mount `ASRV_DATA_DIR` at `/data` and target the bundled `asrv-postgres` service: export `ASRV_DATA_DIR` to the upgraded directory and leave `ASRV_STORAGE_URL` unset for every command, including the PostgreSQL-backed startup. Stop asrv and any other writers to the SQLite database. Preserve a backup of the database, auth registry and config. Start only the target PostgreSQL service. Use a fresh database with an empty asrv schema, and keep PostgreSQL credentials in the Compose secret.
+The source must be at SQLite schema 13 through 31. Upgrade a 0.2.0 archive first: stop the 0.2.0 instance, back the archive up, then start 0.3.0 `asrv serve` once on the SQLite driver against the existing data directory (its `--data-dir`, `ASRV_HOME` or Compose volume mount), not the default `./data`. The commands below mount `ASRV_DATA_DIR` at `/data` and target the bundled `asrv-postgres` service: export `ASRV_DATA_DIR` to the upgraded directory and leave `ASRV_STORAGE_URL` unset for every command, including the PostgreSQL-backed startup. Stop asrv and any other writers to the SQLite database. Preserve a backup of the database, auth registry and config. Start only the target PostgreSQL service. Use a fresh database with an empty asrv schema, and keep PostgreSQL credentials in the Compose secret.
 
 ```sh
 docker compose --env-file .env.example stop asrv asrv-tunnel asrv-pg
@@ -298,7 +307,7 @@ Start only `asrv-pg` and check health, status and representative queries. Preser
 - `asrv token create` initializes the owner principal. Use `--out FILE` to write the raw token to a new file with mode `0600`.
 - `asrv token rotate` adds a successor bearer key.
 - `asrv token revoke` revokes one bearer key by ID.
-- `asrv storage migrate` copies a SQLite schema 13 through 30 snapshot to PostgreSQL and verifies the manifest. Available in the PostgreSQL-enabled image.
+- `asrv storage migrate` copies a SQLite schema 13 through 31 snapshot to PostgreSQL and verifies the manifest. Available in the PostgreSQL-enabled image.
 - `asrv backup` writes an online SQLite snapshot to a new path given by `--out FILE`.
 - `asrv digest` summarizes task throughput, usage, skill candidates, pending consolidation proposals and stalled tasks by collector machine within configured insight groups. Use `--window 7d` to change the interval and `--json` for structured output.
 - `asrv export adec-dataset` writes screened route outcomes for one `--project ID` as agent-decide v1 JSONL. Requires an owner token.

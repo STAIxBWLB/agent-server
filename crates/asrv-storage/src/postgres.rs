@@ -14,6 +14,7 @@ use crate::*;
 
 mod adec;
 mod ahub;
+mod ahub_execution;
 mod ares;
 mod arev;
 mod capture;
@@ -61,6 +62,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("postgres/ahub_losses.sql"),
     include_str!("postgres/adec_paging.sql"),
     include_str!("postgres/adec_snapshot.sql"),
+    include_str!("postgres/ahub_executions.sql"),
 ];
 type Manager = PostgresConnectionManager<MakeTlsConnector>;
 
@@ -817,6 +819,14 @@ impl StorageBackend for PostgresStorageBackend {
 
     fn ingest_ahub(&self, batch: &AhubIngest<'_>, now: i64) -> Result<IngestReport> {
         self.write(|tx| ahub::ingest(tx, batch, now))
+    }
+
+    fn ingest_ahub_executions(
+        &self,
+        batch: &crate::AhubExecutionIngest<'_>,
+        now: i64,
+    ) -> Result<IngestReport> {
+        self.write(|tx| ahub_execution::ingest(tx, batch, now))
     }
 
     fn ahub_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {

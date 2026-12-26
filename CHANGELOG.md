@@ -6,6 +6,8 @@
 - `GET /v1/insights/routing?projectId=PROJECT` counts the outcomes of `asrv export adec-dataset` per policy, alias and effort, with the tokens of each route's turn. Routes with unknown tokens and route IDs without an outcome are counted separately. A report that needs more than one request continues with `cursor`. It is owner-only and makes no model calls (#5).
 - The spec and routing reports and `asrv digest` read hub rows in pages instead of loading a project's whole history in one query. A digest still has to finish within one connection (#151).
 - `GET /v1/export/adec-dataset` closes the connection after a page with a `nextCursor`, so an export whose pages together outlast one connection no longer loses a page. HEAD requests to it are refused with HTTP 405, because they used up the cursor (#151).
+- `POST /v1/ingest/ahub/execution` stores content-free execution evidence rows, one per attempt, when `ahubExecution` in the server's `config.json` names `asrv.ahub-execution/v1`. It is off by default. No producer emits these rows yet and the CLI does not collect them (#144).
+- Upgrade order: back up the database, upgrade the server (SQLite schema 31, PostgreSQL schema 23), then the CLI (#144).
 
 ## 0.7.6
 

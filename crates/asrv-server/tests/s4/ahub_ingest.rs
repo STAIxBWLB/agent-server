@@ -9,7 +9,7 @@ const V062_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.6
 const ADEC_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-adec-route-page.jsonl");
 const PROJECT: &str = "local:0123456789abcdef";
 
-async fn call(
+pub(super) async fn call(
     app: &Router,
     token: &str,
     method: &str,
@@ -36,11 +36,14 @@ async fn call(
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
-fn app(dir: &std::path::Path) -> (Router, String) {
+pub(super) fn app(dir: &std::path::Path) -> (Router, String) {
     app_with_policy(dir, asrv_index::ScreenPolicy::default())
 }
 
-fn app_with_policy(dir: &std::path::Path, policy: asrv_index::ScreenPolicy) -> (Router, String) {
+pub(super) fn app_with_policy(
+    dir: &std::path::Path,
+    policy: asrv_index::ScreenPolicy,
+) -> (Router, String) {
     let token = crate::create_token(dir, None).unwrap().token.unwrap();
     let storage: Arc<dyn StorageBackend> = Arc::new(SqliteStorageBackend::open(dir).unwrap());
     let app = router(AppState {

@@ -60,6 +60,7 @@ fn source_preflight(source: &Connection) -> MigrationResult<(u32, SkippedStages,
             || (schema < 23 && matches!(name.as_str(), "ahub_events" | "ahub_cursors"))
             || (schema < 27 && matches!(name.as_str(), "skill_candidate_jobs" | "skill_candidates"))
             || (schema < 28 && name == "ahub_losses")
+            || (schema < 31 && name == "ahub_executions")
             // Export continuations belong to one running server. The target
             // starts its own revision sequence, independent of the source.
             || (schema < 29 && name == "adec_dataset_revisions")
@@ -188,6 +189,7 @@ impl Snapshot<'_> {
                     )
             })
             .filter(|projection| self.schema >= 28 || projection.table.name != "ahub_losses")
+            .filter(|projection| self.schema >= 31 || projection.table.name != "ahub_executions")
             .map(|mut projection| {
                 if self.schema == 13 && projection.table.name == "llm_usage" {
                     projection.query = "SELECT id,job_id,task_class,provider,model,prompt_tokens,

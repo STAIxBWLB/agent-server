@@ -1,5 +1,6 @@
 mod adec;
 mod ahub;
+mod ahub_execution;
 mod ares;
 mod arev;
 mod embedding;
@@ -111,6 +112,7 @@ CREATE INDEX jobs_leased_until ON jobs (leased_until) WHERE state = 'leased';
     ahub::LOSS_SCHEMA,
     ahub::PAGING_SCHEMA,
     ahub::SNAPSHOT_SCHEMA,
+    ahub_execution::SCHEMA,
 ];
 
 pub struct SqliteStorageBackend {
@@ -910,6 +912,14 @@ impl StorageBackend for SqliteStorageBackend {
 
     fn ingest_ahub(&self, batch: &crate::AhubIngest<'_>, now: i64) -> Result<IngestReport> {
         ahub::ingest(&mut *self.lock()?, batch, now)
+    }
+
+    fn ingest_ahub_executions(
+        &self,
+        batch: &crate::AhubExecutionIngest<'_>,
+        now: i64,
+    ) -> Result<IngestReport> {
+        ahub_execution::ingest(&mut *self.lock()?, batch, now)
     }
 
     fn ahub_cursor(&self, machine_id: &str, source: &str) -> Result<Option<String>> {

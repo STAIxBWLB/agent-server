@@ -180,18 +180,30 @@ pub(super) fn ingest(
         }
     }
     if let Some(advance) = &batch.cursor {
-        tx.execute(
-            "INSERT INTO ahub_cursors VALUES (?1,?2,?3,?4)
-             ON CONFLICT(machine_id, source) DO UPDATE SET cursor=excluded.cursor,
-             updated_at=excluded.updated_at",
-            params![batch.machine_id, batch.source, advance.next, now],
-        )?;
+        self::advance(&tx, batch.machine_id, batch.source, advance.next, now)?;
     }
     if changed {
         tx.execute(crate::ahub::BUMP_DATASET, [batch.project_id])?;
     }
     tx.commit()?;
     Ok(report)
+}
+
+/// Move a cursor whose expected value the caller checked in the same transaction.
+pub(super) fn advance(
+    db: &Connection,
+    machine_id: &str,
+    source: &str,
+    next: &str,
+    now: i64,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO ahub_cursors VALUES (?1,?2,?3,?4)
+         ON CONFLICT(machine_id, source) DO UPDATE SET cursor=excluded.cursor,
+         updated_at=excluded.updated_at",
+        params![machine_id, source, next, now],
+    )?;
+    Ok(())
 }
 
 pub(super) fn cursor(db: &Connection, machine_id: &str, source: &str) -> Result<Option<String>> {
