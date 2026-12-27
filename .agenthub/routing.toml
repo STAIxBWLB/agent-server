@@ -53,7 +53,6 @@ pi_backend = "dgx"
 escalate_to = ["codex", "kimi"]
 
 [classes.review]
-peers = ["claude", "codex"]
 local_allowed = false         # judgment classes never go to local
 
 [classes.summarize]
