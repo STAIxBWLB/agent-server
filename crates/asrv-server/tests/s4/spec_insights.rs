@@ -84,16 +84,15 @@ async fn report(app: &Router, token: &str) -> Value {
 }
 
 async fn check_outcomes(app: &Router, token: &str) {
-    // The hub's second notice of a task adds freshness, which the report ignores.
-    let mut fresh = spec(112, 1, &[1, 2], &[]);
+    // Task 1's only read carries freshness, so a report that skipped it would differ.
+    let mut fresh = spec(120, 1, &[1, 2], &[1]);
     fresh["specsFreshness"] = json!([{"id":id(1),"state":"stale"},{"id":id(2),"state":"fresh"}]);
     let rows = vec![
         // 1: spec 1 is read before the approval, spec 2 never is.
         event(100, 1, "proposed", "proposed"),
         spec(110, 1, &[1, 2], &[]),
-        fresh,
         skill(115, 1, &[8, 9], &[8]),
-        spec(120, 1, &[1, 2], &[1]),
+        fresh,
         event(130, 1, "done", "in_review"),
         event(140, 1, "approved", "approved"),
         // 2: a rework precedes the read, and spec 3 appears only after it. The
