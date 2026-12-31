@@ -777,11 +777,13 @@ pub fn ahub_specs_freshness_replays_persist_the_fuller_row(factory: Factory, sto
             assert_eq!(ingest_line(storage, line, 2).unwrap().deduped, 1);
             assert_eq!(at(), row(kept));
         }
-        let mut changed: serde_json::Value = serde_json::from_str(full).unwrap();
-        let state = changed.pointer_mut("/specsFreshness/0/state").unwrap();
-        assert_ne!(*state, "stale");
-        *state = "stale".into();
-        let error = ingest_line(storage, &changed.to_string(), 3).err().unwrap();
+        // Only the first state differs; key order and every other byte stay.
+        let start = full.find(r#","specsFreshness":["#).unwrap();
+        let state = start + full[start..].find(r#""state":""#).unwrap() + r#""state":""#.len();
+        let end = state + full[state..].find('"').unwrap();
+        assert_ne!(&full[state..end], "stale");
+        let changed = format!("{}stale{}", &full[..state], &full[end..]);
+        let error = ingest_line(storage, &changed, 3).err().unwrap();
         assert_eq!(conflict(error), AhubConflict::Row);
         assert_eq!(at(), row(full));
     }
