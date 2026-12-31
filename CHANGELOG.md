@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Upgrade order: the server, then the CLI, then agent-hub. No database migration.
+- `asrv push --ahub` and `POST /v1/ingest/ahub` accept the optional `specsFreshness` field on public `spec_read` rows, which records whether a covering spec was behind its source when the task was first given it. No agent-hub release writes it yet. Asrv 0.7.7 and earlier reject pages that hold it, so upgrade both asrv components before an agent-hub release that does. A replay can add the field to a stored row, except one whose ratio asrv 0.7.4 or earlier rounded (#156).
+
 ## 0.7.7
 
 - Upgrade order: back up the database, upgrade the server (SQLite schema 31, PostgreSQL schema 23), then the CLI (#144).

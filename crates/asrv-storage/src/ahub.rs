@@ -137,6 +137,7 @@ const REPLAY_FIELDS: &[&str] = &[
     "adecId",
     "adecApplied",
     "specsCovering",
+    "specsFreshness",
 ];
 
 // Replay is strictly additive. Store a first-appearance revision for each
