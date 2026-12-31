@@ -463,6 +463,9 @@ async fn ahub_ingest_refuses_text_foreign_projects_bad_epochs_and_other_machines
 const SPEC_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-spec.jsonl");
 const COVERING_PAGE: &str =
     include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.66.0-spec.jsonl");
+// Synthetic: no agent-hub release writes `specsFreshness` yet.
+const FRESHNESS_PAGE: &str =
+    include_str!("../../../asrv-cli/tests/fixtures/ahub-specs-freshness-page.jsonl");
 const SKILL_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-skill.jsonl");
 
 fn receipt_rows(page: &str) -> Vec<serde_json::Value> {
@@ -476,7 +479,7 @@ fn receipt_rows(page: &str) -> Vec<serde_json::Value> {
 
 #[tokio::test]
 async fn ahub_receipts_round_trip_and_replay_as_distinct_snapshots() {
-    for page in [SPEC_PAGE, COVERING_PAGE, SKILL_PAGE] {
+    for page in [SPEC_PAGE, COVERING_PAGE, FRESHNESS_PAGE, SKILL_PAGE] {
         let dir = tempfile::tempdir().unwrap();
         let (app, token) = app(dir.path());
         let rows = receipt_rows(page);
@@ -521,17 +524,50 @@ async fn ahub_covering_replay_deduplicates_a_rounded_row() {
     new["specsCovering"] = json!(ids);
     new["specsCoveringCount"] = json!(11);
     new["specsReadRatio"] = json!(1.0 / 11.0);
-    // Asrv 0.7.4 and earlier rounded the ratio and never stored the field.
+    let mut fresh = new.clone();
+    fresh["specsFreshness"] = json!([{"id":new["specsCovering"][0],"state":"stale"}]);
+    // Asrv 0.7.4 and earlier rounded the ratio and never stored either field.
     let mut old = new.clone();
     old.as_object_mut().unwrap().remove("specsCovering");
     old["specsReadRatio"] = json!(0.09090909090909093);
     assert_ne!(old["specsReadRatio"], new["specsReadRatio"]);
-    for (row, uploaded) in [(&old, 1), (&new, 0), (&old, 0)] {
+    for (row, uploaded) in [(&old, 1), (&new, 0), (&fresh, 0), (&old, 0)] {
         let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":[row]});
         let (status, counts) = call(&app, &token, "POST", "/v1/ingest/ahub", Some(bundle)).await;
         assert_eq!(status, StatusCode::OK, "{counts}");
         assert_eq!(counts["uploaded"], uploaded);
         assert_eq!(counts["deduped"], 1 - uploaded);
+    }
+}
+
+#[tokio::test]
+async fn ahub_freshness_replays_in_either_direction_but_a_changed_state_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token) = app(dir.path());
+    let full = receipt_rows(FRESHNESS_PAGE)[2].clone();
+    let mut without = full.clone();
+    without.as_object_mut().unwrap().remove("specsFreshness");
+    let mut changed = full.clone();
+    changed["specsFreshness"][0]["state"] = json!("stale");
+    assert_ne!(changed, full);
+    // The conflict after the older replay shows that the fuller row was kept.
+    for (row, expected) in [
+        (&without, Some(1)),
+        (&full, Some(0)),
+        (&without, Some(0)),
+        (&changed, None),
+        (&full, Some(0)),
+    ] {
+        let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":[row]});
+        let (status, body) = call(&app, &token, "POST", "/v1/ingest/ahub", Some(bundle)).await;
+        if let Some(uploaded) = expected {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["uploaded"], uploaded);
+            assert_eq!(body["deduped"], 1 - uploaded);
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["error"], "entry_conflict");
+        }
     }
 }
 
@@ -554,6 +590,7 @@ async fn ahub_invalid_receipts_reject_the_page_without_echo_or_cursor_movement()
     let (app, token) = app(dir.path());
     let spec = receipt_rows(SPEC_PAGE);
     let covering = receipt_rows(COVERING_PAGE);
+    let freshness = receipt_rows(FRESHNESS_PAGE);
     let skill = receipt_rows(SKILL_PAGE);
     let ids = covering[3]["specsCovering"].as_array().unwrap();
     // Same size, but holding both reads: the ratio would be 2/3, not 1/3.
@@ -672,10 +709,61 @@ async fn ahub_invalid_receipts_reject_the_page_without_echo_or_cursor_movement()
     oversized["skillsAvailableCount"] = json!(129);
     oversized["skillsAvailable"] = json!((0..129).map(|i| format!("{i:064x}")).collect::<Vec<_>>());
     cases.push(oversized);
+    let fresh = &freshness[2];
+    let (id, other) = (&ids[0], &ids[1]);
+    let entry = json!({"id":id,"state":"fresh"});
+    let too_many: Vec<_> = (0..65)
+        .map(|i| json!({"id":format!("{i:064x}"),"state":"fresh"}))
+        .collect();
+    for bad in [
+        json!(null),
+        json!([]),
+        json!({}),
+        json!(too_many),
+        json!([null]),
+        json!([[id, "fresh"]]),
+        json!([{"id":id}]),
+        json!([{"state":"fresh"}]),
+        json!([{"id":id,"state":"fresh","path":"private detail"}]),
+        json!([{"id":id,"state":null}]),
+        json!([{"id":id,"state":"Stale"}]),
+        json!([{"id":id,"state":"private detail"}]),
+        json!([{"id":"raw-id","state":"fresh"}]),
+        json!([{"id":id.as_str().unwrap().to_uppercase(),"state":"fresh"}]),
+        json!([{"id":"a".repeat(64),"state":"fresh"}]),
+        json!([entry, {"id":other,"state":"fresh"}, {"id":id,"state":"stale"}]),
+    ] {
+        let mut row = fresh.clone();
+        row["specsFreshness"] = bad;
+        cases.push(row);
+    }
+    let mut unknown = fresh.clone();
+    unknown["specsFresh"] = json!([entry]);
+    cases.push(unknown);
+    // Only a public spec receipt that names its covering IDs can carry the field.
+    for base in [
+        &spec[0],
+        &spec[1],
+        &covering[4],
+        &covering[5],
+        &covering[6],
+        &skill[3],
+    ] {
+        let mut row = base.clone();
+        row["specsFreshness"] = json!([entry]);
+        cases.push(row);
+    }
     for row in cases {
         let body = receipt_refused(&app, &token, row).await;
         assert_eq!(body, json!({"error":"invalid_ahub_bundle"}));
     }
+    // A `Value` cannot hold a repeated key, so decode that row from text.
+    let line = fresh.to_string();
+    let state = r#""state":"fresh""#;
+    let repeated = line.replacen(state, &format!("{state},{state}"), 1);
+    assert_ne!(repeated, line);
+    assert!(serde_json::from_str::<crate::ingest::AhubRow>(&line).is_ok());
+    assert!(serde_json::from_str::<crate::ingest::AhubRow>(&repeated).is_err());
     // The valid prefix of each rejected page also stayed out of storage.
     let bundle = json!({"machineId":"fixture","projectId":PROJECT,"rows":[rows().0[0]]});
     let (_, counts) = call(&app, &token, "POST", "/v1/ingest/ahub", Some(bundle)).await;
@@ -687,6 +775,7 @@ async fn ahub_receipts_screen_all_exported_strings_before_advancing() {
     let skill = receipt_rows(SKILL_PAGE);
     let spec = receipt_rows(SPEC_PAGE);
     let covering = receipt_rows(COVERING_PAGE);
+    let freshness = receipt_rows(FRESHNESS_PAGE);
     for (row, needle) in [
         (&skill[1], "unobserved"),
         (&skill[2], skill[2]["skillsAvailable"][0].as_str().unwrap()),
@@ -703,6 +792,7 @@ async fn ahub_receipts_screen_all_exported_strings_before_advancing() {
             &spec[2],
             spec[2]["specsRead"][0]["sha256"].as_str().unwrap(),
         ),
+        (&freshness[2], "unverified"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let policy = asrv_index::ScreenPolicy::new(&[], &[needle]).unwrap();

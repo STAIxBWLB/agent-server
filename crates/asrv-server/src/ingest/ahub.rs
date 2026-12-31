@@ -141,6 +141,12 @@ pub struct AhubRow {
         skip_serializing_if = "Option::is_none"
     )]
     specs_covering: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    specs_freshness: Option<Vec<SpecFreshness>>,
     pub pii: bool,
     pub private: bool,
 }
@@ -166,39 +172,64 @@ struct AhubRead {
     sha256: String,
 }
 
-// A derived struct decoder would also accept a positional [id, sha256] array.
-// The producer emits only objects with these two named, unique fields.
 impl<'de> Deserialize<'de> for AhubRead {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct ReadObject;
-        impl<'de> serde::de::Visitor<'de> for ReadObject {
-            type Value = AhubRead;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a read object with id and sha256")
-            }
-
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                mut map: M,
-            ) -> Result<AhubRead, M::Error> {
-                use serde::de::Error;
-                let (mut id, mut sha256) = (None, None);
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "id" if id.is_none() => id = Some(map.next_value()?),
-                        "sha256" if sha256.is_none() => sha256 = Some(map.next_value()?),
-                        _ => return Err(M::Error::custom("invalid read object")),
-                    }
-                }
-                Ok(AhubRead {
-                    id: id.ok_or_else(|| M::Error::missing_field("id"))?,
-                    sha256: sha256.ok_or_else(|| M::Error::missing_field("sha256"))?,
-                })
-            }
-        }
-        d.deserialize_map(ReadObject)
+        let (id, sha256) = id_object(d, "sha256")?;
+        Ok(Self { id, sha256 })
     }
+}
+
+/// How a covering spec stood against its source when the task was first given it.
+/// The producer's order and states are kept as sent.
+#[derive(Clone, Serialize)]
+struct SpecFreshness {
+    id: String,
+    state: String,
+}
+
+impl<'de> Deserialize<'de> for SpecFreshness {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let (id, state) = id_object(d, "state")?;
+        Ok(Self { id, state })
+    }
+}
+
+// A derived struct decoder would also accept a positional [id, value] array.
+// The producer emits only objects with these two named, unique fields.
+fn id_object<'de, D: serde::Deserializer<'de>>(
+    d: D,
+    value_key: &'static str,
+) -> Result<(String, String), D::Error> {
+    struct IdObject(&'static str);
+    impl<'de> serde::de::Visitor<'de> for IdObject {
+        type Value = (String, String);
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "an object with id and {}", self.0)
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            use serde::de::Error;
+            let (mut id, mut value) = (None, None);
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "id" && id.is_none() {
+                    id = Some(map.next_value()?);
+                } else if key == self.0 && value.is_none() {
+                    value = Some(map.next_value()?);
+                } else {
+                    return Err(M::Error::custom("invalid receipt object"));
+                }
+            }
+            Ok((
+                id.ok_or_else(|| M::Error::missing_field("id"))?,
+                value.ok_or_else(|| M::Error::missing_field(self.0))?,
+            ))
+        }
+    }
+    d.deserialize_map(IdObject(value_key))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -328,7 +359,8 @@ fn receipt_valid(row: &AhubRow) -> bool {
         || row.specs_read_count.is_some()
         || row.specs_read_ratio.is_some()
         || row.specs_read.is_some()
-        || row.specs_covering.is_some();
+        || row.specs_covering.is_some()
+        || row.specs_freshness.is_some();
     if skill != has_skill || spec != has_spec {
         return false;
     }
@@ -423,7 +455,10 @@ fn spec_valid(row: &AhubRow, hidden: bool) -> bool {
         return false;
     }
     if hidden {
-        return ratio.is_none() && row.specs_read.is_none() && row.specs_covering.is_none();
+        return ratio.is_none()
+            && row.specs_read.is_none()
+            && row.specs_covering.is_none()
+            && row.specs_freshness.is_none();
     }
     let Some(reads) = &row.specs_read else {
         return false;
@@ -435,7 +470,8 @@ fn spec_valid(row: &AhubRow, hidden: bool) -> bool {
     let Some(ids) = &row.specs_covering else {
         // Before v0.66.0 the projection omits covering IDs, so only the possible
         // intersection sizes can be checked.
-        return (0..=count.min(covering)).any(|n| ratio_matches(ratio.as_ref(), n, covering));
+        return row.specs_freshness.is_none()
+            && (0..=count.min(covering)).any(|n| ratio_matches(ratio.as_ref(), n, covering));
     };
     let mut inventory = HashSet::new();
     ids.len() == usize::from(covering)
@@ -448,7 +484,19 @@ fn spec_valid(row: &AhubRow, hidden: bool) -> bool {
             let expected = (covering > 0).then(|| read as f64 / f64::from(covering));
             ratio.as_ref().and_then(serde_json::Number::as_f64) == expected
         }
+        && row.specs_freshness.as_ref().is_none_or(|entries| {
+            // Any order and any subset of the covering IDs; distinct IDs bound the length.
+            let mut seen = HashSet::new();
+            !entries.is_empty()
+                && entries.iter().all(|entry| {
+                    inventory.contains(&entry.id)
+                        && seen.insert(&entry.id)
+                        && SPEC_STATES.contains(&entry.state.as_str())
+                })
+        })
 }
+
+const SPEC_STATES: &[&str] = &["fresh", "stale", "unverified", "nonancestor", "unknown"];
 
 const TASK_EVENTS: &[&str] = &[
     "proposed",
@@ -540,6 +588,9 @@ pub fn screen_ahub(row: &AhubRow, policy: &ScreenPolicy) -> Result<(), asrv_inde
     for read in row.skills_read.iter().chain(&row.specs_read).flatten() {
         text.extend([read.id.as_str(), read.sha256.as_str()]);
     }
+    for entry in row.specs_freshness.iter().flatten() {
+        text.extend([entry.id.as_str(), entry.state.as_str()]);
+    }
     match screen_item(
         ScreenItem {
             text: &text,
@@ -561,9 +612,11 @@ fn replay_hashes(row: &AhubRow) -> Vec<String> {
     if !row.is_read_receipt() {
         return Vec::new();
     }
-    // Releases that rounded ratios (0.7.4 and earlier) never stored `specsCovering`.
+    // Releases that rounded ratios (0.7.4 and earlier) never stored `specsCovering`
+    // or `specsFreshness`.
     let mut row = row.clone();
     row.specs_covering = None;
+    row.specs_freshness = None;
     legacy_hashes(&row, |r| {
         r.skills_read_ratio
             .as_mut()

@@ -592,6 +592,9 @@ const LEGACY_PAGES: [&str; 3] = [
 ];
 const ADEC_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-adec-route-page.jsonl");
 const SPEC_PAGE: &str = include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-spec.jsonl");
+// Synthetic: no agent-hub release writes `specsFreshness` yet.
+const FRESHNESS_PAGE: &str =
+    include_str!("../../../asrv-cli/tests/fixtures/ahub-specs-freshness-page.jsonl");
 const COVERING_PAGE: &str =
     include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.66.0-spec.jsonl");
 const ONE_OF_ELEVEN: &str =
@@ -670,6 +673,7 @@ pub fn ahub_receipt_rows_persist_verbatim(factory: Factory, stored: AhubStored) 
         &[
             SPEC_PAGE,
             COVERING_PAGE,
+            FRESHNESS_PAGE,
             include_str!("../../../asrv-cli/tests/fixtures/ahub-v0.65.0-skill.jsonl"),
             ONE_OF_ELEVEN,
         ],
@@ -737,6 +741,51 @@ pub fn ahub_specs_covering_replays_persist_the_fuller_row(factory: Factory, stor
             assert_eq!(conflict(error), AhubConflict::Row);
             assert_eq!(at(), row(new));
         }
+    }
+}
+
+/// Bare, then with `specsCovering`, then with `specsFreshness`: each older row is
+/// replayed after each step, and a changed state conflicts.
+pub fn ahub_specs_freshness_replays_persist_the_fuller_row(factory: Factory, stored: AhubStored) {
+    let data = TempDir::new().unwrap();
+    let storage = factory(&data);
+    let storage: &dyn StorageBackend = storage.as_ref();
+    let row = |line: &str| Some((sha(line), line.to_owned()));
+    let without = |line: &str, field: &str| {
+        let start = line.find(&format!(r#","{field}":["#)).unwrap();
+        let end = start + line[start..].find(']').unwrap() + 1;
+        format!("{}{}", &line[..start], &line[end..])
+    };
+    let rows: Vec<_> = rows_of(FRESHNESS_PAGE)
+        .into_iter()
+        .filter(|line| line.contains("specsFreshness"))
+        .collect();
+    assert_eq!(rows.len(), 3);
+    for full in rows {
+        let at = || stored(&data, "local:0123456789abcdef", offset_of(full));
+        let covering = without(full, "specsFreshness");
+        let bare = without(&covering, "specsCovering");
+        assert_eq!(ingest_line(storage, &bare, 1).unwrap().uploaded, 1);
+        for (line, kept) in [
+            (covering.as_str(), covering.as_str()),
+            (&bare, &covering),
+            (full, full),
+            (&covering, full),
+            (&bare, full),
+            (full, full),
+        ] {
+            assert_eq!(ingest_line(storage, line, 2).unwrap().deduped, 1);
+            assert_eq!(at(), row(kept));
+        }
+        // Only the first state differs; key order and every other byte stay.
+        let start = full.find(r#","specsFreshness":["#).unwrap();
+        let state = start + full[start..].find(r#""state":""#).unwrap() + r#""state":""#.len();
+        let end = state + full[state..].find('"').unwrap();
+        assert_ne!(&full[state..end], "stale");
+        let changed = format!("{}stale{}", &full[..state], &full[end..]);
+        let error = ingest_line(storage, &changed, 3).err().unwrap();
+        assert_eq!(conflict(error), AhubConflict::Row);
+        assert_eq!(at(), row(full));
     }
 }
 
