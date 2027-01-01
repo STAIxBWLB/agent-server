@@ -345,6 +345,14 @@ impl AhubRow {
         let read = read.as_ref()?.iter().map(|read| read.id.as_str()).collect();
         Some((exposed.as_deref()?, read))
     }
+
+    /// The covering IDs whose freshness this receipt records, each with its state.
+    pub(crate) fn spec_states(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.specs_freshness
+            .iter()
+            .flatten()
+            .map(|entry| (entry.id.as_str(), entry.state.as_str()))
+    }
 }
 
 fn receipt_valid(row: &AhubRow) -> bool {

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Each `specs` item of `GET /v1/insights/specs` gains `staleSpecRefs`, the number of tasks that were given the spec while it was behind its source, and `unmeasuredSpecRefs`, the number whose state is `unverified`, `nonancestor`, `unknown` or missing. Both come from the `specsFreshness` field, which no agent-hub release writes yet, so until then every exposure is unmeasured. Only the server changes. No database migration (#156).
+
 ## 0.7.8
 
 - Upgrade order: the server, then the CLI, then agent-hub. No database migration.

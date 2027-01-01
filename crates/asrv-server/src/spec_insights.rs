@@ -60,6 +60,8 @@ struct Tally {
     read: u64,
     unread_settled: u64,
     unread_failed: u64,
+    stale: u64,
+    unmeasured: u64,
 }
 
 #[derive(Serialize)]
@@ -72,6 +74,12 @@ struct Item {
     unread_settled_count: u64,
     unread_failed_count: u64,
     unread_failure_rate: Option<f64>,
+    /// Exposures to a spec behind its source, and those with neither a `fresh` nor a
+    /// `stale` state. Absent on skills, which have no freshness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale_spec_refs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unmeasured_spec_refs: Option<u64>,
 }
 
 fn rate(part: u64, whole: u64) -> Option<f64> {
@@ -85,6 +93,9 @@ struct Receipts {
     unknown: bool,
     exposed: HashMap<String, u64>,
     read: HashMap<String, u64>,
+    /// The first state recorded for each ID. It can come in a later row than the
+    /// exposure, even after a read.
+    states: HashMap<String, String>,
 }
 
 impl Receipts {
@@ -102,6 +113,9 @@ impl Receipts {
         }
         for id in read {
             self.read.entry(id.into()).or_insert(row.offset);
+        }
+        for (id, state) in row.spec_states() {
+            self.states.entry(id.into()).or_insert(state.into());
         }
     }
 }
@@ -126,9 +140,12 @@ impl Report {
         self.measured_task_count += 1;
         for (id, exposed_at) in receipts.exposed {
             let read_at = receipts.read.get(&id);
+            let state = receipts.states.get(&id).map(String::as_str);
             let tally = self.tallies.entry(id).or_default();
             tally.exposed += 1;
             tally.read += u64::from(read_at.is_some());
+            tally.stale += u64::from(state == Some("stale"));
+            tally.unmeasured += u64::from(!matches!(state, Some("stale" | "fresh")));
             if let Some((settled_at, failed)) = task.result_after(exposed_at)
                 && read_at.is_none_or(|at| *at > settled_at)
             {
@@ -138,7 +155,7 @@ impl Report {
         }
     }
 
-    fn finish(mut self) -> Self {
+    fn finish(mut self, freshness: bool) -> Self {
         self.items = std::mem::take(&mut self.tallies)
             .into_iter()
             .map(|(id, tally)| Item {
@@ -149,6 +166,8 @@ impl Report {
                 unread_settled_count: tally.unread_settled,
                 unread_failed_count: tally.unread_failed,
                 unread_failure_rate: rate(tally.unread_failed, tally.unread_settled),
+                stale_spec_refs: freshness.then_some(tally.stale),
+                unmeasured_spec_refs: freshness.then_some(tally.unmeasured),
             })
             .collect();
         self
@@ -222,8 +241,8 @@ impl Pending {
         let report = SpecInsights {
             project_id: source.project.into(),
             review_findings_status: "not_joined",
-            specs: specs.finish(),
-            skills: skills.finish(),
+            specs: specs.finish(true),
+            skills: skills.finish(false),
         };
         Ok(Some(Json(report).into_response()))
     }
