@@ -74,6 +74,22 @@ fn item(n: u8, exposed: u64, read: u64, settled: u64, failed: u64) -> Value {
         "unreadFailureRate":rate(failed, settled)})
 }
 
+/// A spec item, with the exposures that were stale and those without a measured state.
+fn spec_item(counts: Value, stale: u64, unmeasured: u64) -> Value {
+    let mut item = counts;
+    item["staleSpecRefs"] = stale.into();
+    item["unmeasuredSpecRefs"] = unmeasured.into();
+    item
+}
+
+fn states(mut row: Value, states: &[(u8, &str)]) -> Value {
+    row["specsFreshness"] = states
+        .iter()
+        .map(|(n, state)| json!({"id":id(*n),"state":state}))
+        .collect();
+    row
+}
+
 /// The report of one response, which a report continued row by row must equal.
 async fn report(app: &Router, token: &str) -> Value {
     let whole = request(app, token, URL, None, StatusCode::OK).await;
@@ -84,15 +100,13 @@ async fn report(app: &Router, token: &str) -> Value {
 }
 
 async fn check_outcomes(app: &Router, token: &str) {
-    // Task 1's only read carries freshness, so a report that skipped it would differ.
-    let mut fresh = spec(120, 1, &[1, 2], &[1]);
-    fresh["specsFreshness"] = json!([{"id":id(1),"state":"stale"},{"id":id(2),"state":"fresh"}]);
     let rows = vec![
         // 1: spec 1 is read before the approval, spec 2 never is.
         event(100, 1, "proposed", "proposed"),
         spec(110, 1, &[1, 2], &[]),
         skill(115, 1, &[8, 9], &[8]),
-        fresh,
+        // Its only read carries freshness, so a report that skipped it would differ.
+        states(spec(120, 1, &[1, 2], &[1]), &[(1, "stale"), (2, "fresh")]),
         event(130, 1, "done", "in_review"),
         event(140, 1, "approved", "approved"),
         // 2: a rework precedes the read, and spec 3 appears only after it. The
@@ -137,9 +151,10 @@ async fn check_outcomes(app: &Router, token: &str) {
     let expected = json!({
         "projectId":PROJECT, "reviewFindingsStatus":"not_joined",
         "specs":{"measuredTaskCount":6,"excludedTaskCount":0,"withoutReceiptTaskCount":1,
-            "items":[item(1, 2, 2, 1, 1), item(2, 1, 0, 1, 0), item(3, 1, 0, 1, 0),
-                item(4, 1, 0, 1, 1), item(5, 1, 0, 0, 0),
-                item(6, 1, 0, 1, 1), item(7, 1, 0, 0, 0)]},
+            "items":[spec_item(item(1, 2, 2, 1, 1), 1, 1), spec_item(item(2, 1, 0, 1, 0), 0, 0),
+                spec_item(item(3, 1, 0, 1, 0), 0, 1), spec_item(item(4, 1, 0, 1, 1), 0, 1),
+                spec_item(item(5, 1, 0, 0, 0), 0, 1), spec_item(item(6, 1, 0, 1, 1), 0, 1),
+                spec_item(item(7, 1, 0, 0, 0), 0, 1)]},
         "skills":{"measuredTaskCount":1,"excludedTaskCount":0,"withoutReceiptTaskCount":6,
             "items":[item(8, 1, 1, 0, 0), item(9, 1, 0, 1, 0)]},
     });
@@ -226,7 +241,7 @@ async fn check_exclusions(app: &Router, token: &str) {
     assert_eq!(
         result["specs"],
         json!({"measuredTaskCount":1,"excludedTaskCount":4,"withoutReceiptTaskCount":1,
-            "items":[item(1, 1, 0, 0, 0)]})
+            "items":[spec_item(item(1, 1, 0, 0, 0), 0, 1)]})
     );
     // Skills: 1, 2, 5 and 6 are excluded, 4 is measured, 3 has no receipt.
     assert_eq!(
@@ -246,11 +261,83 @@ async fn check_exclusions(app: &Router, token: &str) {
     assert_eq!(
         result["specs"],
         json!({"measuredTaskCount":1,"excludedTaskCount":6,"withoutReceiptTaskCount":0,
-            "items":[item(1, 1, 0, 0, 0)]})
+            "items":[spec_item(item(1, 1, 0, 0, 0), 0, 1)]})
     );
     let cursor = begun["nextCursor"].as_str().map(str::to_owned);
     let (begun, _) = continued(&sliced(app, 1), token, URL, cursor).await;
     assert_eq!(begun, result);
+}
+
+async fn check_freshness(app: &Router, token: &str) {
+    let start = |offset, task| event(offset, task, "proposed", "proposed");
+    let mut hidden = event(630, 6, "accepted", "in_progress");
+    hidden["private"] = true.into();
+    let rows = vec![
+        // 1: every state in one row, and spec 6 without an entry. The row with the
+        // states follows a read, and a later row without them changes nothing.
+        start(100, 1),
+        spec(110, 1, &[1, 2, 3, 4, 5, 6], &[]),
+        spec(120, 1, &[1, 2, 3, 4, 5, 6], &[2]),
+        states(
+            spec(130, 1, &[1, 2, 3, 4, 5, 6], &[]),
+            &[
+                (5, "unknown"),
+                (4, "nonancestor"),
+                (3, "unverified"),
+                (2, "stale"),
+                (1, "fresh"),
+            ],
+        ),
+        spec(140, 1, &[1, 2, 3, 4, 5, 6], &[1]),
+        // 2: no state at all.
+        start(200, 2),
+        spec(210, 2, &[1, 2], &[]),
+        // 3: a second state for the same spec. The lower offset counts.
+        start(300, 3),
+        states(
+            spec(310, 3, &[1, 2, 3], &[]),
+            &[(1, "stale"), (2, "fresh"), (3, "unknown")],
+        ),
+        states(
+            spec(320, 3, &[1, 2, 3], &[]),
+            &[(1, "fresh"), (2, "stale"), (3, "stale")],
+        ),
+        // 4: spec 2 is stale again. The number is reused: the new task inherits no state.
+        start(400, 4),
+        states(spec(410, 4, &[2], &[]), &[(2, "stale")]),
+        start(420, 4),
+        spec(430, 4, &[2], &[]),
+        // 5: spec 7 has no exposure with a measured state.
+        start(500, 5),
+        states(spec(510, 5, &[7], &[]), &[(7, "unverified")]),
+        // 6: a private event excludes the task and its state.
+        start(600, 6),
+        states(spec(610, 6, &[2, 8], &[]), &[(2, "stale"), (8, "stale")]),
+        hidden,
+        skill(700, 5, &[9], &[9]),
+    ];
+    // The rows of task 3 arrive in the wrong order.
+    let (late, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row["offset"] == 310);
+    ingest(app, token, "ahub", "fixture", PROJECT, rows).await;
+    ingest(app, token, "ahub", "fixture", PROJECT, late).await;
+    let result = report(app, token).await;
+    assert_eq!(
+        result["specs"],
+        json!({"measuredTaskCount":6,"excludedTaskCount":1,"withoutReceiptTaskCount":0,
+            "items":[spec_item(item(1, 3, 1, 0, 0), 1, 1), spec_item(item(2, 5, 1, 0, 0), 2, 2),
+                spec_item(item(3, 2, 0, 0, 0), 0, 2), spec_item(item(4, 1, 0, 0, 0), 0, 1),
+                spec_item(item(5, 1, 0, 0, 0), 0, 1), spec_item(item(6, 1, 0, 0, 0), 0, 1),
+                spec_item(item(7, 1, 0, 0, 0), 0, 1)]})
+    );
+    assert_eq!(result["skills"]["items"], json!([item(9, 1, 1, 0, 0)]));
+}
+
+#[tokio::test]
+async fn spec_insights_count_stale_and_unmeasured_exposures() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SqliteStorageBackend::open(dir.path()).unwrap());
+    let (app, token, _) = app_with_storage(dir.path(), storage);
+    check_freshness(&app, &token).await;
 }
 
 #[tokio::test]
@@ -284,6 +371,8 @@ fn spec_insights_match_on_postgres() {
     runtime.block_on(check_outcomes(&app, &token));
     let (_dir, app, token) = super::adec_dataset_tests::postgres_app(&url);
     runtime.block_on(check_exclusions(&app, &token));
+    let (_dir, app, token) = super::adec_dataset_tests::postgres_app(&url);
+    runtime.block_on(check_freshness(&app, &token));
 }
 
 #[tokio::test]
