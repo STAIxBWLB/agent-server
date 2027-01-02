@@ -13,7 +13,7 @@ interface Options {
 const manifest: ConsolePlugin["manifest"] = {
   api: 1,
   tool: "asrv",
-  version: "0.7.8",
+  version: "0.7.9",
   title: "Agent server",
   panels: [
     { id: "note-search", title: "Search" },
